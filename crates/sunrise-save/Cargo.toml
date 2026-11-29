@@ -1,0 +1,17 @@
+[package]
+name = "sunrise-save"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "World persistence the engine and the vanilla game both read: the level.dat codec and the world's data-pack view"
+
+[dependencies]
+sunrise-core = { path = "../sunrise-core" }
+sunrise-game-data = { path = "../sunrise-game-data" }
+sunrise-level = { path = "../sunrise-level" }
+sunrise-world = { path = "../sunrise-world" }
+chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
+
+[lints]
+workspace = true

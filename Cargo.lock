@@ -5699,6 +5699,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-save"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "sunrise-core",
+ "sunrise-game-data",
+ "sunrise-level",
+ "sunrise-world",
+]
+
+[[package]]
 name = "sunrise-server"
 version = "0.1.0"
 dependencies = [
@@ -5816,6 +5827,7 @@ dependencies = [
  "sunrise-perf",
  "sunrise-perf-format",
  "sunrise-protocol",
+ "sunrise-save",
  "sunrise-server-files",
  "sunrise-system",
  "sunrise-threads",

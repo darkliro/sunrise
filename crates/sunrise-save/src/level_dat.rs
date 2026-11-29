@@ -1,10 +1,14 @@
-use super::*;
+use std::{fs, path::Path};
+
+use sunrise_core::nbt::{self, Limits, NamedTag, Tag};
+use sunrise_game_data::{Result, nbt_value::number};
+use sunrise_world::compression::Compression;
 
 pub fn read_dat(path: &Path) -> Option<Tag> {
     try_read_dat(path).ok()
 }
 /// `read_dat`, with why the file did not read.
-pub(super) fn try_read_dat(path: &Path) -> std::result::Result<Tag, DatIssue> {
+pub fn try_read_dat(path: &Path) -> std::result::Result<Tag, DatIssue> {
     let bytes = fs::read(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => DatIssue::Missing,
         _ => DatIssue::Unreadable(e.to_string()),
@@ -78,13 +82,13 @@ pub fn fall_back_to_level_dat_old(world: &Path) -> bool {
         && restore_level_data_from_old(world)
 }
 /// `LevelStorageSource.readLevelDataTagFixed`: level.dat, else level.dat_old.
-pub(super) fn read_level_dat(dir: &Path) -> Option<Tag> {
+pub fn read_level_dat(dir: &Path) -> Option<Tag> {
     read_dat(&dir.join("level.dat")).or_else(|| read_dat(&dir.join("level.dat_old")))
 }
 /// `restoreLevelDataFromOld`: an unreadable level.dat is kept as
 /// `level.dat_corrupted_<time>` and level.dat_old takes its place, so the next
 /// write does not bury either file.
-pub(super) fn restore_level_dat(dir: &Path) {
+pub fn restore_level_dat(dir: &Path) {
     let path = dir.join("level.dat");
     if read_dat(&path).is_some() {
         return;
@@ -102,7 +106,7 @@ pub(super) fn restore_level_dat(dir: &Path) {
 }
 /// `PlayerDataStorage.backup`: a player file that fails to load is copied to
 /// `<uuid>_corrupted_<time>.dat` before it is written over.
-pub(super) fn back_up_unreadable_player(path: &Path) {
+pub fn back_up_unreadable_player(path: &Path) {
     if path.is_file()
         && read_dat(path).is_none()
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
@@ -211,7 +215,7 @@ fn write_dat_as(path: &Path, tag: Tag, durable: bool) -> Result<()> {
 
 /// `IOWorker.createOldDataForRegion`'s test of one record: saved before DataVersion 4997, or
 /// with `blending_data`.
-pub(super) fn record_is_old(root: &NamedTag) -> bool {
+pub fn record_is_old(root: &NamedTag) -> bool {
     let before_blending = match root.tag.get("DataVersion") {
         Some(Tag::Int(version)) => *version < 4997,
         _ => true,
@@ -221,7 +225,7 @@ pub(super) fn record_is_old(root: &NamedTag) -> bool {
 
 /// `MobEffectInstance.Details` read under its effect's `id`, the
 /// `hidden_effect` chain included.
-pub(super) fn read_effect_details(e: &Tag, id: &str) -> crate::effects::SavedEffect {
+pub fn read_effect_details(e: &Tag, id: &str) -> sunrise_level::effects::SavedEffect {
     let get = |k: &str| number(e.get(k));
     // `Details` stores `amplifier` as `ExtraCodecs.UNSIGNED_BYTE`: the NBT
     // byte is signed, and `UnsignedBytes.toInt` maps it back to 0..=255. A
@@ -232,7 +236,7 @@ pub(super) fn read_effect_details(e: &Tag, id: &str) -> crate::effects::SavedEff
         other => number(other).unwrap_or(0) as i32,
     };
     let particles = get("show_particles").is_none_or(|v| v != 0);
-    crate::effects::SavedEffect {
+    sunrise_level::effects::SavedEffect {
         id: id.to_owned(),
         duration: get("duration").unwrap_or(0) as i32,
         amplifier,
@@ -246,7 +250,7 @@ pub(super) fn read_effect_details(e: &Tag, id: &str) -> crate::effects::SavedEff
     }
 }
 /// `MobEffectInstance.Details.MAP_CODEC`'s fields, `hidden_effect` nested.
-pub(super) fn effect_details(e: &crate::effects::SavedEffect) -> Vec<(&'static str, Tag)> {
+pub fn effect_details(e: &sunrise_level::effects::SavedEffect) -> Vec<(&'static str, Tag)> {
     let mut details = vec![("duration", Tag::Int(e.duration))];
     // Amplifier defaults to zero; when written it is the codec's unsigned
     // byte: `Mth.clamp` to 0..=255, then `byteValue`.

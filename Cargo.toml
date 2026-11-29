@@ -28,6 +28,7 @@ members = [
     "crates/sunrise-sim",
     "crates/sunrise-level",
     "crates/sunrise-entity-data",
+    "crates/sunrise-save",
     "crates/sunrise-client",
     "crates/sunrise-parity-fixtures",
     "crates/sunrise-internals",

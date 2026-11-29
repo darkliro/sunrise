@@ -46,6 +46,8 @@ use std::{
         mpsc,
     },
 };
+#[cfg(test)]
+use sunrise_core::nbt;
 use sunrise_core::{
     paletted::PalettedContainer,
     position::{BlockPos, ChunkPos},
@@ -53,17 +55,15 @@ use sunrise_core::{
 };
 use sunrise_level::chunk_streamer::ChunkGenerator;
 use sunrise_mod_runtime::attachments::{ATTACHMENTS_KEY, attachment_compound};
+#[cfg(test)]
+use sunrise_world::compression::Compression;
 use sunrise_world::worldgen::blending::BlendingData;
 use {
-    sunrise_core::{
-        nbt,
-        nbt::{Compound, JavaString, Limits, NamedTag, Tag},
-    },
+    sunrise_core::nbt::{Compound, JavaString, Limits, NamedTag, Tag},
     sunrise_world::{
         DATA_VERSION,
         chunk::{BlockState, block_entity_pos},
         chunk_status::ChunkStatus,
-        compression::Compression,
         heightmap::{Heightmap, HeightmapChunk, HeightmapType},
         region::RegionFile,
         registry::{BlockRegistry, BlockStateId},
@@ -612,8 +612,7 @@ use tickets::*;
 mod persistent;
 pub use persistent::Persistent;
 
-mod level_dat;
-pub use level_dat::*;
+pub use sunrise_save::level_dat::*;
 mod saved_data;
 use saved_data::{read_saved_data, saved_data_path, write_saved_data};
 include!("save/preset_saved.rs");

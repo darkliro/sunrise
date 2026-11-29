@@ -105,7 +105,8 @@
     "sunrise-mod-vocab": "engine",
     "sunrise-level": "engine",
     "sunrise-sim": "engine",
-    "sunrise-entity-data": "engine"
+    "sunrise-entity-data": "engine",
+    "sunrise-save": "engine"
   },
   "sides": {
     "_doc": "Gameplay's two sides (#2210): neither may depend on the other, directly or through another crate.",
@@ -143,7 +144,8 @@
       "sunrise-sim",
       "sunrise-system",
       "sunrise-bench",
-      "sunrise-entity-data"
+      "sunrise-entity-data",
+      "sunrise-save"
     ],
     "pending": {
       "_doc": "Engine crates that still take a non-portable crate, until the types they need move down. Entries only go away."
