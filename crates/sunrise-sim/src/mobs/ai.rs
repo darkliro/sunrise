@@ -59,6 +59,8 @@ mod cramming_tests;
 mod wet_fire_tests;
 
 mod block_walk;
+mod borrowed;
+pub(crate) use self::borrowed::*;
 mod effects;
 mod environment;
 mod family;
@@ -119,59 +121,11 @@ mod powder_snow_particle_tests;
 
 // Keep the actual selectors (including partially updated goal state) attached to
 // their mob even when a goal callback unwinds. Drop does not invoke goal code.
-struct BorrowedGoalSelectors<'a> {
-    mob: &'a mut Mob,
-    targets: GoalSelector,
-    goals: GoalSelector,
-}
-
-impl<'a> BorrowedGoalSelectors<'a> {
-    fn new(mob: &'a mut Mob) -> Self {
-        Self {
-            targets: std::mem::take(&mut mob.ai.targets),
-            goals: std::mem::take(&mut mob.ai.goals),
-            mob,
-        }
-    }
-}
-
-impl Drop for BorrowedGoalSelectors<'_> {
-    fn drop(&mut self) {
-        self.mob.ai.targets = std::mem::take(&mut self.targets);
-        self.mob.ai.goals = std::mem::take(&mut self.goals);
-    }
-}
 
 #[cfg(test)]
 mod selector_restore_tests;
 
 // LivingEntity.aiStep travelRidden: a player rider still drives a NoAI mount.
-fn ridden_without_ai(
-    m: &mut Mob,
-    w: &MobWorld,
-    level: &mut DamageLevel<'_>,
-    events: &mut Vec<MobEvent>,
-    pause_movement: bool,
-) -> ControlFlow<AiPause> {
-    if !m.alive() || !super::equine::controlled(m) {
-        return ControlFlow::Continue(());
-    }
-    super::equine::ridden_step(m, w.loop_context);
-    m.handle_jumping(w);
-    let input = Vec3::new(
-        f64::from(m.ai.xxa),
-        f64::from(m.ai.yya),
-        f64::from(m.ai.zza),
-    );
-    if super::equine::moved_by_client(m) {
-        m.core.velocity = Vec3::ZERO;
-    } else {
-        m.travel_until_pause(w, level, input, events, pause_movement)
-            .map_break(|travel| AiPause::Movement(MovementPhase::Travel(travel)))?;
-        hurt_teleports(m, w, events);
-    }
-    ControlFlow::Continue(())
-}
 
 /// The replacement slot the staging pass writes at the head of `server_ai_step`, for tests: a
 /// plain build has no slot (`#[replaceable]` does nothing there), so a test installs its copy
