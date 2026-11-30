@@ -373,19 +373,26 @@ pub(super) fn build_set1_layout(
     let mut compiled_entries = Vec::new();
     let mut counts = Set1Counts::default();
     let mut next_binding = 0u32;
-    for entry in &built.bind_group_layout.entries {
-        let parts = build_set1_entry(
-            device,
-            &limits,
-            built,
-            entry,
-            next_binding,
-            &mut counts,
-            sampler_layout,
-        )?;
-        layout_entries.extend(parts.layout);
-        compiled_entries.extend(parts.compiled);
-        next_binding += parts.bindings;
+    let build = Set1Build {
+        device,
+        limits: &limits,
+        built,
+    };
+    {
+        let mut sink = Set1Sink {
+            layout: &mut layout_entries,
+            compiled: &mut compiled_entries,
+        };
+        for entry in &built.bind_group_layout.entries {
+            next_binding += build_set1_entry(
+                &build,
+                entry,
+                next_binding,
+                &mut counts,
+                sampler_layout,
+                &mut sink,
+            )?;
+        }
     }
     let push_constant_slot = if built.push_constant_size > 0 {
         counts.uniform += 1;
@@ -410,149 +417,155 @@ type Set1Layout = (
     Option<(u32, u32)>,
 );
 
-/// What one declared set-1 entry adds: its layout entries, its compiled entry, and how many
-/// bindings the next entry starts after.
-struct Set1EntryParts {
-    layout: Vec<wgpu::BindGroupLayoutEntry>,
-    compiled: Option<CompiledSet1Entry>,
-    bindings: u32,
+/// The device, limits and program one set-1 layout is built for.
+struct Set1Build<'a> {
+    device: &'a wgpu::Device,
+    limits: &'a wgpu::Limits,
+    built: &'a Built,
 }
 
-/// Build the layout and compiled entries of one declared set-1 `entry` at `binding`, counting it
-/// in `counts`, and refusing a size the device's `limits` do not allow.
+/// The single layout-entry and compiled-entry vectors one set-1 build fills.
+struct Set1Sink<'a> {
+    layout: &'a mut Vec<wgpu::BindGroupLayoutEntry>,
+    compiled: &'a mut Vec<CompiledSet1Entry>,
+}
+
+/// Build one declared set-1 `entry` at `binding` into `sink`, counting it in `counts` and
+/// refusing a size the device's limits do not allow; returns how many bindings it takes.
 fn build_set1_entry(
-    device: &wgpu::Device,
-    limits: &wgpu::Limits,
-    built: &Built,
+    build: &Set1Build<'_>,
     entry: &mod_api::BindEntry,
     binding: u32,
     counts: &mut Set1Counts,
     sampler_layout: &SamplerLayout,
-) -> Result<Set1EntryParts, Set1Refusal> {
+    sink: &mut Set1Sink<'_>,
+) -> Result<u32, Set1Refusal> {
     Ok(match entry.kind {
         BindingKind::UniformBuffer { min_size } => {
-            if u64::from(min_size) > limits.max_uniform_buffer_binding_size {
+            if u64::from(min_size) > build.limits.max_uniform_buffer_binding_size {
                 return Err(Set1Refusal::MinSize {
                     what: "uniform buffer",
                     name: entry.name.clone(),
                     min_size,
                     limit_name: "max_uniform_buffer_binding_size",
-                    limit: limits.max_uniform_buffer_binding_size,
+                    limit: build.limits.max_uniform_buffer_binding_size,
                 });
             }
             counts.uniform += 1;
             counts.dynamic_uniform += 1;
-            Set1EntryParts {
-                layout: vec![uniform_layout_entry(binding, min_size)],
-                compiled: Some(compiled_entry(binding, entry.kind, None, None)),
-                bindings: 1,
-            }
+            sink.layout.push(uniform_layout_entry(binding, min_size));
+            sink.compiled
+                .push(compiled_entry(binding, entry.kind, None, None));
+            1
         }
-        BindingKind::CombinedImageSampler { sampler } => {
-            sampled_entry(device, binding, entry, &sampler, counts, sampler_layout)
-        }
+        BindingKind::CombinedImageSampler { sampler } => sampled_entry(
+            build,
+            binding,
+            entry,
+            &sampler,
+            counts,
+            sampler_layout,
+            sink,
+        ),
         BindingKind::TexelBuffer { .. } => {
             counts.storage += 1;
-            Set1EntryParts {
-                layout: vec![storage_layout_entry(
-                    binding,
-                    true,
-                    4,
-                    wgpu::ShaderStages::VERTEX_FRAGMENT,
-                )],
-                compiled: Some(compiled_entry(binding, entry.kind, None, None)),
-                bindings: 1,
-            }
+            sink.layout.push(storage_layout_entry(
+                binding,
+                true,
+                4,
+                wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ));
+            sink.compiled
+                .push(compiled_entry(binding, entry.kind, None, None));
+            1
         }
         BindingKind::StorageBuffer {
             read_only,
             min_size,
         } => {
-            if u64::from(min_size) > limits.max_storage_buffer_binding_size {
+            if u64::from(min_size) > build.limits.max_storage_buffer_binding_size {
                 return Err(Set1Refusal::MinSize {
                     what: "storage buffer",
                     name: entry.name.clone(),
                     min_size,
                     limit_name: "max_storage_buffer_binding_size",
-                    limit: limits.max_storage_buffer_binding_size,
+                    limit: build.limits.max_storage_buffer_binding_size,
                 });
             }
             counts.storage += 1;
-            Set1EntryParts {
-                layout: vec![storage_layout_entry(
-                    binding,
-                    read_only,
-                    min_size,
-                    storage_visibility(device, read_only),
-                )],
-                compiled: Some(compiled_entry(binding, entry.kind, None, None)),
-                bindings: 1,
-            }
+            sink.layout.push(storage_layout_entry(
+                binding,
+                read_only,
+                min_size,
+                storage_visibility(build.device, read_only),
+            ));
+            sink.compiled
+                .push(compiled_entry(binding, entry.kind, None, None));
+            1
         }
         BindingKind::StorageImage { access } => {
-            storage_image_entry(device, built, entry, binding, access)?
+            counts.storage_image += 1;
+            storage_image_entry(build, entry, binding, access, sink)?;
+            1
         }
         _ => return Err(Set1Refusal::UnsupportedKind(entry.name.clone())),
     })
 }
 
-/// The entries of one declared combined image sampler: the texture and its device sampler, both
-/// filtered nearest when `sampler_layout` says the submitted texture is unfilterable.
+/// Push the entries of one declared combined image sampler: the texture and its device sampler,
+/// both filtered nearest when `sampler_layout` says the submitted texture is unfilterable.
 fn sampled_entry(
-    device: &wgpu::Device,
+    build: &Set1Build<'_>,
     binding: u32,
     entry: &mod_api::BindEntry,
     sampler: &Sampler,
     counts: &mut Set1Counts,
     sampler_layout: &SamplerLayout,
-) -> Set1EntryParts {
+    sink: &mut Set1Sink<'_>,
+) -> u32 {
     let nearest = sampler_layout.needs_nearest(counts.texture);
     counts.texture += 1;
-    Set1EntryParts {
-        layout: sampled_layout_entries(
-            binding,
-            wgpu::ShaderStages::VERTEX_FRAGMENT,
-            sampler,
-            nearest,
-        )
-        .to_vec(),
-        compiled: Some(compiled_entry(
-            binding,
-            entry.kind,
-            Some(create_mod_sampler(device, sampler, nearest)),
-            None,
-        )),
-        bindings: 2,
-    }
+    sink.layout.extend(sampled_layout_entries(
+        binding,
+        wgpu::ShaderStages::VERTEX_FRAGMENT,
+        sampler,
+        nearest,
+    ));
+    sink.compiled.push(compiled_entry(
+        binding,
+        entry.kind,
+        Some(create_mod_sampler(build.device, sampler, nearest)),
+        None,
+    ));
+    2
 }
 
-/// The entry of one declared storage image, refused when its shader declares no usable texel
-/// format or an access wgpu does not have.
+/// Push the entry of one declared storage image, refused when its shader declares no usable
+/// texel format or an access wgpu does not have.
 fn storage_image_entry(
-    device: &wgpu::Device,
-    built: &Built,
+    build: &Set1Build<'_>,
     entry: &mod_api::BindEntry,
     binding: u32,
     access: mod_api::StorageImageAccess,
-) -> Result<Set1EntryParts, Set1Refusal> {
-    let Some(format) = storage_image_format(built, binding) else {
+    sink: &mut Set1Sink<'_>,
+) -> Result<(), Set1Refusal> {
+    let Some(format) = storage_image_format(build.built, binding) else {
         return Err(Set1Refusal::MissingImageFormat(entry.name.clone()));
     };
     let (access, read_only) = storage_image_access(access, &entry.name)?;
-    Ok(Set1EntryParts {
-        layout: vec![wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: storage_visibility(device, read_only),
-            ty: wgpu::BindingType::StorageTexture {
-                access,
-                format,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-            count: None,
-        }],
-        compiled: Some(compiled_entry(binding, entry.kind, None, Some(format))),
-        bindings: 1,
-    })
+    sink.layout.push(wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: storage_visibility(build.device, read_only),
+        ty: wgpu::BindingType::StorageTexture {
+            access,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    });
+    sink.compiled
+        .push(compiled_entry(binding, entry.kind, None, Some(format)));
+    Ok(())
 }
 
 /// The entries a set-1 layout holds so far, counted per kind for the device's limits.
@@ -763,5 +776,32 @@ impl std::fmt::Display for Set1Refusal {
 impl From<Set1Refusal> for String {
     fn from(refusal: Set1Refusal) -> Self {
         refusal.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Set1Counts;
+
+    /// The storage-image count must refuse at the device limit and above it, since the layout
+    /// arm increments it (a dropped increment silently makes the check always pass).
+    #[test]
+    fn storage_image_count_is_refused_at_and_above_the_device_limit() {
+        let limits = wgpu::Limits::default();
+        let max = limits.max_storage_textures_per_shader_stage;
+        let counts = Set1Counts {
+            storage_image: max,
+            ..Default::default()
+        };
+        assert!(counts.within(&limits).is_ok());
+        let counts = Set1Counts {
+            storage_image: max + 1,
+            ..Default::default()
+        };
+        let error = counts.within(&limits).unwrap_err();
+        assert!(
+            error.to_string().contains("set-1 storage image count"),
+            "{error}"
+        );
     }
 }

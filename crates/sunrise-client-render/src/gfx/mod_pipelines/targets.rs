@@ -237,8 +237,8 @@ impl ModPipelines {
             &texel_staging,
         );
         OffscreenStaging {
-            vertex_base: vertex_base.unwrap_or(0) as u32,
-            index_base: index_base.unwrap_or(0) as u32,
+            vertex_base: vertex_base.unwrap_or(0),
+            index_base: index_base.unwrap_or(0),
             inline_base: inline_base.unwrap_or(0) as u32,
             texel_base: texel_base.unwrap_or(0),
             transient_vbuf: vertex_base.and(self.offscreen_buffers[0].clone()),
@@ -295,19 +295,11 @@ impl ModPipelines {
                             vertex_ranges: vertex_ranges
                                 .iter()
                                 .map(|(binding, range)| {
-                                    (
-                                        *binding,
-                                        range.start + u64::from(staging.vertex_base)
-                                            ..range.end + u64::from(staging.vertex_base),
-                                    )
+                                    (*binding, shifted_range(range, staging.vertex_base))
                                 })
                                 .collect(),
                             index_range: index_range.as_ref().map(|(format, range)| {
-                                (
-                                    *format,
-                                    range.start + u64::from(staging.index_base)
-                                        ..range.end + u64::from(staging.index_base),
-                                )
+                                (*format, shifted_range(range, staging.index_base))
                             }),
                         },
                         retained => retained.clone(),
@@ -394,10 +386,16 @@ impl ModPipelines {
     }
 }
 
+/// Shift a submitted byte range by the pass's staged base. Bases are `u64`: a device can offer
+/// buffers above 4 GiB, and a pass later in the frame can therefore stage past `u32::MAX`.
+fn shifted_range(range: &std::ops::Range<u64>, base: u64) -> std::ops::Range<u64> {
+    range.start + base..range.end + base
+}
+
 /// Where one offscreen pass's data landed in the frame's persistent buffers.
 struct OffscreenStaging {
-    vertex_base: u32,
-    index_base: u32,
+    vertex_base: u64,
+    index_base: u64,
     inline_base: u32,
     texel_base: u64,
     transient_vbuf: Option<wgpu::Buffer>,
@@ -671,4 +669,18 @@ fn offscreen_depth_attachment<'a>(
             stencil_ops,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shifted_range;
+
+    #[test]
+    fn shifted_range_keeps_bases_above_four_gibibytes() {
+        let base = u64::from(u32::MAX) + 8;
+        let range = 16..32;
+        let shifted = shifted_range(&range, base);
+        assert_eq!(shifted, base + 16..base + 32);
+        assert!(shifted.start > u64::from(u32::MAX));
+    }
 }
