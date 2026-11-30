@@ -74,7 +74,7 @@ Goat.createHorn	port	crates/sunrise-sim/src/mobs/goat.rs::Goal::create_horn	tick
 Goat.createAttributes	skip:data		attributes come from entity-types.json
 Goat.ageBoundaryReached	port	crates/sunrise-sim/src/mobs/finalize.rs::age_boundary_reached	attack damage 1 for a baby, 2 for an adult
 Goat.getBreedOffspring	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::breed	ticked in #3512; `Goat.getBreedOffspring` is cited at crates/sunrise-client/src/game/mobs/creatures/mod.rs:2605 (in a comment, so `where` names the enclosing fn)
-Goat.customServerAiStep	inline	crates/sunrise-sim/src/mobs/ai.rs::generic	goals stand in for the brain: Float, Panic 2.0, Breed, Tempt, FollowParent, stroll and look (ai.rs generic) and the ram goal (goat.rs); the ram cooldown counts down in goat.rs::tick
+Goat.customServerAiStep	inline	crates/sunrise-sim/src/mobs/ai/family.rs::generic	goals stand in for the brain: Float, Panic 2.0, Breed, Tempt, FollowParent, stroll and look (ai.rs generic) and the ram goal (goat.rs); the ram cooldown counts down in goat.rs::tick
 Goat.setYHeadRot	port	crates/sunrise-sim/src/mobs/control.rs::look_control_tick	the head is clamped to `getMaxHeadYRot` (15 degrees) from the body after every look update, walking or standing
 Goat.playEatingSound	port	crates/sunrise-sim/src/mobs/ai.rs::eating_sound	screaming or normal eat sound at 0.8 to 1.2 pitch
 Goat.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai.rs::inherited_voice_sounds	screaming ambient event selected by IsScreamingGoat
@@ -87,8 +87,8 @@ Goat.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::
 Goat.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	gap: minor: the two horn flags are synced; the screaming flag is not
 Goat.checkGoatSpawnRules	port	crates/sunrise-sim/src/mobs/spawn_rules.rs::check_spawn_rules	goats_spawnable_on below and bright enough
 GoatAi.initMemories	port	crates/sunrise-sim/src/mobs/finalize.rs::goat_init_memories	the long jump cooldown uniform 600 to 1200 and the ram cooldown uniform 600 to 6000 (TIME_BETWEEN_LONG_JUMPS, TIME_BETWEEN_RAMS); Ctx::finalize and creatures.rs::breed (a baby, as Goat.getBreedOffspring calls initMemories) call it, and goat_spawn draws the same two values for a live spawn
-GoatAi.initCoreActivity	inline	crates/sunrise-sim/src/mobs/ai.rs::generic	Float (swim), Panic 2.0 and the cooldown count in goat.rs::tick
-GoatAi.initIdleActivity	inline	crates/sunrise-sim/src/mobs/ai.rs::generic	Breed, Tempt 1.25 with goat_food, FollowParent 1.25, stroll, look at player 6; no walk-to-look-target or do-nothing options
+GoatAi.initCoreActivity	inline	crates/sunrise-sim/src/mobs/ai/family.rs::generic	Float (swim), Panic 2.0 and the cooldown count in goat.rs::tick
+GoatAi.initIdleActivity	inline	crates/sunrise-sim/src/mobs/ai/family.rs::generic	Breed, Tempt 1.25 with goat_food, FollowParent 1.25, stroll, look at player 6; no walk-to-look-target or do-nothing options
 GoatAi.initLongJumpActivity	port	crates/sunrise-sim/src/mobs/goat.rs::register	ticked in #3512; `GoatAi.initLongJumpActivity` is cited at crates/sunrise-client/src/mobs/goat.rs:61 (in a comment, so `where` names the enclosing fn)
 GoatAi.initRamActivity	port	crates/sunrise-sim/src/mobs/goat.rs::register	the Ram goal: prepare four to seven blocks away, wait 20 ticks head down, charge, knock back or break a horn
 CopperGolem.createAttributes	skip:data		attributes come from entity-types.json

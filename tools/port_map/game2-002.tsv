@@ -70,7 +70,7 @@ Enderman.repeatedlyTryToTeleport	port	crates/sunrise-sim/src/mobs/enderman.rs::a
 Enderman.dropCustomDeathLoot	port	crates/sunrise-sim/src/mobs/enderman.rs::carried_block_roll	the carried block's drops with a silk-touch diamond axe (carried_block_tool), drawn from the block table's random sequence (game/mobs/creatures/mod.rs, the death handling)
 Enderman.hurtWithCleanWater	inline	crates/sunrise-gameplay/src/game/blocks/splash_water.rs::Game::affect_entities_around
 Enderman.EndermanLeaveBlockGoal.canPlaceBlock	inline	crates/sunrise-sim/src/mobs/enderman.rs::LeaveBlock::tick	gap: minor: the place-on blacklist tag and the carried block canSurvive check are not in the tick
-Endermite.registerGoals	port	crates/sunrise-sim/src/mobs/ai.rs::register	Hostile family defaults; Float and ClimbOnTopOfPowderSnow at 1 are in mobs/hostile.rs
+Endermite.registerGoals	port	crates/sunrise-sim/src/mobs/ai/family.rs::register	Hostile family defaults; Float and ClimbOnTopOfPowderSnow at 1 are in mobs/hostile.rs
 Endermite.createAttributes	skip:data		attribute defaults come from data tables
 Endermite.checkEndermiteSpawnRules	port	crates/sunrise-sim/src/mobs/spawn_rules.rs::check_spawn_rules	the Endermite and Silverfish arm
 Ghast.registerGoals	port	crates/sunrise-sim/src/mobs/nether.rs::register_ghast

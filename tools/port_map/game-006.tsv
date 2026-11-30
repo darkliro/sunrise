@@ -145,7 +145,7 @@ Mob.getAttackBoundingBox	inline	crates/sunrise-sim/src/mobs/goals.rs::Mob::withi
 Mob.removeAfterChangingDimensions	inline	crates/sunrise-gameplay/src/game/blocks/nether_portal.rs::Game::send_through_portal	the mob moves through as NBT with its leash dropped, so nothing is left to clear
 Mob.onAttributeUpdated	missing		minor: follow_range set at runtime does not resize the pathfinder's visited-node cap (set once in Mob::new)
 Mob.registerDebugValues	skip:debug		debug overlay values
-Mob.swingForAttack	port	crates/sunrise-sim/src/mobs/ai.rs::Mob::swing_hand_modified	swing duration with haste, conduit power and mining fatigue
+Mob.swingForAttack	port	crates/sunrise-sim/src/mobs/ai/swing.rs::Mob::swing_hand_modified	swing duration with haste, conduit power and mining fatigue
 NeutralMob.addPersistentAngerSaveData	port	crates/sunrise-sim/src/mobs/bee.rs::to_nbt	gap: minor: anger_end_time only; angry_at (the target's UUID) is not saved, and wolves and polar bears keep a tick counter instead
 NeutralMob.readPersistentAngerSaveData	port	crates/sunrise-sim/src/mobs/bee.rs::from_nbt	gap: minor: anger_end_time only; angry_at is not read, so a reloaded angry bee picks its target again
 NeutralMob.isAngryAtAllPlayers	inline	crates/sunrise-sim/src/mobs/tame.rs::angry_at_player	the universal_anger rule on, anger left and no persistent target angers the mob at any player
