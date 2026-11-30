@@ -1267,7 +1267,7 @@
     "package": "sunrise-sim",
     "target": "lib",
     "test": "mobs::ai::oxygen_bonus_tests::a_mob_losing_air_under_water_saves_oxygen_bonus",
-    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "path": "crates/sunrise-sim/src/mobs/ai/oxygen_bonus_tests.rs",
     "reason": "run by tools/test_mob_oxygen_bonus_parity.py",
     "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_oxygen_bonus_parity.py records the vanilla 26.3 underwater oxygen_bonus witness into .local and runs this test against it through SUNRISE_MOB_OXYGEN_BONUS_WITNESS, so no recorded vanilla data is committed."
   },
@@ -1275,7 +1275,7 @@
     "package": "sunrise-sim",
     "target": "lib",
     "test": "mobs::ai::noai_ridden_tests::a_ridden_noai_donkey_travels_and_turns_with_its_rider",
-    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "path": "crates/sunrise-sim/src/mobs/ai/noai_ridden_tests.rs",
     "reason": "run by tools/test_noai_ridden_travel_parity.py",
     "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_noai_ridden_travel_parity.py records the vanilla 26.3 ridden NoAI donkey travel witness into .local and runs this test against it through SUNRISE_NOAI_RIDDEN_TRAVEL_WITNESS, so no recorded vanilla data is committed."
   },
@@ -1307,7 +1307,7 @@
     "package": "sunrise-sim",
     "target": "lib",
     "test": "mobs::ai::burn_and_rose_tests::a_mob_loaded_in_lava_burns_on_its_first_tick",
-    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "path": "crates/sunrise-sim/src/mobs/ai/burn_and_rose_tests.rs",
     "reason": "run by tools/test_first_tick_lava_burn_parity.py",
     "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_first_tick_lava_burn_parity.py records the vanilla 26.3 first-tick lava burn witness into .local and runs this test against it through SUNRISE_FIRST_TICK_LAVA_BURN_WITNESS, so no recorded vanilla data is committed."
   },
@@ -1315,7 +1315,7 @@
     "package": "sunrise-sim",
     "target": "lib",
     "test": "mobs::ai::noai_breather_air_tests::noai_breathers_keep_air_above_their_maximum",
-    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "path": "crates/sunrise-sim/src/mobs/ai/noai_breather_air_tests.rs",
     "reason": "run by tools/test_noai_breather_air_parity.py",
     "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_noai_breather_air_parity.py records the vanilla 26.3 NoAI breather air witness into .local and runs this test against it through SUNRISE_NOAI_BREATHER_AIR_WITNESS, so no recorded vanilla data is committed."
   },
@@ -1323,7 +1323,7 @@
     "package": "sunrise-sim",
     "target": "lib",
     "test": "mobs::ai::noai_breather_air_tests::noai_breathers_match_the_pinned_oracle",
-    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "path": "crates/sunrise-sim/src/mobs/ai/noai_breather_air_tests.rs",
     "reason": "run by tools/test_noai_breather_air_parity.py",
     "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_noai_breather_air_parity.py records the vanilla 26.3 NoAI breather air witness into .local and runs this test against it through SUNRISE_NOAI_BREATHER_AIR_WITNESS, so no recorded vanilla data is committed."
   },

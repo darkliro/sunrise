@@ -65,6 +65,7 @@ def main():
                lab.ROOT / 'crates/sunrise-sim/src/entity_nbt/mob_read.rs',
                lab.ROOT / 'crates/sunrise-sim/src/entity_nbt/mob_write.rs',
                lab.ROOT / 'crates/sunrise-sim/src/mobs/ai.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/mobs/ai/noai_breather_air_tests.rs',
                lab.ROOT / 'crates/sunrise-sim/src/mobs/living.rs',
                lab.ROOT / 'crates/sunrise-sim/src/mobs/world.rs',
                parity_data, block_update_oracle]

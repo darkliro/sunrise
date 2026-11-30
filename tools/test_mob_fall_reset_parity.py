@@ -39,6 +39,7 @@ def main():
                lab.ROOT / 'tools/integration_env.py', lab.ROOT / 'Cargo.toml', lab.ROOT / 'Cargo.lock',
                lab.ROOT / 'crates/sunrise-sim/src/mobs.rs',
                lab.ROOT / 'crates/sunrise-sim/src/mobs/ai.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/mobs/ai/flight_effect_fall_tests.rs',
                lab.ROOT / 'crates/sunrise-sim/src/mobs/living.rs',
                lab.ROOT / 'crates/sunrise-sim/src/mobs/world.rs',
                java_root / 'dev/sunriselab/parity/ParityData.java',
