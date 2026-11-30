@@ -89,7 +89,7 @@ Cat.getSoundSet	port	crates/sunrise-sim/src/mobs/variants.rs::CatSoundVariant::s
 Cat.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	gap: minor: variant, lying, relax and collar are sent, the sound variant entry is not
 Cat.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	variant, sound_variant and CollarColor
 Cat.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt
-Cat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	gap: minor: purr when in love and the stray sound are used; a tame cat never plays the purreow variant
+Cat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai/environment.rs::play_ambient	gap: minor: purr when in love and the stray sound are used; a tame cat never plays the purreow variant
 Cat.createAttributes	skip:data		attributes come from entity-types.json
 Cat.handleLieDown	inline	crates/sunrise-sim/src/mobs/tame.rs::cat_ai_step	gap: minor: purring and the amounts are ported; lying on top of a sleeping player (a 0.15 shift of the pose) is not tracked
 Cat.updateLieDownAmount	port	crates/sunrise-sim/src/mobs/tame.rs::cat_amounts

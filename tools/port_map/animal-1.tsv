@@ -1,7 +1,7 @@
 AbstractFish.addAdditionalSaveData	inline	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	FromBucket always written; tadpole getter is always true
 AbstractFish.removeWhenFarAway	port	crates/sunrise-sim/src/mobs/aquatic.rs::named_keeps_it	`!fromBucket() && !hasCustomName()`: the bucket flag is persistence in check_despawn, the name keeps it there too
 AbstractFish.readAdditionalSaveData	inline	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	FromBucket via read_variant defaults false; tadpole ignores loaded input
-AgeableWaterCreature.handleAirSupply	inline	crates/sunrise-sim/src/mobs/ai.rs::base_tick	the needs_water branch of base_tick; dolphins override it to nothing and refill air in aquatic.rs
+AgeableWaterCreature.handleAirSupply	inline	crates/sunrise-sim/src/mobs/ai/environment.rs::base_tick	the needs_water branch of base_tick; dolphins override it to nothing and refill air in aquatic.rs
 AgeableWaterCreature.checkSurfaceAgeableWaterCreatureSpawnRules	port	crates/sunrise-sim/src/mobs/spawn_rules.rs::surface_water
 Animal.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	Animal fields: modeled InLove and optional LoveCause, removing stale raw when absent; inherited Ageable writer separate; UUID admission gaps retained
 Animal.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	InLove through NumericTag.intValue; existing LoveCause UUID loading retained

@@ -104,7 +104,7 @@ PoiTypes.registerBlockStates	inline	crates/sunrise-world/src/poi.rs::poi_type	st
 PoiTypes.bootstrap	port	crates/sunrise-world/src/poi.rs::poi_type	every POI type with its tickets (bed heads of the sixteen colours only, cauldrons, bell 32); villagers use villager_brain::state_poi for jobs, beds and bell
 Bat.isFlapping	port	crates/sunrise-gameplay/src/game/blocks/sculk_server.rs::flaps	an awake bat flaps every tenth tick, and the movement pass posts minecraft:flap when the block below is air (a bee, every other tick in the air, shares the same fn)
 Bat.getMovementEmission	port	crates/sunrise-sim/src/mobs/ai.rs::movement_sounds	EVENTS
-Bat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	Species::Bat arm: a resting bat is silent three times in four
+Bat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai/environment.rs::play_ambient	Species::Bat arm: a resting bat is silent three times in four
 Bat.isResting	port	crates/sunrise-sim/src/mobs/bat.rs::resting
 Bat.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	BatFlags byte, bit 0 resting
 Bat.checkBatSpawnRules	inline	crates/sunrise-sim/src/mobs/spawn_rules.rs::check_spawn_rules	S::Bat arm: below the surface, coin flip, light against nextInt(4), bats_spawnable_on, mob rules

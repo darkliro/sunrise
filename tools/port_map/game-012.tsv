@@ -19,8 +19,8 @@ Fox.dropItemStack	inline	crates/sunrise-gameplay/src/foxes.rs::fox_pick_up	the r
 Fox.pickUpItem	port	crates/sunrise-gameplay/src/foxes.rs::fox_pick_up	the game's pickup loop takes one item of the stack and marks the mouth as full
 Fox.getHeadRollAngle	port	crates/sunrise-sim/src/mobs/fox.rs::pose	head_roll_angle from the interested angle at the partial tick
 Fox.setTarget	missing		minor: only clears the defending flag, which is never set
-Fox.playAmbientSound	port	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	ticked in #3512; `Fox.playAmbientSound` is cited at crates/sunrise-client/src/mobs/ai.rs:1095 (in a comment, so `where` names the enclosing fn)
-Fox.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	ticked in #3512; `Fox.getAmbientSound` is cited at crates/sunrise-client/src/mobs/ai.rs:1093 (in a comment, so `where` names the enclosing fn)
+Fox.playAmbientSound	port	crates/sunrise-sim/src/mobs/ai/environment.rs::play_ambient	ticked in #3512; `Fox.playAmbientSound` is cited at crates/sunrise-client/src/mobs/ai.rs:1095 (in a comment, so `where` names the enclosing fn)
+Fox.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai/environment.rs::play_ambient	ticked in #3512; `Fox.getAmbientSound` is cited at crates/sunrise-client/src/mobs/ai.rs:1093 (in a comment, so `where` names the enclosing fn)
 Fox.getLeashOffset	port	crates/sunrise-sim/src/mobs/leash.rs::leash_offset	0.55 of the eye height
 Fox.FoxAlertableEntitiesSelector.test	inline	crates/sunrise-sim/src/mobs/fox.rs::alertable	gap: minor: any other mob counts even when asleep or sneaking, and a trusted mob is not skipped (no trust)
 Fox.FoxEatBerriesGoal.onReachedTarget	inline	crates/sunrise-sim/src/mobs/fox.rs::EatBerries::tick	after 40 ticks at the bush, picks when mob griefing is on
@@ -101,10 +101,10 @@ CopperGolemAi.initIdleActivity	port	crates/sunrise-sim/src/mobs/animal_brain.rs:
 CopperGolemAi.getTargetReachedInteractions	inline	crates/sunrise-sim/src/mobs/transport_items.rs::reached_interaction	pickup, pickup nothing, place, place nothing from what the chest holds and what the golem carries
 CopperGolemAi.onReachedTargetInteraction	inline	crates/sunrise-sim/src/mobs/transport_items.rs::Transport::on_reached	tick 1 opens the chest and sets the state, tick 9 plays the sound, tick 60 closes it
 IronGolem.registerGoals	port	crates/sunrise-sim/src/mobs/golem.rs::register_iron	gap: player: no MoveBackToVillageGoal and no village-bound stroll (plain stroll 0.6), so golems wander off from their village; no ResetUniversalAngerTargetGoal
-IronGolem.decreaseAirSupply	port	crates/sunrise-sim/src/mobs/ai.rs::keeps_its_air	`iload_1; ireturn`: the air is handed back unchanged, so a golem under water never loses a bubble and never reaches the -20 that drowns
+IronGolem.decreaseAirSupply	port	crates/sunrise-sim/src/mobs/ai/environment.rs::keeps_its_air	`iload_1; ireturn`: the air is handed back unchanged, so a golem under water never loses a bubble and never reaches the -20 that drowns
 IronGolem.createAttributes	skip:data		attributes come from entity-types.json
-IronGolem.doPush	port	crates/sunrise-sim/src/mobs/ai.rs::push_entities	a monster that is not a creeper becomes the target one time in 20, drawn only for those, then the push
-IronGolem.canSpawnSprintParticle	port	crates/sunrise-sim/src/mobs/ai.rs::Mob::base_tick	ticked in #3512; `IronGolem.canSpawnSprintParticle` is cited at crates/sunrise-client/src/mobs/ai.rs:862 (in a comment, so `where` names the enclosing fn)
+IronGolem.doPush	port	crates/sunrise-sim/src/mobs/ai/movement.rs::push_entities	a monster that is not a creeper becomes the target one time in 20, drawn only for those, then the push
+IronGolem.canSpawnSprintParticle	port	crates/sunrise-sim/src/mobs/ai/environment.rs::Mob::base_tick	ticked in #3512; `IronGolem.canSpawnSprintParticle` is cited at crates/sunrise-client/src/mobs/ai.rs:862 (in a comment, so `where` names the enclosing fn)
 IronGolem.canAttack	port	crates/sunrise-sim/src/mobs/goals.rs::Mob::spares_players	the creator rule: player_created makes every player-target path skip players; gap: minor: the creeper refusal is only golem_prey's nearest-target filter, so HurtByTarget can still target a creeper that hits the golem
 IronGolem.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	PlayerCreated in the iron golem arm; persistent anger writes anger_end_time and angry_at
 IronGolem.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	PlayerCreated (absent is false); persistent anger reads anger_end_time and angry_at

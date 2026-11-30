@@ -107,7 +107,7 @@ WitherSkeleton.getArrow	port	crates/sunrise-sim/src/mobs/undead.rs::perform_rang
 Spider.registerGoals	port	crates/sunrise-sim/src/mobs/hostile.rs::register	spider goals: leap at target and the spider melee that gives up in bright light
 Spider.canBeAffected	port	crates/sunrise-sim/src/mobs.rs::Mob::can_be_affected	poison, and CaveSpider takes the same arm by inheritance
 Spider.isClimbing	skip:other		getter; Sunrise reads the mob's climbing field
-Spider.setClimbing	inline	crates/sunrise-sim/src/mobs/ai.rs::ai_step	climbing set from the horizontal collision each tick
+Spider.setClimbing	inline	crates/sunrise-sim/src/mobs/ai/step_motion.rs::ai_step	climbing set from the horizontal collision each tick
 Spider.getVehicleAttachmentPoint	port	crates/sunrise-sim/src/mobs/riders.rs::vehicle_attachment	0.3125 of the scale when the vehicle's box is no wider than the spider's; a wider one falls to the type's vehicle attachment, which is its feet
 Spider.SpiderEffectsGroupData.setRandomEffect	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::spider	hard-difficulty effect: speed, strength, regeneration or invisibility
 AngerManagement.codec	port	crates/sunrise-sim/src/entity_nbt.rs::warden_anger_to_nbt	the `anger` compound: `suspects` as {uuid, anger} pairs, read back by warden_anger_from_nbt; a warden writes no `angry_at` or `anger_end_time`, which are NeutralMob's

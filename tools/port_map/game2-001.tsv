@@ -20,7 +20,7 @@ Turtle.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/la
 Turtle.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	home_pos and has_egg written here
 Turtle.checkTurtleSpawnRules	port	crates/sunrise-sim/src/mobs/spawn_rules.rs::check_spawn_rules	S::Turtle arm: below sea+4, sand, bright
 Turtle.createAttributes	skip:data		attribute values come from data tables (attr lookups in mobs.rs)
-Turtle.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai.rs::turtle_ambient_silent	silent in water, in the air and as a baby
+Turtle.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai/environment.rs::turtle_ambient_silent	silent in water, in the air and as a baby
 Turtle.playStepSound	port	crates/sunrise-sim/src/mobs/ai/step.rs::inherited_step_sound	shamble and shamble_baby at 0.15 volume
 Turtle.travelInWater	port	crates/sunrise-sim/src/mobs/turtle.rs::travel	ticked in #3512; `Turtle.travelInWater` is cited at crates/sunrise-client/src/mobs/turtle.rs:152
 Turtle.TurtleLayEggGoal.isValidTarget	port	crates/sunrise-sim/src/mobs/turtle.rs::LayEgg::valid	air above and sand below
@@ -31,7 +31,7 @@ Wolf.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_
 Wolf.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	CollarColor written
 Wolf.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	CollarColor, sound_variant and anger read; live command writes initialize the wolf remaining anger at the current level clock
 Wolf.finalizeSpawn	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::finalize	gap: minor: sound variant is stored but no sound uses it (see getSoundSet)
-Wolf.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai.rs::ambient_sound	gap: minor: angry is taken as having a target, not the anger timer
+Wolf.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai/environment.rs::ambient_sound	gap: minor: angry is taken as having a target, not the anger timer
 Wolf.die	port	crates/sunrise-sim/src/mobs/tame.rs::die	`drops::die` asks it first: isWet/isShaking and both shake animations are cleared
 Wolf.getHeadRollAngle	port	crates/sunrise-sim/src/mobs/tame.rs::anim
 Wolf.applyTamingSideEffects	port	crates/sunrise-sim/src/mobs/tame.rs::set_tame
@@ -141,4 +141,4 @@ HangingEntity.calculateSupportBox	inline	crates/sunrise-gameplay-common/src/game
 HangingEntity.canCoexist	port	crates/sunrise-gameplay-common/src/game/entities/entity_common.rs::Game::painting_survives	painting_coexists: an overlapping other painting of any facing, or an item frame of the same facing, conflicts
 HangingEntity.hasLevelCollision	port	crates/sunrise-gameplay-common/src/game/entities/entity_common.rs::Game::painting_survives	block collision of the box
 WitherBoss.customServerAiStep	port	crates/sunrise-sim/src/mobs/wither.rs::custom_server_ai_step	side heads pick targets with line of sight
-HappyGhast.canBreatheUnderwater	port	crates/sunrise-sim/src/mobs/ai.rs::can_breathe_under_water	a baby answers true, an adult takes the tag
+HappyGhast.canBreatheUnderwater	port	crates/sunrise-sim/src/mobs/ai/environment.rs::can_breathe_under_water	a baby answers true, an adult takes the tag
