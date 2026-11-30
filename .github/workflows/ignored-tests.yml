@@ -169,6 +169,38 @@ jobs:
         run: |
           python3 tools/ci/with_xvfb.py python3 tools/test_glint_parity.py --record-only
           echo "SUNRISE_ITEM_GLINT_WITNESS=$PWD/.local/witness/26.3/glint/witness.json" >> "$GITHUB_ENV"
+      # The NeoForge parity test reads 26.3's generated tags from SUNRISE_NEOFORGE_ROOT and only fetches
+      # them via ureq (which lacks proxy support on Dyna runners, daily 46289663950) when unset.
+      # Seed the pinned tarball in DYNA_CI_KEEP and expose SUNRISE_NEOFORGE_ROOT.
+      - name: Prepare NeoForge's generated convention tags
+        if: matrix.shard == 'sunrise-world'
+        env:
+          NEOFORGE_COMMIT: bfed31772c6bc92db201d36421b1a90e428227af
+          NEOFORGE_SHA256: d1717a220ed3c4c897a6f37d85a749945c8e0733f1b3b7ac36259e8bb248cb0c
+        run: |
+          [ -n "${DYNA_CI_KEEP:-}" ] || exit 0   # GitHub-hosted: keep existing test-time fetch
+          root="$DYNA_CI_KEEP/neoforge/$NEOFORGE_COMMIT"
+          if [ ! -d "$root/src/generated/resources/data" ]; then
+            mkdir -p "$DYNA_CI_KEEP/neoforge"
+            archive="$DYNA_CI_KEEP/neoforge/$NEOFORGE_COMMIT.tar.gz"
+            if [ ! -f "$archive" ]; then
+              tmp_archive="$archive.new.$$"
+              curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+                -o "$tmp_archive" "https://github.com/neoforged/NeoForge/archive/$NEOFORGE_COMMIT.tar.gz"
+              echo "$NEOFORGE_SHA256  $tmp_archive" | sha256sum -c --quiet
+              mv -f "$tmp_archive" "$archive"
+            fi
+            stage="$root.new.$$"
+            rm -rf "$stage" && mkdir -p "$stage"
+            tar -xzf "$archive" -C "$stage" --strip-components=1
+            if [ ! -d "$root/src/generated/resources/data" ]; then
+              rm -rf "$root"
+              mv "$stage" "$root"
+            else
+              rm -rf "$stage"
+            fi
+          fi
+          echo "SUNRISE_NEOFORGE_ROOT=$root" >> "$GITHUB_ENV"
       - name: Run the ignored tests that need prepared data
         env:
           SHARD: ${{ matrix.shard }}
