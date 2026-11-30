@@ -124,7 +124,7 @@ CamelAi.RandomSitting.checkExtraStartConditions	port	crates/sunrise-sim/src/mobs
 Chicken.isFlapping	port	crates/sunrise-sim/src/mobs/farm.rs::chicken_process_flapping	strict flyDist > nextFlap, used by air movement and live Game flap dispatch
 Chicken.onFlap	port	crates/sunrise-sim/src/mobs/farm.rs::chicken_process_flapping	nextFlap = flyDist + flapSpeed / 2, no sound
 Chicken.registerGoals	port	crates/sunrise-sim/src/mobs/farm.rs::register
-Chicken.getSoundSet	inline	crates/sunrise-sim/src/mobs/ai.rs::inherited_voice_sounds	gap: baby sets only; the picky sound variant is stored but never used
+Chicken.getSoundSet	inline	crates/sunrise-sim/src/mobs/ai/server.rs::inherited_voice_sounds	gap: baby sets only; the picky sound variant is stored but never used
 Chicken.getBreedOffspring	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::breed	gap: baby copies the first parent's variant, no random parent
 Chicken.finalizeSpawn	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::finalize	variant by biome and a random sound variant
 Chicken.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	gap: variant is synced, sound variant is not
@@ -143,7 +143,7 @@ Cow.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::m
 Cow.getBreedOffspring	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::breed	gap: baby copies the first parent's variant, no random parent
 Cow.finalizeSpawn	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::finalize	variant by biome and a random sound variant
 CowVariants	skip:data		cow variants come from the registry data files
-MushroomCow.getWalkTargetValue	port	crates/sunrise-sim/src/mobs/ai.rs::walk_target_value	mycelium 10, anything else by the light: its own override replaces Animal's grass rule, in the stroll's score and the spawn check
+MushroomCow.getWalkTargetValue	port	crates/sunrise-sim/src/mobs/ai/effects.rs::walk_target_value	mycelium 10, anything else by the light: its own override replaces Animal's grass rule, in the stroll's score and the spawn check
 MushroomCow.checkMushroomSpawnRules	port	crates/sunrise-sim/src/mobs/spawn_rules.rs::check_spawn_rules
 MushroomCow.thunderHit	port	crates/sunrise-gameplay/src/game/entities/lightning_server.rs::Game::thunder_hit	swaps colour once per bolt, convert sound
 MushroomCow.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	the type entry

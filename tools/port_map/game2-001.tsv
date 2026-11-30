@@ -13,7 +13,7 @@ SnifferAi.Searching.canStillUse	port	crates/sunrise-sim/src/mobs/animal_brain.rs
 SnifferAi.Searching.stop	port	crates/sunrise-sim/src/mobs/animal_brain.rs::B::do_stop
 SnifferAi.Sniffing.stop	port	crates/sunrise-sim/src/mobs/animal_brain.rs::B::do_stop
 Squid.registerGoals	port	crates/sunrise-sim/src/mobs/aquatic.rs::register
-Squid.getMovementEmission	port	crates/sunrise-sim/src/mobs/ai.rs::movement_sounds	EVENTS: the flop of a beached squid sends the step game event and no sound
+Squid.getMovementEmission	port	crates/sunrise-sim/src/mobs/ai/effects.rs::movement_sounds	EVENTS: the flop of a beached squid sends the step game event and no sound
 Squid.rotateVector	inline	crates/sunrise-sim/src/mobs/aquatic.rs::spawn_ink	xRot then yRot of the body angles, inside spawn_ink
 Squid.finalizeSpawn	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::finalize	S::Squid arm: ageable group with 0.05 baby chance
 Turtle.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	HAS_EGG and LAYING_EGG as entity metadata 18 and 19

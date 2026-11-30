@@ -77,7 +77,7 @@ Creaking.checkEyeBlink	inline	crates/sunrise-sim/src/mobs/creaking.rs::animate	e
 Creaking.knockback	port	crates/sunrise-sim/src/mobs/knockback.rs::Mob::knockback_full
 Creaking.CreakingPathNavigation.createPathFinder	missing		no home-distance node evaluator: `m.extra.home` is read for damage, tearing down and the save, never by the pathfinder
 Creaking.HomeNodeEvaluator.getPathType	missing		no node is marked blocked for being more than 32 blocks from the heart
-Creaking.getHurtSound	port	crates/sunrise-sim/src/mobs/ai.rs::inherited_voice_sounds	the sway while it is bound to a heart, `Monster.getHurtSound` (the hostile hurt) otherwise
+Creaking.getHurtSound	port	crates/sunrise-sim/src/mobs/ai/server.rs::inherited_voice_sounds	the sway while it is bound to a heart, `Monster.getHurtSound` (the hostile hurt) otherwise
 CreakingAi.initCoreActivity	port	crates/sunrise-sim/src/mobs/monster_brain.rs::creaking_packages	core swim, look-at-target and move sink
 CreakingAi.initIdleActivity	port	crates/sunrise-sim/src/mobs/monster_brain.rs::creaking_packages	idle: attack active creakings, look sometimes, stroll, look-walk or do nothing
 CreakingAi.initFightActivity	port	crates/sunrise-sim/src/mobs/monster_brain.rs::creaking_packages	fight: walk to target, melee on a 40 tick cooldown, stop when unreachable
@@ -103,7 +103,7 @@ SulfurCube.onSyncedDataUpdated	skip:other		client copy of the fuse sync; the fus
 SulfurCube.saveToBucketTag	inline	crates/sunrise-sim/src/mobs/sulfur_cube.rs::to_nbt	the bucket keeps the mob NBT, including Age and AgeLocked
 SulfurCube.travelInFluid	inline	crates/sunrise-sim/src/mobs/sulfur_cube.rs::ai_step	buoyancy bob runs in the tick, not in the fluid travel
 SulfurCube.loadFromBucketTag	inline	crates/sunrise-gameplay/src/game/blocks/dispenser.rs::ServerGame::mob_placed	the bucket's lowercase age and age_locked, 0 and false when absent
-SulfurCube.requiresCustomPersistence	port	crates/sunrise-sim/src/mobs/ai.rs::requires_custom_persistence	holding a block or let out of a bucket
+SulfurCube.requiresCustomPersistence	port	crates/sunrise-sim/src/mobs/ai/server.rs::requires_custom_persistence	holding a block or let out of a bucket
 SulfurCube.hurtServer	port	crates/sunrise-sim/src/mobs/sulfur_cube.rs::accepts_damage	fire or explosion primes; a held block shrugs off blows and only knocks back
 SulfurCube.matchingArchetypes	port	crates/sunrise-sim/src/mobs/sulfur_cube.rs::archetype_of	one archetype per item, not a list
 SulfurCube.tickFuse	port	crates/sunrise-sim/src/mobs/sulfur_cube.rs::tick_fuse	gap: minor: fuse countdown and blast, but no leash drop or on-death effects at the blast

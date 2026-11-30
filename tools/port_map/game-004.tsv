@@ -47,7 +47,7 @@ AgeableMob.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_writ
 AgeableMob.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	Age/ForcedAge through NumericTag.intValue; AgeLocked unchanged
 AgeableMob.canBeABaby	port	crates/sunrise-sim/src/mobs/species.rs::can_be_a_baby	false for the frog, parrot, zombie nautilus, camel husk, slime and magma cube, true for the rest of the ageable tree and for the zombie/piglin/zoglin synced flag
 AgeableMob.isBaby	port	crates/sunrise-sim/src/mobs/living.rs::Mob::is_baby	canBeABaby && getAge() < 0: a negative Age alone is not a baby, so the box, voice, breeding, growth and loot stay an adult's
-AgeableMob.canAgeUp	port	crates/sunrise-sim/src/mobs/ai.rs::can_age_up	isBaby && !isAgeLocked: the growing branch of Animal.mobInteract and of the feeding paths, and the age step
+AgeableMob.canAgeUp	port	crates/sunrise-sim/src/mobs/ai/server.rs::can_age_up	isBaby && !isAgeLocked: the growing branch of Animal.mobInteract and of the feeding paths, and the age step
 AnimationState.getTimeInMillis	port	crates/sunrise-sim/src/mobs/keyframes.rs::AnimationState::millis
 AreaEffectCloud.defineSynchedData	port	crates/sunrise-gameplay/src/game/network/lan_entities.rs::Game::lan_projectile_states	radius, waiting and particle for dragon breath and lingering clouds; read back in remote_arrows.rs::remote_projectile_data
 AreaEffectCloud.setRadius	inline	crates/sunrise-gameplay/src/game/items/potions_server.rs::Game::tick_potion_cloud	loaded radius and nonzero per-tick/per-use changes clamp to 0..32
