@@ -40,7 +40,6 @@ def main():
                lab.ROOT / 'crates/sunrise-sim/src/mobs.rs',
                lab.ROOT / 'crates/sunrise-sim/src/breathing.rs',
                lab.ROOT / 'crates/sunrise-sim/src/mobs/ai.rs',
-               lab.ROOT / 'crates/sunrise-sim/src/mobs/ai/breathing_effect_tests.rs',
                lab.ROOT / 'crates/sunrise-sim/src/mobs/living.rs',
                lab.ROOT / 'crates/sunrise-sim/src/mobs/world.rs',
                java_root / 'dev/sunriselab/parity/ParityData.java',
