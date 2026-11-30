@@ -6316,3 +6316,98 @@ mod wither_block_slowdown_tests {
         assert!(ran, "vanilla data is missing");
     }
 }
+
+/// `Mob.serverAiStep`, which `ai_step` calls for a living mob that isn't immobile. With
+/// `pause_movement`, it pauses on goal movement, live breeding birth, or a bee's own hurt
+/// (`Break`), and the rest of the step resumes later without coming back through here. A native
+/// mod takes the step here through `[[native.mixin]]`, where a Java mod's mixin on `serverAiStep`
+/// skips it for a tick (#4678): a cancelling `HEAD` makes it return `Continue(())`, and `ai_step`
+/// goes on as after the step.
+#[sunrise_mod_api_macros::replaceable]
+pub(crate) fn server_ai_step(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    pause_movement: bool,
+) -> ControlFlow<AiPause> {
+    // The staged build's head check: when a native row's copy of this function is
+    // installed, the copy runs instead of this body. A test installs its copy here.
+    #[cfg(test)]
+    if let Some(copy) = server_ai_slot::installed() {
+        return copy(m, w, level, events, pause_movement);
+    }
+    // A Java `int`: past `i32::MAX` it wraps, as there.
+    m.ai.no_action_time = m.ai.no_action_time.wrapping_add(1);
+    // The start of the piglin's, brute's and hoglin's `Brain.tick`: memories that
+    // run out, then the sensors, before the goals that stand in for its behaviours.
+    if matches!(
+        m.species(),
+        Species::Piglin | Species::PiglinBrute | Species::Hoglin
+    ) {
+        super::piglin::brain_start(m, w, events);
+    }
+    // The piglin brain's `StartCelebratingIfTargetDead`, before the target goals
+    // drop the dead target.
+    if m.species() == Species::Piglin {
+        super::piglin::celebrate(m, w);
+    }
+    // A happy ghast set up for its age (ageBoundaryReached runs at once).
+    if m.species() == Species::HappyGhast {
+        super::happy_ghast::ensure_setup(m, Some(w));
+    }
+    // A saddled mount follows its rider instead of its goals.
+    if super::equine::controlled(m) {
+        super::equine::ridden_step(m, w.loop_context);
+        return ControlFlow::Continue(());
+    }
+    super::riders::drive(m, w);
+    let tick_count = i64::from(m.age);
+    let id_based = tick_count + i64::from(m.core.id);
+    let pause_birth = pause_movement && w.asks_live_birth(m.species());
+    {
+        let BorrowedGoalSelectors {
+            mob,
+            targets,
+            goals,
+        } = &mut BorrowedGoalSelectors::new(m);
+        let mut cx = Cx { w, level, events };
+        let force = !(id_based % 2 != 0 && tick_count > 1);
+        // Native mods can install BreathAir in either selector, not just on dolphins.
+        for (selector, phase, breed) in [
+            (targets, SelectorPhase::Targets, false),
+            (goals, SelectorPhase::Goals, pause_birth),
+        ] {
+            if pause_movement {
+                if let Some(paused) = selector.tick_until_pause(mob, &mut cx, force, breed) {
+                    return ControlFlow::Break(goal_pause_to_ai(phase, paused));
+                }
+            } else if force {
+                selector.tick(mob, &mut cx);
+            } else {
+                selector.tick_running(mob, &mut cx, false);
+            }
+        }
+    }
+    finish_server_ai_step_from(m, w, level, events, None, pause_movement, pause_birth)
+}
+
+/// `Mob.isSunBurnTick`: whether the sun reaches a mob that burns in daylight this tick. On
+/// `true` the caller applies the exposure, which may wear its protective equipment instead of
+/// igniting it (`burn_undead`). A native mod answers here through `[[native.mixin]]`, where a
+/// Java mod's mixin on `isSunBurnTick` spares one mob from the sun (#4678).
+#[sunrise_mod_api_macros::replaceable]
+pub(crate) fn sun_burn_tick(m: &mut Mob, w: &MobWorld) -> bool {
+    // Mob.isSunBurnTick: the monsters_burn attribute, not the sky darkness.
+    if m.extra.client_side || !w.monsters_burn {
+        return false;
+    }
+    let (x, y, z) = (
+        m.core.position.x.floor() as i32,
+        m.eye_y().floor() as i32,
+        m.core.position.z.floor() as i32,
+    );
+    let br = w.brightness(x, y, z);
+    let wet = m.fluids.in_water || in_rain(m, w) || in_powder_snow(m, w) || m.was_in_powder_snow;
+    br > 0.5 && m.random.next_float() * 30.0 < (br - 0.4) * 2.0 && !wet && w.can_see_sky(x, y, z)
+}

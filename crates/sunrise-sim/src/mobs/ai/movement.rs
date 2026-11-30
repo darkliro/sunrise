@@ -210,23 +210,3 @@ pub(crate) fn burn_undead(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>)
         }
     }
 }
-
-/// `Mob.isSunBurnTick`: whether the sun reaches a mob that burns in daylight this tick. On
-/// `true` the caller applies the exposure, which may wear its protective equipment instead of
-/// igniting it (`burn_undead`). A native mod answers here through `[[native.mixin]]`, where a
-/// Java mod's mixin on `isSunBurnTick` spares one mob from the sun (#4678).
-#[sunrise_mod_api_macros::replaceable]
-pub(crate) fn sun_burn_tick(m: &mut Mob, w: &MobWorld) -> bool {
-    // Mob.isSunBurnTick: the monsters_burn attribute, not the sky darkness.
-    if m.extra.client_side || !w.monsters_burn {
-        return false;
-    }
-    let (x, y, z) = (
-        m.core.position.x.floor() as i32,
-        m.eye_y().floor() as i32,
-        m.core.position.z.floor() as i32,
-    );
-    let br = w.brightness(x, y, z);
-    let wet = m.fluids.in_water || in_rain(m, w) || in_powder_snow(m, w) || m.was_in_powder_snow;
-    br > 0.5 && m.random.next_float() * 30.0 < (br - 0.4) * 2.0 && !wet && w.can_see_sky(x, y, z)
-}

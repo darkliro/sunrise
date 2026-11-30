@@ -115,6 +115,8 @@ def main():
         lab.ROOT / "Cargo.toml",
         lab.ROOT / "Cargo.lock",
         lab.ROOT / "crates/sunrise-sim/src/mobs/ai.rs",
+        lab.ROOT / "crates/sunrise-sim/src/mobs/ai/tick_state.rs",
+        lab.ROOT / "crates/sunrise-sim/src/mobs/ai/borrowed.rs",
         lab.ROOT / "crates/sunrise-sim/src/mobs/equine.rs",
         lab.ROOT / "crates/sunrise-sim/src/mobs/living.rs",
         lab.ROOT / "crates/sunrise-sim/src/mobs/living/travel.rs",
