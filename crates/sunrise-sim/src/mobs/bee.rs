@@ -329,7 +329,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
 }
 /// The remaining work in `Bee.customServerAiStep` after an owning-level hurt.
 #[derive(Debug)]
-pub(super) enum ServerAiStage {
+pub(crate) enum ServerAiStage {
     Start,
     AfterDrowning { stung: bool },
     AfterStingerExpiry,

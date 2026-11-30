@@ -62,7 +62,7 @@ pub struct Navigation {
 /// A controlling passenger uses the vehicle's actual navigation, but the
 /// passenger's private navigation still ticks in Mob.serverAiStep.
 #[derive(Clone, Debug)]
-pub(super) struct Redirect {
+pub(crate) struct Redirect {
     pub own: Navigation,
     pub body: PathMob,
     pub follow_range: f32,

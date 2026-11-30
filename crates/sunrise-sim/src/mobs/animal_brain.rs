@@ -562,7 +562,7 @@ pub(super) fn tick_until_birth(
 }
 
 #[derive(Debug)]
-pub(super) struct BrainBreed(usize);
+pub(crate) struct BrainBreed(usize);
 
 pub(super) fn resume_after_birth(
     m: &mut Mob,
