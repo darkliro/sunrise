@@ -127,8 +127,15 @@ jobs:
           fi
           skip=false
           if [ "$SCHEDULED" = true ] && [ "$DRY_RUN" = false ]; then
-            # A completed real daily run of this commit: its summary job is named `summary <full sha>`.
-            done=$(python3 tools/ci/daily_summary.py --seen "$sha")
+            # Retry `--seen` against transient API 502s, failing closed so we never file duplicate issues.
+            done=
+            for attempt in 1 2 3; do
+              if done=$(python3 tools/ci/daily_summary.py --seen "$sha"); then break; fi
+              if [ "$attempt" = 3 ]; then
+                echo "::error::daily_summary.py --seen failed after 3 attempts"; exit 1
+              fi
+              sleep $((attempt * 10))
+            done
             if [ -n "$done" ]; then
               skip=true
               echo "### $sha already has a completed daily run: $done" >> "$GITHUB_STEP_SUMMARY"
