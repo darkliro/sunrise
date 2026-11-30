@@ -96,7 +96,7 @@ use self::state::{
     SelectorPhase, goal_pause_to_ai, pause_movement,
 };
 pub(crate) use self::step_motion::*;
-pub(crate) use self::tick_state::*;
+pub use self::tick_state::*;
 pub(super) use step::inherited_step_sound;
 
 use crate::powder_snow::particle_velocity as powder_snow_particle_velocity;
