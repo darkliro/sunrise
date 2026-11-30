@@ -67,8 +67,14 @@ jobs:
           ln -s "$CARGO_TARGET_DIR/parity" .local/parity-target
           export TMPDIR="$DYNA_CI_BUILD/fuzz-tmp"
           echo "TMPDIR=$TMPDIR" >> "$GITHUB_ENV"
-          SUNRISE_DYNA_CACHE=true SUNRISE_PREPARED_CACHE="$DYNA_CI_BUILD/vanilla" SUNRISE_SHARED_SOURCE=/cache/sunrise-local \
-            bash tools/ci/vanilla-data.sh > "$FUZZ_DIR/setup.log" 2>&1
+          # Keep setup.log private on the runner; publish only typed preparation diagnostics or a fixed fallback.
+          if ! SUNRISE_DYNA_CACHE=true SUNRISE_PREPARED_CACHE="$DYNA_CI_BUILD/vanilla" SUNRISE_SHARED_SOURCE=/cache/sunrise-local \
+              bash tools/ci/vanilla-data.sh > "$FUZZ_DIR/setup.log" 2>&1; then
+            if ! grep -E '^::error::preparation ' "$FUZZ_DIR/setup.log" >&2; then
+              echo "::error::vanilla-data.sh failed (reason=unclassified; see private setup.log on runner)" >&2
+            fi
+            exit 1
+          fi
       - name: Virtual display
         run: |
           Xvfb -displayfd 3 -screen 0 1280x1024x24 -nolisten tcp 3> "$RUNNER_TEMP/xvfb-display" > /dev/null 2>&1 &
