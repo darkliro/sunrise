@@ -208,6 +208,17 @@ def unstarted_legs(jobs, results, legs):
             and all(never_started(job) for job in jobs if job["name"].partition(" / ")[0] == leg)}
 
 
+def matrix_not_dispatched(jobs, results, legs):
+    """Whether the daily's shard matrix was not dispatched: its plan succeeded and the placeholder was skipped with zero expanded shard jobs."""
+    if "shards" not in legs or results.get("shards", {}).get("result") not in ("success", "skipped"):
+        return False
+    plan = [job for job in jobs if job["name"] == "shards / plan"]
+    placeholder = [job for job in jobs if job["name"] == "shards / ignored-tests-shards"]
+    return (len(plan) == 1 and plan[0]["conclusion"] == "success"
+            and len(placeholder) == 1 and placeholder[0]["conclusion"] == "skipped"
+            and not any(job["name"].startswith("shards / ignored-tests-shards (") for job in jobs))
+
+
 def job_green(job, fresh_ok):
     return job["conclusion"] == "success" or (
         job["conclusion"] == "skipped" and job["name"].startswith("sdk / ") and fresh_ok)
@@ -310,13 +321,15 @@ def verdicts(jobs, reports, results, legs, parity_report, all_legs):
     fresh_ok = any(job["name"] == FRESH and job["conclusion"] == "success" for job in jobs)
     helpers = failed_helpers(jobs, all_legs)
     unstarted = unstarted_legs(jobs, results, all_legs)
+    not_dispatched = matrix_not_dispatched(jobs, results, all_legs)
     linux_sdk_red = {job["name"] for job in jobs if job["name"] in LINUX_SDK_JOBS and not job_green(job, fresh_ok)}
     if results.get(LINUX_SDK_CALL, {}).get("result", "success") != "success":
         linux_sdk_red.add("sdk")  # the leg's own item (its failed `fresh`, say) is the Linux legs' too
     blocked = []  # the legs that read the Linux SDK and failed only for its missing input
     for job in leg_jobs(jobs, all_legs):
-        if never_started(job) or job["name"].startswith(f"{PARITY} / "):
-            continue  # parity uses its own verdict, including when the job passed
+        if (never_started(job) or (not_dispatched and job["name"] == "shards / ignored-tests-shards")
+                or job["name"].startswith(f"{PARITY} / ")):
+            continue  # a leg this run did not attempt has no job to judge; parity uses its own verdict
         report = report_for(job, reports)
         if report:
             passed |= {(item["package"], item["test"]) for item in report["passed"]}
@@ -366,7 +379,7 @@ def verdicts(jobs, reports, results, legs, parity_report, all_legs):
         if not known(job["name"], all_legs) and not never_started(job):
             unfinished.append((job["name"], job["conclusion"], [], "did not report: a job the summary does not know"))
     names = {job["name"] for job in jobs}
-    if "shards" in all_legs and "shards" not in helpers and "shards" not in unstarted:
+    if "shards" in all_legs and "shards" not in helpers and "shards" not in unstarted and not not_dispatched:
         for expected in expected_shards():
             if expected not in names:
                 unfinished.append((expected, "missing", [], "did not report: the daily matrix has this shard, but "
@@ -376,7 +389,7 @@ def verdicts(jobs, reports, results, legs, parity_report, all_legs):
         result = results.get(leg, {}).get("result", "missing")
         accounted = any(item["leg"].split(" / ", 1)[0] == leg for item in tests) or any(
             entry[0].split(" / ", 1)[0] == leg for entry in unfinished) or leg in blocked
-        if leg in unstarted:
+        if leg in unstarted or (not_dispatched and leg == "shards"):
             continue
         if leg == PARITY:
             parity_jobs = [job for job in jobs if job["name"].startswith(f"{PARITY} / ")]

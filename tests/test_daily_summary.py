@@ -398,6 +398,26 @@ class DailySummaryTests(unittest.TestCase):
         _, out = self.run_summary(api, [])
         self.assertIn("green=false", out, "a skipped shard is missing coverage")
 
+    def test_a_matrix_the_plan_did_not_dispatch_is_not_attempted_rather_than_red(self):
+        # daily 46522578754: plan succeeded and skipped the matrix placeholder with outer result "success" and no shard jobs.
+        jobs = [entry for entry in GREEN_JOBS if not entry["name"].startswith("shards / ")] + [
+            job("shards / plan"), job("shards / ignored-tests-shards", "skipped")]
+        for outer in ("success", "skipped"):
+            api = Api(jobs, issues=[{"number": 9, "title": "Daily: shards / ignored-tests-shards (sunrise-world) did not complete"}])
+            text, out = self.run_summary(api, [], results=dict(LEGS, shards={"result": outer}))
+            self.assertIn("green=false", out, "the shards did not run, so nothing tested them")
+            self.assertEqual(api.writes, [])
+            self.assertNotIn("did not complete", text)
+        # A missing placeholder or a failed/cancelled outer call stays on the red path.
+        for bad_jobs, bad_result in (
+            ([entry for entry in GREEN_JOBS if not entry["name"].startswith("shards / ")] + [job("shards / plan")], "success"),
+            (jobs, "failure"),
+        ):
+            api = Api(bad_jobs)
+            _, out = self.run_summary(api, [], results=dict(LEGS, shards={"result": bad_result}))
+            self.assertIn("green=false", out)
+            self.assertTrue(any(path == "issues" for _, path, _ in api.writes))
+
     def test_a_failed_sdk_build_is_red(self):
         jobs = [job for job in GREEN_JOBS if not job["name"].startswith("sdk")] + [
             job("sdk / fresh"), job("sdk / build windows", "failure", ["Build and collect"])]
