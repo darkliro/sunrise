@@ -1422,6 +1422,14 @@ impl ServerGame<'_> {
                         }
                     };
                     let owner_id_prefix = op["owner_id_prefix"].as_bool().unwrap_or(false);
+                    // The Java oracle's player is op (permission level 4, creative).
+                    // `perm_level` runs the injection as that permission instead,
+                    // so a level-0 case is a survival player with no instabuild.
+                    // The owner is restored right after the handler returns, so
+                    // the probes that follow still run at the oracle's level.
+                    let perm_level = op["perm_level"]
+                        .as_u64()
+                        .map(|level| u8::try_from(level.min(4)).unwrap_or(4));
                     let owner = self
                         .server
                         .serving
@@ -1429,7 +1437,7 @@ impl ServerGame<'_> {
                         .ok_or("command harness: no server")?
                         .owner;
                     let ok = self.in_owner_level(|g| -> Result<bool> {
-                        let (conn, entity_id) = g
+                        let (conn, entity_id, prior) = g
                             .server
                             .lan
                             .as_mut()
@@ -1441,13 +1449,19 @@ impl ServerGame<'_> {
                                     .position(|guest| guest.uuid == owner && guest.placed)?;
                                 // The Java oracle's player is op; the LAN owner
                                 // must be at the same level so the
-                                // permission-gated handlers are reachable.
+                                // permission-gated handlers are reachable. A
+                                // `perm_level` case demotes it for this one
+                                // injection (level 0 => survival, no instabuild)
+                                // and restores what it was afterwards.
+                                let before = h.hub.guests.iter().nth(index)?;
+                                let prior = (before.permission, before.abilities.instabuild);
                                 h.hub.guests.update(index, |guest| {
-                                    guest.permission = 4;
-                                    guest.abilities.instabuild = true;
+                                    guest.permission = perm_level.unwrap_or(4);
+                                    guest.abilities.instabuild =
+                                        perm_level.map_or(true, |level| level >= 2);
                                 });
                                 let guest = h.hub.guests.iter().nth(index)?;
-                                Some((guest.conn, guest.entity_id))
+                                Some((guest.conn, guest.entity_id, prior))
                             })
                             .ok_or("command harness: owner is not connected")?;
                         let body = if owner_id_prefix {
@@ -1458,13 +1472,25 @@ impl ServerGame<'_> {
                         } else {
                             payload.clone()
                         };
-                        let Ok(packet) =
-                            sunrise_protocol::packets::play::Serverbound::decode(id, &body)
-                        else {
-                            return Ok(false);
+                        let ok = match sunrise_protocol::packets::play::Serverbound::decode(id, &body)
+                        {
+                            Ok(packet) => {
+                                g.lan_guest_packet(conn, packet);
+                                true
+                            }
+                            Err(_) => false,
                         };
-                        g.lan_guest_packet(conn, packet);
-                        Ok(true)
+                        if perm_level.is_some()
+                            && let Some(host) = g.server.lan.as_mut()
+                            && let Some(index) =
+                                host.hub.guests.iter().position(|guest| guest.conn == conn)
+                        {
+                            host.hub.guests.update(index, |guest| {
+                                guest.permission = prior.0;
+                                guest.abilities.instabuild = prior.1;
+                            });
+                        }
+                        Ok(ok)
                     })?;
                     out.push_str(
                         &json!({"cmd":format!("#packet_inject {name}"),"messages":[],"results":[[ok,0]]})

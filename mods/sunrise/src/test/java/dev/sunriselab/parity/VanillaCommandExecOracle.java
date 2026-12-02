@@ -118,6 +118,9 @@ public final class VanillaCommandExecOracle {
         final LocalSampleLogger sampleLogger = new LocalSampleLogger(4);
         boolean ran;
         StateTranscript transcript;
+        // The oracle player is op; a `perm_level` injection lowers this for the
+        // handler only, then restores it (level 0 = survival, no instabuild).
+        LevelBasedPermissionSet harnessPermissions = LevelBasedPermissionSet.OWNER;
 
         static Server create(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, long seed, Path script, Path output) throws Exception {
             packs.reload();
@@ -1328,7 +1331,17 @@ public final class VanillaCommandExecOracle {
                             net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener> packet =
                                 (net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener>)
                                     (net.minecraft.network.protocol.Packet<?>) protocol.codec().decode(friendly);
-                            packet.handle(player.connection);
+                            LevelBasedPermissionSet previous = harnessPermissions;
+                            if (op.has("perm_level")) {
+                                harnessPermissions = LevelBasedPermissionSet.forLevel(
+                                    net.minecraft.server.permissions.PermissionLevel.byId(
+                                        op.get("perm_level").getAsInt()));
+                            }
+                            try {
+                                packet.handle(player.connection);
+                            } finally {
+                                harnessPermissions = previous;
+                            }
                         } else {
                         switch (name) {
                             case "punch" -> player.connection.handlePunch(
@@ -1645,7 +1658,7 @@ public final class VanillaCommandExecOracle {
             return key;
         }
 
-        @Override public LevelBasedPermissionSet getProfilePermissions(NameAndId nameAndId) { return LevelBasedPermissionSet.OWNER; }
+        @Override public LevelBasedPermissionSet getProfilePermissions(NameAndId nameAndId) { return harnessPermissions; }
         @Override protected SampleLogger getTickTimeLogger() { return sampleLogger; }
         @Override public boolean isTickTimeLoggingEnabled() { return false; }
         @Override public SystemReport fillServerSystemReport(SystemReport report) { return report; }
@@ -1660,7 +1673,13 @@ public final class VanillaCommandExecOracle {
         @Override public boolean useNativeTransport() { return false; }
         @Override public boolean isPublished() { return false; }
         @Override public boolean shouldInformAdmins() { return true; }
-        @Override public boolean isSingleplayerOwner(NameAndId nameAndId) { return nameAndId.name().equalsIgnoreCase("Player"); }
+        // A permission-0 injection must not inherit the singleplayer owner's
+        // shortcuts (e.g. `handleChangeDifficulty` accepts the owner without a
+        // permission), so the oracle stops being the owner while demoted.
+        @Override public boolean isSingleplayerOwner(NameAndId nameAndId) {
+            return harnessPermissions.level() == net.minecraft.server.permissions.PermissionLevel.OWNERS
+                && nameAndId.name().equalsIgnoreCase("Player");
+        }
         @Override public int getMaxPlayers() { return 8; }
     }
 

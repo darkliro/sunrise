@@ -20,12 +20,21 @@ full matrix batched, cross-compares every per-case probe, and bisects a run
 that crashes so one bad packet cannot hide the rest.
 
 Usage: python3 tools/packet_inject_mega.py [--binary PATH] [--only a,b]
-       [--keep] [--list]
+       [--perm-level 0|4] [--neutrality] [--keep] [--list]
+
+`--perm-level 4` (default) is the permission-4 + instabuild pass: every handler
+is reachable, matching the op Java oracle.  `--perm-level 0` runs the same 64
+payloads as a survival player with no instabuild and permission level 0, and
+records the state before and after the injection: a privileged packet must be
+refused with no side effect on both engines.  `--neutrality` re-runs an
+eight-packet permission-0 sample Alone, Batched and Shuffled to show the batch
+does not change a case's records.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import shutil
 import struct
@@ -94,11 +103,13 @@ def cmd(text, record=True):
     return {'op': 'cmd', 'cmd': text, 'record': record}
 
 
-def packet(name, payload: bytes, owner_id_prefix=False):
+def packet(name, payload: bytes, owner_id_prefix=False, perm_level=None):
     pid = PACKETS.index(name)
     op = {'op': 'packet_inject', 'name': name, 'payload_hex': payload.hex(), 'id': pid}
     if owner_id_prefix:
         op['owner_id_prefix'] = True
+    if perm_level is not None:
+        op['perm_level'] = perm_level
     return op
 
 
@@ -335,7 +346,46 @@ KNOWN_RACY = {
     'edit_book': "vanilla's book text filter completes asynchronously; solo case is exact",
 }
 
+# Handlers a survival player (permission 0, no instabuild) must not run.  Every
+# one is permission- or creative-gated in vanilla 26.3; the permission-0 pass
+# asserts the before/after probes are identical on both engines.
+PRIVILEGED = {
+    'change_difficulty', 'change_game_mode', 'set_game_rule', 'lock_difficulty',
+    'set_command_block', 'set_command_minecart', 'set_structure_block',
+    'set_jigsaw_block', 'jigsaw_generate', 'set_test_block',
+    'test_instance_block_action', 'set_creative_mode_slot',
+    'entity_tag_query', 'block_entity_tag_query',
+}
+
+# A tag query's whole effect is its out-of-band reply; refusing it leaves no
+# state behind either, so the state probes can only prove "no side effect",
+# not "refused".  Every other privileged packet has a state witness.
+REPLY_ONLY = {'entity_tag_query', 'block_entity_tag_query'}
+
+# Probes added to every permission-0 case, so the pass also covers side effects
+# outside the packet's own state: game mode, difficulty, a game rule and the held
+# item.  A privileged packet must leave all of them untouched.
+PERM0_EXTRA_PROBES = [
+    cmd('/execute if entity @s[gamemode=survival]'),
+    cmd('/execute if entity @s[gamemode=creative]'),
+    cmd('/difficulty'),
+    cmd('/gamerule keep_inventory'),
+    cmd('/data get entity @s SelectedItem.id'),
+]
+
+# Privileged packets are what a batch could leak across cases (a refused command
+# block edit must not be applied by a later case), so the sample is all of them
+# plus `change_difficulty` and `set_game_rule`.
+NEUTRALITY_SAMPLE = [
+    'change_difficulty', 'change_game_mode', 'set_command_block',
+    'set_command_minecart', 'set_structure_block', 'set_jigsaw_block',
+    'set_test_block', 'set_creative_mode_slot',
+]
+
 SETUP = [
+    # The two worlds are created with different default difficulties (vanilla
+    # Normal, Sunrise Easy); normalise both before the per-case probes.
+    cmd('/difficulty normal'),
     cmd('/gamerule spawn_mobs false'), cmd('/gamerule advance_time false'),
     cmd('/gamerule advance_weather false'), cmd('/gamerule random_tick_speed 0'),
     cmd('/gamerule keep_inventory false'), cmd('/gamemode creative'),
@@ -350,13 +400,19 @@ def unrecorded(ops):
     return [dict(op, record=False) if op.get('op') == 'cmd' else op for op in ops]
 
 
-def group(name):
-    setup, payload, probes, *rest = CASES[name]
+def group(name, perm_level=None):
+    setup, payload, case_probes, *rest = CASES[name]
     owner_prefix = bool(rest and rest[0])
-    reset = [cmd('/gamemode creative'), cmd('/tp @s 8.5 230 8.5 0 0'), cmd('/clear @s')]
+    gamemode = '/gamemode survival' if perm_level == 0 else '/gamemode creative'
+    reset = [cmd(gamemode), cmd('/difficulty normal'),
+             cmd('/tp @s 8.5 230 8.5 0 0'), cmd('/clear @s')]
     settle = [{'op': 'tick', 'n': 20}] if name == 'edit_book' else []
-    return [name, [*unrecorded(reset), *unrecorded(setup),
-                   packet(name, payload, owner_prefix), *settle, *probes]]
+    post = [*case_probes, *PERM0_EXTRA_PROBES] if perm_level is not None else case_probes
+    # A permission-0 case records the same probes before the injection too, so
+    # the report can tell "refused without a side effect" from "applied".
+    pre = [dict(op, record=True) for op in post] if perm_level is not None else []
+    return [name, [*unrecorded(reset), *unrecorded(setup), *pre,
+                   packet(name, payload, owner_prefix, perm_level), *settle, *post]]
 
 
 def run(groups, label, binary):
@@ -398,13 +454,14 @@ def canonical(record):
     return json.dumps(record, sort_keys=True, ensure_ascii=False)
 
 
-def bisect(names, binary):
+def bisect(names, binary, perm_level=None):
     """Run one group per case after a crash, so a single bad packet is isolated."""
     out = {}
     bad = []
+    suffix = '-perm0' if perm_level is not None else ''
     for name in names:
         try:
-            result = run([group(name)], f'solo-{name}', binary)
+            result = run([group(name, perm_level)], f'solo{suffix}-{name}', binary)
             out[name] = result['cases'][name]
         except Exception as error:  # noqa: BLE001 - reported per case
             out[name] = {'error': str(error)[:800]}
@@ -412,10 +469,78 @@ def bisect(names, binary):
     return out, bad
 
 
+def analyse(per, names, perm_level):
+    """One row per case; permission-0 rows also say whether the state moved."""
+    rows = []
+    for name in names:
+        row = {'name': name, 'id': PACKETS.index(name)}
+        java = per[name].get('java')
+        sun = per[name].get('sunrise')
+        if java is None or sun is None:
+            row['cross_engine'] = False
+            row['error'] = per[name].get('error', 'missing records')
+            rows.append(row)
+            continue
+        marker = f'#packet_inject {name}'
+
+        def at(records):
+            return next((i for i, r in enumerate(records) if r.get('cmd') == marker), None)
+
+        jidx, sidx = at(java), at(sun)
+        row['java_decode'] = (java[jidx].get('results', [[None]])[0][0]
+                              if jidx is not None else None)
+        row['sunrise_decode'] = (sun[sidx].get('results', [[None]])[0][0]
+                                 if sidx is not None else None)
+        row['cross_engine'] = [canonical(r) for r in java] == [canonical(r) for r in sun]
+        row['privileged'] = name in PRIVILEGED
+        row['state_observable'] = name not in REPLY_ONLY
+        row['java_no_side_effect'] = (
+            jidx is not None and canonical(java[:jidx]) == canonical(java[jidx + 1:]))
+        row['sunrise_no_side_effect'] = (
+            sidx is not None and canonical(sun[:sidx]) == canonical(sun[sidx + 1:]))
+        row['no_state_change'] = bool(row['java_no_side_effect']
+                                      and row['sunrise_no_side_effect'])
+        if not row['cross_engine']:
+            row['java'] = java
+            row['sunrise'] = sun
+        rows.append(row)
+    return rows
+
+
+def neutrality(binary, perm_level=0):
+    """Alone == Batched == Shuffled for the permission-0 privileged sample."""
+    modes = {'alone': {}, 'batched': {}, 'shuffled': {}}
+    for name in NEUTRALITY_SAMPLE:
+        result = run([group(name, perm_level)], f'neutral-alone-{name}', binary)
+        modes['alone'][name] = result['cases'][name]
+    batched = run([group(n, perm_level) for n in NEUTRALITY_SAMPLE], 'neutral-batched', binary)
+    modes['batched'] = batched['cases']
+    order = list(NEUTRALITY_SAMPLE)
+    random.Random(0).shuffle(order)
+    shuffled = run([group(n, perm_level) for n in order], 'neutral-shuffled', binary)
+    modes['shuffled'] = shuffled['cases']
+    rows = []
+    identical = True
+    for name in NEUTRALITY_SAMPLE:
+        per_mode = {mode: {engine: [canonical(r) for r in modes[mode][name][engine]]
+                           for engine in ('java', 'sunrise')}
+                    for mode in modes}
+        same = all(len({tuple(per_mode[m][e]) for m in modes}) == 1
+                   for e in ('java', 'sunrise'))
+        identical = identical and same
+        rows.append({'name': name, 'same': same, 'modes': per_mode})
+    return {'perm_level': perm_level, 'sample': NEUTRALITY_SAMPLE,
+            'shuffled_order': order, 'identical': identical, 'rows': rows}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=Path('/srv/build/target/fast/sunrise-client'))
     parser.add_argument('--only')
+    parser.add_argument('--perm-level', type=int, choices=(0, 4), default=4,
+                        help='4 (default): op + instabuild; 0: survival, no instabuild')
+    parser.add_argument('--neutrality', action='store_true',
+                        help='run the permission-0 sample Alone, Batched and Shuffled')
     parser.add_argument('--keep', action='store_true')
     parser.add_argument('--list', action='store_true')
     args = parser.parse_args(argv)
@@ -424,6 +549,7 @@ def main(argv=None):
               f'{len(EXCLUDED)} excluded')
         for name in PACKETS:
             print(f'{PACKETS.index(name):2d} {name:32s}',
+                  'privileged' if name in PRIVILEGED else '',
                   'excluded' if name in EXCLUDED else 'injected' if name in CASES else 'MISSING')
         return 0
     RUN.mkdir(parents=True, exist_ok=True)
@@ -435,56 +561,79 @@ def main(argv=None):
         wanted = set(args.only.split(','))
         names = [n for n in names if n in wanted]
 
+    if args.neutrality:
+        started = time.monotonic()
+        result = neutrality(args.binary)
+        result['seconds'] = round(time.monotonic() - started, 2)
+        (RUN / 'neutrality-perm0.json').write_text(
+            json.dumps(result, indent=2) + '\n', encoding='utf-8')
+        print(json.dumps({'sample': result['sample'], 'identical': result['identical'],
+                          'shuffled_order': result['shuffled_order'],
+                          'seconds': result['seconds']}, indent=2))
+        for row in result['rows']:
+            if not row['same']:
+                print('DIFF', row['name'], json.dumps(row, ensure_ascii=False)[:1200])
+        return 0 if result['identical'] else 1
+
+    # Both levels record the same probes before and after the injection, so the
+    # report shows a privileged packet applying at level 4 and being refused
+    # quietly at level 0.
+    perm_level = args.perm_level
+    suffix = '-perm0' if perm_level is not None else ''
     started = time.monotonic()
     per = None
     isolated = []
     try:
-        result = run([group(n) for n in names], 'batched', args.binary)
+        result = run([group(n, perm_level) for n in names], f'batched{suffix}', args.binary)
         per = result['cases']
         seconds = result['seconds']
     except Exception as error:  # noqa: BLE001 - bisected below
         print('batched run failed, isolating per packet:', str(error)[:400])
-        per, isolated = bisect(names, args.binary)
+        per, isolated = bisect(names, args.binary, perm_level)
         seconds = round(time.monotonic() - started, 2)
 
-    rows = []
-    for name in names:
-        row = {'name': name, 'id': PACKETS.index(name)}
-        java = per[name].get('java')
-        sun = per[name].get('sunrise')
-        if java is None or sun is None:
-            row['cross_engine'] = False
-            row['error'] = per[name].get('error', 'missing records')
-            rows.append(row)
-            continue
-        row['java_decode'] = java[0].get('results', [[None]])[0][0]
-        row['sunrise_decode'] = sun[0].get('results', [[None]])[0][0]
-        row['cross_engine'] = [canonical(r) for r in java] == [canonical(r) for r in sun]
-        if not row['cross_engine']:
-            row['java'] = java
-            row['sunrise'] = sun
-        rows.append(row)
-
+    rows = analyse(per, names, perm_level)
     new_diffs = [r['name'] for r in rows
                  if not r.get('cross_engine') and r['name'] not in KNOWN_RACY]
     report = {
-        'domain': 'packets', 'inventory': len(PACKETS), 'injected': len(names),
+        'domain': 'packets', 'perm_level': args.perm_level,
+        'inventory': len(PACKETS), 'injected': len(names),
         'excluded': EXCLUDED, 'known_racy': KNOWN_RACY, 'seconds': seconds,
         'decode_ok': {'java': sum(1 for r in rows if r.get('java_decode')),
                       'sunrise': sum(1 for r in rows if r.get('sunrise_decode'))},
         'cross_engine_ok': sum(1 for r in rows if r.get('cross_engine')),
         'new_diffs': new_diffs, 'isolated': isolated, 'rows': rows,
     }
-    (RUN / 'packet-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
-    print(json.dumps({k: report[k] for k in ('inventory', 'injected', 'seconds',
-                                             'decode_ok', 'cross_engine_ok',
+    report['privileged'] = sorted(PRIVILEGED)
+    report['no_state_change'] = sum(1 for r in rows if r.get('no_state_change'))
+    report['privileged_reply_only'] = sorted(REPLY_ONLY)
+    report['privileged_refused'] = sorted(
+        r['name'] for r in rows if r.get('privileged') and r.get('state_observable')
+        and r.get('no_state_change'))
+    report['privileged_applied'] = sorted(
+        r['name'] for r in rows if r.get('privileged') and r.get('state_observable')
+        and r.get('no_state_change') is False)
+    report['side_effect_mismatch'] = sorted(
+        r['name'] for r in rows if r.get('privileged')
+        and r.get('java_no_side_effect') != r.get('sunrise_no_side_effect'))
+    report_path = RUN / ('packet-report-perm0.json' if perm_level == 0
+                         else 'packet-report.json')
+    report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps({k: report[k] for k in ('perm_level', 'inventory', 'injected',
+                                             'seconds', 'decode_ok', 'cross_engine_ok',
                                              'new_diffs', 'isolated')}, indent=2))
+    print(json.dumps({k: report[k] for k in ('no_state_change',
+                                             'privileged_refused',
+                                             'privileged_applied',
+                                             'privileged_reply_only',
+                                             'side_effect_mismatch')}, indent=2))
     for row in rows:
         if not row.get('cross_engine'):
             print('DIFF', row['name'], json.dumps(row, ensure_ascii=False)[:900])
     if not args.keep:
         for path in RUN.iterdir():
-            if path.name != 'packet-report.json':
+            if path.name not in ('packet-report.json', 'packet-report-perm0.json',
+                                 'neutrality-perm0.json'):
                 shutil.rmtree(path, ignore_errors=True) if path.is_dir() else path.unlink()
     return 0 if not new_diffs and not isolated else 1
 
