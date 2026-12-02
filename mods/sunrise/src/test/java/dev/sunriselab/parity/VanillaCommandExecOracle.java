@@ -104,6 +104,14 @@ public final class VanillaCommandExecOracle {
         var output=net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING,level.registryAccess());entity.saveWithoutId(output);raw.addProperty("nbt",output.buildResult().toString());return raw;
     }
 
+    static void writeVarInt(io.netty.buffer.ByteBuf out, int value) {
+        while ((value & ~0x7F) != 0) {
+            out.writeByte((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        out.writeByte(value);
+    }
+
     static final class Server extends MinecraftServer {
         final Path script;
         final Path output;
@@ -1289,6 +1297,68 @@ public final class VanillaCommandExecOracle {
                             net.minecraft.core.Direction.from3DDataValue(face), pos, false);
                         player.gameMode.useItemOn(player, player.level(), player.getMainHandItem(),
                             net.minecraft.world.InteractionHand.MAIN_HAND, hit);
+                    }
+                    case "packet_inject" -> {
+                        String name = op.get("name").getAsString();
+                        byte[] payload = java.util.HexFormat.of().parseHex(
+                            op.has("payload_hex") ? op.get("payload_hex").getAsString() : "");
+                        io.netty.buffer.ByteBuf buf = io.netty.buffer.Unpooled.wrappedBuffer(payload);
+                        net.minecraft.network.FriendlyByteBuf friendly = new net.minecraft.network.FriendlyByteBuf(buf);
+                        if (op.has("id")) {
+                            // Full inbound matrix: decode the *body after the id*
+                            // with vanilla's own bound play protocol, then run the
+                            // packet's real handler. `owner_id_prefix` prepends the
+                            // owner's network id as the body's first VarInt.
+                            int id = op.get("id").getAsInt();
+                            io.netty.buffer.ByteBuf framed = io.netty.buffer.Unpooled.buffer();
+                            writeVarInt(framed, id);
+                            if (op.has("owner_id_prefix") && op.get("owner_id_prefix").getAsBoolean()) {
+                                writeVarInt(framed, player.getId());
+                            }
+                            framed.writeBytes(payload);
+                            friendly = new net.minecraft.network.FriendlyByteBuf(framed);
+                            var protocol = net.minecraft.network.protocol.game.GameProtocols.SERVERBOUND_TEMPLATE
+                                .bind(b -> new net.minecraft.network.RegistryFriendlyByteBuf(
+                                          b, player.level().registryAccess()),
+                                      new net.minecraft.network.protocol.game.GameProtocols.Context() {
+                                          public boolean hasInfiniteMaterials() { return true; }
+                                          public boolean canUseCommandBlocks() { return true; }
+                                      });
+                            @SuppressWarnings("unchecked")
+                            net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener> packet =
+                                (net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener>)
+                                    (net.minecraft.network.protocol.Packet<?>) protocol.codec().decode(friendly);
+                            packet.handle(player.connection);
+                        } else {
+                        switch (name) {
+                            case "punch" -> player.connection.handlePunch(
+                                net.minecraft.network.protocol.game.ServerboundPunchPacket.INSTANCE);
+                            case "set_carried_item" -> player.connection.handleSetCarriedItem(
+                                net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket.STREAM_CODEC.decode(friendly));
+                            case "player_command" -> player.connection.handlePlayerCommand(
+                                net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.STREAM_CODEC.decode(friendly));
+                            case "player_input" -> player.connection.handlePlayerInput(
+                                net.minecraft.network.protocol.game.ServerboundPlayerInputPacket.STREAM_CODEC.decode(friendly));
+                            case "move_player_pos" -> player.connection.handleMovePlayer(
+                                net.minecraft.network.protocol.game.ServerboundMovePlayerPacket.Pos.STREAM_CODEC.decode(friendly));
+                            case "pick_item_from_block" -> player.connection.handlePickItemFromBlock(
+                                net.minecraft.network.protocol.game.ServerboundPickItemFromBlockPacket.STREAM_CODEC.decode(buf));
+                            case "change_difficulty" -> player.connection.handleChangeDifficulty(
+                                net.minecraft.network.protocol.game.ServerboundChangeDifficultyPacket.STREAM_CODEC.decode(buf));
+                            case "use_item_on" -> player.connection.handleUseItemOn(
+                                net.minecraft.network.protocol.game.ServerboundUseItemOnPacket.STREAM_CODEC.decode(friendly));
+                            default -> throw new IllegalStateException("packet_inject: unknown name " + name);
+                        }
+                        }
+                        JsonObject record = new JsonObject();
+                        record.addProperty("cmd", "#packet_inject " + name);
+                        record.add("messages", new JsonArray());
+                        JsonArray results = new JsonArray();
+                        JsonArray row = new JsonArray();
+                        row.add(true); row.add(0);
+                        results.add(row);
+                        record.add("results", results);
+                        out.append(gson.toJson(record)).append('\n');
                     }
                     case "crafter_tick" -> {
                         JsonArray p = op.getAsJsonArray("pos");

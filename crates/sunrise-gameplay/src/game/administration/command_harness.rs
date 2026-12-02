@@ -1387,6 +1387,91 @@ impl ServerGame<'_> {
                         Ok(())
                     })?;
                 }
+                "packet_inject" => {
+                    // A fixed protocol payload decoded by the shared Serverbound
+                    // codec, then delivered through the connected owner's normal
+                    // LAN packet route. Probes after the op compare the state.
+                    let name = op["name"]
+                        .as_str()
+                        .ok_or("packet_inject: no name")?;
+                    let hex = op["payload_hex"].as_str().unwrap_or("");
+                    if hex.len() % 2 != 0 {
+                        return Err("packet_inject: odd payload_hex".into());
+                    }
+                    let payload: Vec<u8> = (0..hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+                        .collect::<std::result::Result<_, _>>()
+                        .map_err(|_| "packet_inject: bad payload_hex")?;
+                    use sunrise_protocol::ids::play::serverbound as ids;
+                    // The full inbound matrix passes the protocol id directly;
+                    // the eight named Wave-2 cases keep their names for old scripts.
+                    let id = if let Some(id) = op["id"].as_i64() {
+                        i32::try_from(id).map_err(|_| "packet_inject: id out of range")?
+                    } else {
+                        match name {
+                            "punch" => ids::PUNCH,
+                            "set_carried_item" => ids::SET_CARRIED_ITEM,
+                            "player_command" => ids::PLAYER_COMMAND,
+                            "player_input" => ids::PLAYER_INPUT,
+                            "move_player_pos" => ids::MOVE_PLAYER_POS,
+                            "pick_item_from_block" => ids::PICK_ITEM_FROM_BLOCK,
+                            "change_difficulty" => ids::CHANGE_DIFFICULTY,
+                            "use_item_on" => ids::USE_ITEM_ON,
+                            other => return Err(format!("packet_inject: unknown name {other}").into()),
+                        }
+                    };
+                    let owner_id_prefix = op["owner_id_prefix"].as_bool().unwrap_or(false);
+                    let owner = self
+                        .server
+                        .serving
+                        .as_ref()
+                        .ok_or("command harness: no server")?
+                        .owner;
+                    let ok = self.in_owner_level(|g| -> Result<bool> {
+                        let (conn, entity_id) = g
+                            .server
+                            .lan
+                            .as_mut()
+                            .and_then(|h| {
+                                let index = h
+                                    .hub
+                                    .guests
+                                    .iter()
+                                    .position(|guest| guest.uuid == owner && guest.placed)?;
+                                // The Java oracle's player is op; the LAN owner
+                                // must be at the same level so the
+                                // permission-gated handlers are reachable.
+                                h.hub.guests.update(index, |guest| {
+                                    guest.permission = 4;
+                                    guest.abilities.instabuild = true;
+                                });
+                                let guest = h.hub.guests.iter().nth(index)?;
+                                Some((guest.conn, guest.entity_id))
+                            })
+                            .ok_or("command harness: owner is not connected")?;
+                        let body = if owner_id_prefix {
+                            let mut w = sunrise_core::vanilla_bytes::Writer::new();
+                            w.varint(entity_id);
+                            w.bytes(&payload);
+                            w.data
+                        } else {
+                            payload.clone()
+                        };
+                        let Ok(packet) =
+                            sunrise_protocol::packets::play::Serverbound::decode(id, &body)
+                        else {
+                            return Ok(false);
+                        };
+                        g.lan_guest_packet(conn, packet);
+                        Ok(true)
+                    })?;
+                    out.push_str(
+                        &json!({"cmd":format!("#packet_inject {name}"),"messages":[],"results":[[ok,0]]})
+                            .to_string(),
+                    );
+                    out.push('\n');
+                }
                 "crafter_tick" => {
                     let [x, y, z] =
                         std::array::from_fn(|i| op["pos"][i].as_i64().unwrap_or(0) as i32);
