@@ -1,0 +1,92 @@
+[
+ {
+  "id": "entity:Vex",
+  "reason": "Family A /summon NBT drift: vanilla omits LifeTicks; live tag exposes life_ticks.",
+  "repro": "tools/repro_turbo_entity_Vex.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "entity:Phantom",
+  "reason": "Family A /summon NBT drift: vanilla omits Size; live tag exposes size.",
+  "repro": "tools/repro_turbo_entity_Phantom.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "entity:Pig",
+  "reason": "Family A /summon NBT drift: Saddle is equipment in 26.3; legacy flag still readable.",
+  "repro": "tools/repro_turbo_entity_Pig.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "entity:Strider",
+  "reason": "Family A /summon NBT drift: Saddle is equipment in 26.3; legacy flag still readable.",
+  "repro": "tools/repro_turbo_entity_Strider.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "entity:Wolf",
+  "reason": "Family A /summon NBT drift: vanilla omits AngerTime (memory/end-time); raw key retained.",
+  "repro": "tools/repro_turbo_entity_Wolf.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "entity:Frog",
+  "reason": "Family A /summon NBT drift: vanilla saves Variant as lowercase variant; live tag exposes Variant.",
+  "repro": "tools/repro_turbo_entity_Frog.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "entity:ItemFrame",
+  "reason": "Family A /summon NBT drift: NoAI/PersistenceRequired are Mob-only; both present and readable.",
+  "repro": "tools/repro_turbo_entity_ItemFrame.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "ai_tick:Frog",
+  "reason": "Family A /summon NBT drift (duplicate of entity:Frog): Variant exposed, vanilla omits it.",
+  "repro": "tools/repro_turbo_ai_tick_Frog.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "ai_tick:ZombifiedPiglin",
+  "reason": "Family A /summon NBT drift: AngerTime exposed, vanilla omits it on zombified piglin.",
+  "repro": "tools/repro_turbo_ai_tick_ZombifiedPiglin.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "block_entity:HopperBlock",
+  "reason": "Family B /data merge NBT overwritten on tick/encode: after-tick TransferCooldown 7 -> -1.",
+  "repro": "tools/repro_turbo_block_entity_HopperBlock.py",
+  "issue": "#7955"
+ },
+ {
+  "id": "block_entity:ComparatorBlock",
+  "reason": "Family B /data merge NBT overwritten on tick/encode: after-tick OutputSignal 7 -> 0.",
+  "repro": "tools/repro_turbo_block_entity_ComparatorBlock.py",
+  "issue": "#7955"
+ },
+ {
+  "id": "ai_tick_rest:end_crystal",
+  "reason": "Family A /summon NBT drift: Motion supplied in the summon tag is not applied to end_crystal (vanilla 0.25, Sunrise 0).",
+  "repro": "tools/repro_turbo_ai_tick_rest_end_crystal.py",
+  "issue": "#538"
+ },
+ {
+  "id": "ai_tick_ground:Pig",
+  "reason": "Family A duplicate (grounded variant): vanilla omits Saddle; live tag exposes it.",
+  "repro": "tools/repro_turbo_ai_tick_ground_Pig.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "ai_tick_ground:Wolf",
+  "reason": "Family A duplicate (grounded variant): vanilla omits AngerTime; live tag exposes it.",
+  "repro": "tools/repro_turbo_ai_tick_ground_Wolf.py",
+  "issue": "#7954"
+ },
+ {
+  "id": "ai_tick_ground:ZombifiedPiglin",
+  "reason": "Family A duplicate (grounded variant): vanilla omits AngerTime; live tag exposes it.",
+  "repro": "tools/repro_turbo_ai_tick_ground_ZombifiedPiglin.py",
+  "issue": "#7954"
+ }
+]
