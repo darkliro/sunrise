@@ -180,25 +180,35 @@ jobs:
         run: |
           [ -n "${DYNA_CI_KEEP:-}" ] || exit 0   # GitHub-hosted: keep existing test-time fetch
           root="$DYNA_CI_KEEP/neoforge/$NEOFORGE_COMMIT"
-          if [ ! -d "$root/src/generated/resources/data" ]; then
+          data="$root/src/generated/resources/data"
+          if [ ! -d "$data" ]; then
+            # One publisher per revision; flock is released on exit or SIGKILL, so a stale file never blocks.
             mkdir -p "$DYNA_CI_KEEP/neoforge"
-            archive="$DYNA_CI_KEEP/neoforge/$NEOFORGE_COMMIT.tar.gz"
-            if [ ! -f "$archive" ]; then
-              tmp_archive="$archive.new.$$"
-              curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
-                -o "$tmp_archive" "https://github.com/neoforged/NeoForge/archive/$NEOFORGE_COMMIT.tar.gz"
-              echo "$NEOFORGE_SHA256  $tmp_archive" | sha256sum -c --quiet
-              mv -f "$tmp_archive" "$archive"
+            exec 9>"$DYNA_CI_KEEP/neoforge/$NEOFORGE_COMMIT.publish.lock"
+            if ! flock -w 600 9; then
+              if ! [ -d "$data" ]; then
+                echo "::error::timed out waiting for another job to publish NeoForge $NEOFORGE_COMMIT"
+                exit 1
+              fi
             fi
-            stage="$root.new.$$"
-            rm -rf "$stage" && mkdir -p "$stage"
-            tar -xzf "$archive" -C "$stage" --strip-components=1
-            if [ ! -d "$root/src/generated/resources/data" ]; then
+            # Re-check under the lock: the winner may have published while this job waited.
+            if [ ! -d "$data" ]; then
+              archive="$DYNA_CI_KEEP/neoforge/$NEOFORGE_COMMIT.tar.gz"
+              if [ ! -f "$archive" ]; then
+                tmp_archive="$archive.new.$$"
+                curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+                  -o "$tmp_archive" "https://github.com/neoforged/NeoForge/archive/$NEOFORGE_COMMIT.tar.gz" 9>&-
+                echo "$NEOFORGE_SHA256  $tmp_archive" | sha256sum -c --quiet
+                mv -f "$tmp_archive" "$archive"
+              fi
+              stage="$root.new.$$"
+              rm -rf "$stage" && mkdir -p "$stage"
+              tar -xzf "$archive" -C "$stage" --strip-components=1 9>&-
+              # One rename publishes a complete stage; a tree that passed the check is never removed.
               rm -rf "$root"
-              mv "$stage" "$root"
-            else
-              rm -rf "$stage"
+              mv -T "$stage" "$root"
             fi
+            exec 9>&-
           fi
           echo "SUNRISE_NEOFORGE_ROOT=$root" >> "$GITHUB_ENV"
       - name: Run the ignored tests that need prepared data
