@@ -33,7 +33,7 @@ OPS = [
     setup('/summon minecraft:dragon_fireball 4.5 201 7.5 {Tags:["repro"],Motion:[1.0,0.0,0.0]}', 'summon'),
     cmd('/execute if entity @e[type=minecraft:dragon_fireball,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1]', 'identity-summon', 1),
     {'op': 'tick', 'n': 30, 'record': True},
-    cmd('/execute if entity @e[type=minecraft:dragon_fireball,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1]', 'projectile-consumed', 0),
+    cmd('/execute unless entity @e[type=minecraft:dragon_fireball,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1]', 'projectile-consumed', 1),
     cmd('/execute if entity @e[type=minecraft:area_effect_cloud,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1]', 'witness-area-effect-cloud'),
 ]
 CLUSTER = cluster('ai_tick_rest:dragon_fireball', 'dragon fireball impact side effect', OPS)

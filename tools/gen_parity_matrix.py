@@ -61,6 +61,29 @@ def runtime():
     return _RUNTIME
 
 
+# Mirrors the command runner's record predicate: ALWAYS plus cmd/tick/random_tick gates.
+ALWAYS_RECORDED = frozenset({
+    'falling', 'destroy_progress', 'weather_state', 'chunk_ready', 'server_distances',
+    'map_state', 'frame_map_state', 'light', 'player_state', 'player_loop', 'mob_anger',
+    'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'map_files',
+    'merchant_state', 'merchant_saved_stats',
+})
+
+
+def writes_record(op):
+    """Whether a producer writes a record for `op`, matching the runner's predicate."""
+    name = op.get('op')
+    if name == 'cmd':
+        return op.get('record') is not False
+    if name in ('tick', 'random_tick'):
+        return op.get('record') is True
+    return name in ALWAYS_RECORDED
+
+
+def recorded_ops(ops):
+    return [op for op in ops if writes_record(op)]
+
+
 def load(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
@@ -465,11 +488,11 @@ def block_entity_clusters(b: Builder, limit=None, picks=None, tick_n=1):
                 continue
             merged.append((key, value))
             ops.append(setup(f'/data merge block {x} {y} {z} {{{key}:{value}}}', f'merge-{key}'))
-            ops.append(witness(f'/execute if data block {x} {y} {z} {key}', f'merged-before-{key}'))
+            ops.append(witness(f'/execute if data block {x} {y} {z} {key}', f'merged-{key}'))
         if has_items:
             ops.append(setup(f'/data merge block {x} {y} {z} '
                              '{Items:[{Slot:0b,id:"minecraft:coal",count:3}]}', 'merge-items'))
-            ops.append(witness(f'/execute if data block {x} {y} {z} Items[0].id', 'merged-before-items'))
+            ops.append(witness(f'/execute if data block {x} {y} {z} Items[0].id', 'merged-items'))
         ops.append(cmd(f'/clone {x} {y} {z} {x} {y} {z} {cx} {y} {z}', 'clone', expect_result=1))
         ops.append(witness(f'/execute if block {cx} {y} {z} {block}', 'clone-identity'))
         for key, _value in merged:
@@ -596,6 +619,10 @@ def entity_clusters(b: Builder, limit=None):
                 ops.append(cmd(f'/execute if data entity {sel} {{{tag}:1b}}', tag.lower(), expect_result=1))
         for tag in tags:
             ops.append(cmd(f'/data get entity {sel} {tag}', tag.replace('.', '-')))
+        if cls == 'ItemFrame':
+            # #7954: Mob-only tags; vanilla errors, Sunrise keeps them readable.
+            for tag in ('NoAI', 'PersistenceRequired'):
+                ops.append(cmd(f'/data get entity {sel} {tag}', tag.lower()))
         ops.append(cmd(f'/data get entity {sel} Air', 'air-pre'))
         ops.append(cmd(f'/data get entity {sel} Fire', 'fire-pre'))
         if mob:
@@ -652,6 +679,35 @@ def ai_tick_clusters(b: Builder):
             ops.append(cmd(f'/data get entity {sel} {tag}', f'{tag}-post'))
         ops.append(cmd(f'/kill {sel}', 'kill', expect_result=1))
         b.add(f'ai_tick:{cls}', f'{eid} seeded 20-tick AI', 'ai_tick', ops, cls)
+    _villager_goal_cluster(b)
+
+
+def _villager_goal_cluster(b: Builder):
+    """A goal-driven transition: the villager brain assigns the farmer profession at a composter."""
+    plot = len(b.batch)
+    x, y, z = b.pos(plot, dx=7, dz=7, dy=1)
+    sel = b.sel(plot, 'minecraft:villager')
+    nbt = ('{NoAI:0b,Silent:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["turbo_goal"],'
+           'VillagerData:{type:"minecraft:plains",profession:"minecraft:none",level:1},'
+           'VillagerDataFinalized:1b,Xp:0}')
+    ops = [
+        {'op': 'sync_randoms', 'uniquifier': 63000 + plot,
+         'entity_id': 6_300_000 + 1000 * plot, 'level_seed': 21000 + plot},
+        setup(f'/setblock {x + 1} {y - 1} {z} minecraft:composter', 'job-site'),
+        witness(f'/execute if block {x + 1} {y - 1} {z} minecraft:composter', 'ready-job-site'),
+        setup(f'/summon minecraft:villager {x}.5 {y} {z}.5 {nbt}', 'summon-Villager'),
+        witness(f'/execute if entity {sel}', 'identity-summon'),
+        witness(f'/execute if data entity {sel} '
+                '{VillagerData:{profession:"minecraft:none"}}', 'profession-before'),
+        cmd(f'/data get entity {sel} VillagerData.profession', 'profession-read-before'),
+        {'op': 'tick', 'n': 40, 'record': True},
+        witness(f'/execute if data entity {sel} '
+                '{VillagerData:{profession:"minecraft:farmer"}}', 'profession-after'),
+        cmd(f'/data get entity {sel} VillagerData.profession', 'profession-read-after'),
+        cmd(f'/kill {sel}', 'kill', expect_result=1),
+    ]
+    b.add('ai_tick:VillagerGoal', 'villager brain assigns a profession at a job site',
+          'ai_tick', ops, 'Villager')
 
 
 # Source-audited 26.3 overrides: the placed state is random_ticks and the first draw changes it.
@@ -674,8 +730,10 @@ def _random_tick_case(b: Builder, state, support, extra, expected, n, cls):
     ops = []
     if support:
         ops.append(setup(f'/setblock {x} {y - 1} {z} {support}', f'support-{cls}'))
-    for dx, dy, dz, extra_state in extra:
+    for index, (dx, dy, dz, extra_state) in enumerate(extra):
         ops.append(setup(f'/setblock {x + dx} {y + dy} {z + dz} {extra_state}', f'extra-{cls}'))
+        ops.append(witness(f'/execute if block {x + dx} {y + dy} {z + dz} {extra_state}',
+                           f'ready-{cls}-{index}'))
     ops.append({'op': 'sync_randoms', 'uniquifier': 71000 + plot,
                 'entity_id': 7_100_000 + 1000 * plot, 'level_seed': 31000 + plot})
     ops.append(setup(f'/setblock {x} {y} {z} {state}', f'place-{cls}'))
@@ -728,7 +786,7 @@ AI_SCALE_CASES = [
     ('minecraft:enderman', 'Enderman', '{}', ['Health'], []),
     ('minecraft:evoker', 'Evoker', '{}', ['CanJoinRaid'], []),
     ('minecraft:fox', 'Fox', '{Type:"snow",Sitting:1b}', ['Type', 'Sitting'], []),
-    ('minecraft:frog', 'Frog', '{Variant:"minecraft:temperate"}', [], []),
+    ('minecraft:frog', 'Frog', '{Variant:"minecraft:temperate"}', ['Variant'], []),
     ('minecraft:ghast', 'Ghast', '{}', ['Health'], []),
     ('minecraft:glow_squid', 'GlowSquid', '{}', ['Air'], []),
     ('minecraft:goat', 'Goat', '{IsScreamingGoat:0b}', ['IsScreamingGoat'], []),
@@ -787,7 +845,7 @@ AI_SCALE_CASES = [
     ('minecraft:zombie_villager', 'ZombieVillager',
      '{VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1}}',
      ['VillagerData.level'], []),
-    ('minecraft:zombified_piglin', 'ZombifiedPiglin', '{AngerTime:0}', [], []),
+    ('minecraft:zombified_piglin', 'ZombifiedPiglin', '{AngerTime:0}', ['AngerTime'], []),
 ]
 
 
@@ -1125,7 +1183,7 @@ def be_rest_clusters(b: Builder):
         cx = x + 8
         ops = [setup(f'/setblock {x} {y} {z} {block}', f'place-{be_cls}'),
                witness(f'/execute if block {x} {y} {z} {block}', 'identity-block'),
-               witness(f'/execute if data block {x} {y} {z} id', 'id-before')]
+               witness(f'/execute if data block {x} {y} {z} id', 'identity-id')]
         merged = []
         for i, (key, kind) in enumerate(chosen):
             value = snbt_value(kind, i)
@@ -1133,8 +1191,8 @@ def be_rest_clusters(b: Builder):
                 continue
             merged.append((key, value))
             ops.append(setup(f'/data merge block {x} {y} {z} {{{key}:{value}}}', f'merge-{key}'))
-            ops.append(witness(f'/execute if data block {x} {y} {z} {key}', f'merged-before-{key}'))
-            ops.append(cmd(f'/data get block {x} {y} {z} {key}', f'{key}-before-tick'))
+            ops.append(witness(f'/execute if data block {x} {y} {z} {key}', f'merged-{key}'))
+            ops.append(cmd(f'/data get block {x} {y} {z} {key}', f'merged-{key}'))
         ops.append(cmd(f'/clone {x} {y} {z} {x} {y} {z} {cx} {y} {z}', 'clone', expect_result=1))
         ops.append(witness(f'/execute if data block {cx} {y} {z} id', 'clone-id'))
         ops.append(cmd(f'/data get block {cx} {y} {z} id', 'clone-id-value'))
@@ -1490,7 +1548,7 @@ def generate(root, domains=None, verify_non_noop=False):
         ents = [c for c in b.batch if c['kind'] == 'entity']
         rts = [c for c in b.batch if c['kind'] == 'random_tick']
         ais = [c for c in b.batch if c['kind'] == 'ai_tick']
-        records = sum(1 for c in b.batch for op in c['ops'] if op['op'] == 'cmd' and op.get('record', True))
+        records = sum(len(recorded_ops(c['ops'])) for c in b.batch)
         print(f'{domain}: {len(b.batch)} clusters ({len(blocks)} block, {len(bes)} block-entity, '
               f'{len(ents)} entity, {len(rts)} random-tick, {len(ais)} ai-tick), {records} asserted records, '
               f'{sum(1 for c in b.batch if c["wave1_ready"])} wave1_ready')

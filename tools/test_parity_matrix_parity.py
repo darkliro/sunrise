@@ -36,12 +36,14 @@ def main(argv=None):
     root = parity_paths.resolve_root(args.root or ROOT)
     prepared = parity_paths.prepared(root)
     if not (prepared / 'facts.json').is_file():
-        print(f'parity matrix: no prepared inputs at {prepared}; skipping (run the exporter first)')
-        return 0
+        print(f'parity matrix: missing prepared inputs at {prepared}; run the exporter first',
+              file=sys.stderr)
+        return 1
     binary = args.binary or parity_paths.binary(root)
     if not Path(binary).is_file():
-        print(f'parity matrix: no Sunrise binary at {binary}; skipping (pass --binary or set TURBO_BINARY)')
-        return 0
+        print(f'parity matrix: missing Sunrise binary at {binary}; pass --binary or set TURBO_BINARY',
+              file=sys.stderr)
+        return 1
     domains = args.domains or gen.DOMAINS
     try:
         written, _ = gen.generate(root, domains, verify_non_noop=True)

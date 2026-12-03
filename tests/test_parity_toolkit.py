@@ -214,12 +214,22 @@ class ComparatorTests(unittest.TestCase):
 
     def test_recorded_kinds_mirror_the_command_runner(self):
         runner = driver.runner_module()
+        if hasattr(runner, 'writes_record'):
+            # #7963 replaced the inline list with one predicate; compare the predicate itself.
+            self.assertEqual(matrix.ALWAYS_RECORDED, runner.ALWAYS_RECORDED_OPS)
+            for op in ({'op': 'cmd'}, {'op': 'cmd', 'record': False},
+                       {'op': 'tick', 'record': True}, {'op': 'tick'},
+                       {'op': 'random_tick', 'record': True}, {'op': 'random_tick'},
+                       {'op': 'random_tick', 'record': False}, {'op': 'light'}):
+                self.assertEqual(matrix.writes_record(op), runner.writes_record(op), op)
+            return
         source = Path(runner.__file__).read_text(encoding='utf-8')
         match = re.search(r"recorded_ops = \[op for op in script if op\['op'\] in \((.*?)\)",
                           source, re.S)
         self.assertIsNotNone(match, 'the command runner recorded-op set moved')
         kinds = frozenset(re.findall(r"'([a-z_]+)'", match.group(1)))
         self.assertEqual(driver.RECORDED_KINDS, kinds)
+        self.assertEqual(matrix.ALWAYS_RECORDED, kinds)
 
     def test_random_tick_records_only_when_flagged(self):
         cluster = {'id': 'c', 'plot': 0, 'ops': [
@@ -1269,6 +1279,24 @@ class MatrixContentTests(unittest.TestCase):
 }''')
         self.assertEqual(matrix.extract_be_keys(source), {'TransferCooldown': 'int'})
 
+    def test_random_tick_light_precondition_has_a_readiness_witness(self):
+        harness = self.root / 'crates/sunrise-gameplay/src/game/administration/command_harness.rs'
+        harness.write_text('match kind {\n    "random_tick" => {}\n    _ => {}\n}\n')
+        written, _ = matrix.generate(self.root, ['random_tick_scale'])
+        scale = json.loads(Path(written[0]).read_text())
+        ice = next(c for c in scale['clusters'] if c['id'] == 'random_tick:IceBlock:ice')
+        ready = [op for op in ice['ops'] if op.get('label') == 'ready-IceBlock-0']
+        self.assertEqual(len(ready), 1)
+        self.assertEqual(ready[0]['expect_result'], 1)
+
+    def test_ai_goal_case_proves_a_profession_transition(self):
+        b = self.built('ai_tick')
+        cluster = next(c for c in b.batch if c['id'] == 'ai_tick:VillagerGoal')
+        witness = next(op for op in cluster['ops'] if op.get('label') == 'profession-after')
+        self.assertEqual(witness['expect_result'], 1)
+        self.assertIn('minecraft:farmer', witness['cmd'])
+        self.assertTrue(any(op['op'] == 'tick' and op.get('n') for op in cluster['ops']))
+
     def test_generated_ai_cases_pair_the_tick_stimulus(self):
         b = self.built('ai_tick_scale')
         cluster = next(c for c in b.batch if c['id'] == 'ai_tick:Villager')
@@ -1296,6 +1324,23 @@ class SourceHygieneTests(unittest.TestCase):
         text = (ROOT / 'tools' / 'gen_parity_matrix.py').read_text()
         for domain in ("'random_tick'", "'ai_tick'", "'ai_tick_scale'", "'random_tick_rest'"):
             self.assertIn(domain, text)
+
+    def test_be_labels_do_not_claim_a_dangling_pair(self):
+        for name in ('gen_parity_matrix.py',):
+            text = (ROOT / 'tools' / name).read_text()
+            self.assertNotIn('merged-before-', text)
+            self.assertNotIn('-before-tick', text)
+
+    def test_dragon_repro_uses_unless_with_a_positive_result(self):
+        text = (ROOT / 'tools/repro_turbo_ai_tick_rest_dragon_fireball.py').read_text()
+        self.assertIn("'/execute unless entity", text)
+        self.assertIn("'projectile-consumed', 1", text)
+
+    def test_quarantined_ai_cases_keep_their_typed_key(self):
+        frog = next(c for c in matrix.AI_SCALE_CASES if c[0] == 'minecraft:frog')
+        self.assertEqual(frog[3], ['Variant'])
+        piglin = next(c for c in matrix.AI_SCALE_CASES if c[0] == 'minecraft:zombified_piglin')
+        self.assertEqual(piglin[3], ['AngerTime'])
 
     def test_repros_are_pinned_typed_and_runnable(self):
         repros = sorted((ROOT / 'tools').glob('repro_turbo_*.py'))
@@ -1355,6 +1400,17 @@ class CleanCheckoutTests(unittest.TestCase):
             written, _ = matrix.generate(self.root, ['blocks'])
         self.assertTrue(written)
         self.assertFalse((Path('/nonexistent/gap') / 'action-plan.json').exists())
+
+class NightlyEntryTests(unittest.TestCase):
+    def test_missing_prerequisites_are_errors_not_skips(self):
+        from tools import test_parity_matrix_parity as nightly
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(nightly.main(['--root', tmp]), 1)
+            prepared = Path(tmp) / '.local/sunrise-client/26.3'
+            prepared.mkdir(parents=True)
+            (prepared / 'facts.json').write_text('{}')
+            self.assertEqual(nightly.main(['--root', tmp, '--binary', str(Path(tmp) / 'none')]), 1)
+
 
 class RecheckMatrixLocationTests(unittest.TestCase):
     def test_recheck_finds_the_generated_matrix_location(self):
