@@ -40,4 +40,4 @@ CLUSTER = cluster('block_entity:ComparatorBlock', 'comparator OutputSignal overw
 
 if __name__ == '__main__':
     m.main(['--inline', json.dumps({'domain': 'repro', 'clusters': [CLUSTER]}), '--include-quarantined',
-            '--root', str(ROOT)])
+            '--root', str(ROOT), *sys.argv[1:]])

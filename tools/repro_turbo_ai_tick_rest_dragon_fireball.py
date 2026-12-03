@@ -41,4 +41,4 @@ CLUSTER = cluster('ai_tick_rest:dragon_fireball', 'dragon fireball impact side e
 
 if __name__ == '__main__':
     m.main(['--inline', json.dumps({'domain': 'repro', 'clusters': [CLUSTER]}), '--include-quarantined',
-            '--root', str(ROOT)])
+            '--root', str(ROOT), *sys.argv[1:]])

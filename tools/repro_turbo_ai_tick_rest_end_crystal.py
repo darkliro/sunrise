@@ -38,4 +38,4 @@ CLUSTER = cluster('ai_tick_rest:end_crystal', 'end crystal summon Motion drop', 
 
 if __name__ == '__main__':
     m.main(['--inline', json.dumps({'domain': 'repro', 'clusters': [CLUSTER]}), '--include-quarantined',
-            '--root', str(ROOT)])
+            '--root', str(ROOT), *sys.argv[1:]])

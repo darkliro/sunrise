@@ -4,9 +4,9 @@
 This is the tracked, discoverable entry point (tools/parity.py runs
 tools/test_*_parity.py): it generates every matrix under <root>/.local/turbo
 from the prepared 26.3 registries, validates the cached ones, and then runs
-each through tools/mega_harness_driver.py. A missing prepared root or binary is
-a skip; a diverging cluster, a failed prerequisite witness or a no-op tick plot
-fails the harness. The random-tick domains need the command-harness op from
+each through tools/mega_harness_driver.py. A missing prepared root or binary
+exits 1; a diverging cluster, a failed prerequisite witness or a no-op tick
+plot also fails the harness. The random-tick domains need the command-harness op from
 #7963, and say so when the checkout predates it.
 
     python3 tools/test_parity_matrix_parity.py [--domain D] [--binary PATH]
