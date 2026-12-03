@@ -89,13 +89,23 @@ GAMERULES = (
 PREAMBLE_CHECKS = (
     # (command, label, expected vanilla result count or None) -- recorded on both
     # engines after the unrecorded setting, so a rejected/mistyped rule or a
-    # silent fallback to the default cannot pass.
+    # silent fallback to the default cannot pass.  Every gamerule the driver
+    # sets is probed.
+    ('/gamerule spawn_mobs', 'check-spawn_mobs', None),
+    ('/gamerule mob_drops', 'check-mob_drops', None),
+    ('/gamerule entity_drops', 'check-entity_drops', None),
     ('/gamerule advance_time', 'check-advance-time', None),
     ('/gamerule advance_weather', 'check-advance-weather', None),
-    ('/gamerule spawn_mobs', 'check-spawn-mobs', None),
+    ('/gamerule spawn_wandering_traders', 'check-spawn_wandering_traders', None),
+    ('/gamerule spawn_patrols', 'check-spawn-patrols', None),
+    ('/gamerule spawn_phantoms', 'check-spawn-phantoms', None),
+    ('/gamerule spawn_wardens', 'check-spawn-wardens', None),
+    ('/gamerule show_advancement_messages', 'check-show-advancement-messages', None),
     ('/gamerule fire_spread_radius_around_player', 'check-fire-spread-radius', None),
     ('/difficulty', 'check-difficulty', None),
-    ('/time query daytime', 'check-time', None),
+    # 26.3 removed the daytime element: query the clock's absolute time (26.3
+    # wrapTime) and require the value /time set 1000 installed.
+    ('/time query time', 'check-time', 1000),
     ('/weather clear 1t', 'check-weather', 1),
 )
 
@@ -200,10 +210,14 @@ def reset_ops():
     """Unrecorded state reset applied before every cluster (isolation contract)."""
     ops = [cmd_ops(f'/gamerule {rule} {value}', f'reset-{rule}', record=False)
            for rule, value in GAMERULES]
+    control_x, control_y, control_z = plot_origin(CONTROL_PLOT)
     ops += [
         cmd_ops('/difficulty normal', 'reset-difficulty', record=False),
         cmd_ops('/time set 1000', 'reset-time', record=False),
         cmd_ops('/weather clear 1t', 'reset-weather', record=False),
+        cmd_ops('/gamemode creative @s', 'reset-gamemode', record=False),
+        cmd_ops(f'/tp @s {control_x + 8}.5 {control_y + 1} {control_z + 8}.5 0 0',
+                'reset-owner-position', record=False),
         cmd_ops('/kill @e[type=!player]', 'reset-entities', record=False),
     ]
     return ops
@@ -391,7 +405,11 @@ def strict_mismatches(vanilla, rust, recorded_ops):
             kind = 'command'
         else:
             comparison = (recorded_ops[position] or {}).get('comparison')
-            kind = module.compare(left, right, comparison) or typed_mismatch(left, right)
+            kind = module.compare(left, right, comparison)
+            if kind is None and comparison is None and not str(left.get('cmd', '')).startswith('/debug stop'):
+                # Presence-only comparisons and /debug stop deliberately ignore
+                # raw counts/timings; type-exactness must not re-flag them.
+                kind = typed_mismatch(left, right)
         if kind:
             rows.append({
                 'position': position,
@@ -977,7 +995,7 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
         observation = row.get('noop') or {}
         reproduces = bool(row['mismatches'])
         transition = (not observation.get('advances')) or bool(observation.get('changed'))
-        if reproduces:
+        if reproduces or run_failed(case):
             still.append(entry['id'])
         elif observation.get('suspect') or not transition:
             noop.append(entry['id'])

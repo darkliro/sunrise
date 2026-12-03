@@ -97,10 +97,6 @@ def binary(root=None) -> Path:
     if env:
         return Path(env).expanduser().resolve()
     target = cargo_target(root)
-    for name in ("sunrise-client", "sunrise-client.exe"):
-        candidate = target / "fast" / name
-        if candidate.is_file():
-            return candidate
     return (target / "fast" / "sunrise-client").resolve()
 
 

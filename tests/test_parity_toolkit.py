@@ -71,6 +71,26 @@ class StrictVerdictTests(unittest.TestCase):
         right = json.loads(json.dumps(left))
         self.assertEqual(driver.strict_mismatches([left], [right], [{}]), [])
 
+    def test_presence_only_comparison_exempts_raw_counts(self):
+        op = [{'comparison': 'positive_result'}]
+        vanilla = typed('/x', [[True, 1]])
+        rust = typed('/x', [[True, 7]])
+        self.assertEqual(driver.strict_mismatches([vanilla], [rust], op), [])
+        absent = typed('/x', [[False, 0]])
+        rows = driver.strict_mismatches([vanilla], [absent], op)
+        self.assertEqual([row['kind'] for row in rows], ['positive_result'])
+
+    def test_debug_stop_exempts_result_counts(self):
+        vanilla = typed('/debug stop', [[True, 123]])
+        rust = typed('/debug stop', [[True, 456]])
+        for row in (vanilla, rust):
+            row['cmd'] = '/debug stop'
+        self.assertEqual(driver.strict_mismatches([vanilla], [rust], [{}]), [])
+        styled = record('done', style=16755200)
+        plain = record('done')
+        rows = driver.strict_mismatches([plain], [styled], [{}])
+        self.assertEqual([row['kind'] for row in rows], ['messages'])
+
     def test_diff_is_one_line_per_field(self):
         vanilla = {'results': [[True, 1]], 'messages': []}
         rust = {'results': [[False, 0]], 'messages': []}
@@ -269,17 +289,29 @@ class PreambleTests(unittest.TestCase):
         self.assertEqual(controls[1], controls[2])
 
     def test_preamble_state_is_verified_on_both_engines(self):
-        recorded = [op['label'] for op in driver.preamble([0]) if driver._recorded(op)]
-        for label in ('check-advance-time', 'check-advance-weather',
-                      'check-fire-spread-radius', 'check-difficulty', 'check-time',
-                      'check-weather'):
+        ops = driver.preamble([0])
+        recorded = [op['label'] for op in ops if driver._recorded(op)]
+        for label in ('check-spawn_mobs', 'check-mob_drops', 'check-entity_drops',
+                      'check-advance-time', 'check-advance-weather',
+                      'check-spawn_wandering_traders', 'check-spawn-patrols',
+                      'check-spawn-phantoms', 'check-spawn-wardens',
+                      'check-show-advancement-messages', 'check-fire-spread-radius',
+                      'check-difficulty', 'check-time', 'check-weather'):
             self.assertIn(label, recorded)
+        time_probe = next(op for op in ops if op.get('label') == 'check-time')
+        self.assertEqual(time_probe['cmd'], '/time query time')
+        self.assertEqual(time_probe['expect_result'], 1000)
+        self.assertFalse(any('daytime' in op.get('cmd', '') for op in ops))
 
     def test_reset_ops_cover_the_isolation_contract_fields(self):
-        labels = [op.get('label') for op in driver.reset_ops()]
-        for label in ('reset-time', 'reset-weather', 'reset-difficulty', 'reset-entities'):
+        ops = driver.reset_ops()
+        labels = [op.get('label') for op in ops]
+        for label in ('reset-time', 'reset-weather', 'reset-difficulty', 'reset-entities',
+                      'reset-gamemode', 'reset-owner-position'):
             self.assertIn(label, labels)
         self.assertTrue(any(str(label).startswith('reset-advance_time') for label in labels))
+        position = next(op['cmd'] for op in ops if op.get('label') == 'reset-owner-position')
+        self.assertTrue(position.startswith('/tp @s -8.5 201 8.5 '), position)
 
     def test_random_tick_cluster_without_sync_randoms_is_refused(self):
         cluster = {'id': 'random_tick:wheat', 'plot': 0, 'kind': 'random_tick',
@@ -300,17 +332,23 @@ class QuarantineTests(unittest.TestCase):
 
     def fake_case(self, matrix, **_):
         cid = matrix['clusters'][0]['id']
+        preamble = []
         if cid == 'entity:Fixed':
             row = {'cluster': cid, 'mismatches': [],
                    'noop': {'advances': True, 'changed': ['health'], 'suspect': False}}
         elif cid == 'entity:Noop':
             row = {'cluster': cid, 'mismatches': [],
                    'noop': {'advances': True, 'changed': [], 'suspect': True}}
+        elif cid == 'entity:Preamble':
+            row = {'cluster': cid, 'mismatches': [],
+                   'noop': {'advances': True, 'changed': ['health'], 'suspect': False}}
+            preamble = [{'label': 'preamble[0]', 'kind': 'messages'}]
         else:
             row = {'cluster': cid, 'mismatches': [{'label': 'after'}],
                    'noop': {'advances': True, 'changed': ['health'], 'suspect': False}}
         failed = [cid] if row['mismatches'] else []
-        return {'failed_clusters': failed, 'results': [row], 'work_dir': ''}
+        return {'failed_clusters': failed, 'results': [row], 'preamble': {'mismatches': preamble},
+                'unattributed': [], 'repro_unverified': [], 'work_dir': ''}
 
     def test_recheck_promotes_only_verified_cases_and_keeps_metadata(self):
         entries = [
@@ -340,6 +378,24 @@ class QuarantineTests(unittest.TestCase):
                 self.assertEqual(json.loads(report_path.read_text())['still_failing'],
                                  ['entity:Broken'])
                 self.assertFalse((ROOT / 'tools' / 'quarantine-recheck.json').exists())
+
+    def test_a_failed_whole_case_run_is_not_promoted(self):
+        entries = [{'id': 'entity:Preamble', 'reason': 'r', 'repro': 'r.py', 'issue': 1}]
+        matrix_data = {'domain': 'test', 'clusters': [
+            {'id': 'entity:Preamble', 'plot': 0, 'ops': []}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'quarantine.json'
+            path.write_text(json.dumps(entries))
+            with mock.patch.object(driver, 'QUARANTINE', path), \
+                    mock.patch.object(driver, 'RECHECK_REPORT', Path(tmp) / 'r.json'), \
+                    mock.patch.object(driver, 'run_matrix', side_effect=self.fake_case):
+                report = driver.recheck_quarantine(matrix_data, auto_unquarantine=True,
+                                                   work_dir=Path(tmp) / 'work', quiet=True)
+                self.assertEqual(report['fixed'], [])
+                self.assertEqual(report['still_failing'], ['entity:Preamble'])
+                self.assertFalse(report['ok'])
+                self.assertEqual([e['id'] for e in json.loads(path.read_text())],
+                                 ['entity:Preamble'])
 
     def test_recheck_cli_exits_non_zero_when_checks_are_incomplete(self):
         with mock.patch.object(driver, 'recheck_quarantine', return_value={'ok': False}):
