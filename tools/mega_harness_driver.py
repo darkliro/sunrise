@@ -67,8 +67,7 @@ QUARANTINE = ROOT / 'tools' / 'quarantine.json'
 RECHECK_REPORT = ROOT / '.local' / 'turbo' / 'quarantine-recheck.json'
 LAST_RUN = ROOT / '.local' / 'turbo' / 'turbo-last.json'
 
-# Mirrors test_command_exec_parity's recorded-op set.  tests/test_parity_toolkit.py
-# re-reads that list from the runner source so the two cannot drift silently.
+# Mirrors the runner's recorded-op set; the toolkit test re-reads it from the runner source.
 RECORDED_KINDS = frozenset({
     'falling', 'destroy_progress', 'weather_state', 'chunk_ready', 'server_distances',
     'map_state', 'frame_map_state', 'light', 'player_state', 'player_loop', 'mob_anger',
@@ -82,30 +81,25 @@ GAMERULES = (
     ('spawn_wandering_traders', 'false'), ('spawn_patrols', 'false'),
     ('spawn_phantoms', 'false'), ('spawn_wardens', 'false'),
     ('show_advancement_messages', 'false'),
-    # 26.3 renamed doFireTick to an integer radius (-1.., default 128); 0 keeps
-    # fire from spreading near the owner (checked with tools/rea_vanilla.py).
+    # 26.3 replaced doFireTick with an integer radius (default 128); 0 stops spread near the owner.
     ('fire_spread_radius_around_player', '0'),
 )
 
 PREAMBLE_CHECKS = (
-    # (command, label, expected vanilla result count or None) -- recorded on both
-    # engines after the unrecorded setting, so a rejected/mistyped rule or a
-    # silent fallback to the default cannot pass.  Every gamerule the driver
-    # sets is probed.
-    ('/gamerule spawn_mobs', 'check-spawn_mobs', None),
-    ('/gamerule mob_drops', 'check-mob_drops', None),
-    ('/gamerule entity_drops', 'check-entity_drops', None),
-    ('/gamerule advance_time', 'check-advance-time', None),
-    ('/gamerule advance_weather', 'check-advance-weather', None),
-    ('/gamerule spawn_wandering_traders', 'check-spawn_wandering_traders', None),
-    ('/gamerule spawn_patrols', 'check-spawn-patrols', None),
-    ('/gamerule spawn_phantoms', 'check-spawn-phantoms', None),
-    ('/gamerule spawn_wardens', 'check-spawn-wardens', None),
-    ('/gamerule show_advancement_messages', 'check-show-advancement-messages', None),
-    ('/gamerule fire_spread_radius_around_player', 'check-fire-spread-radius', None),
-    ('/difficulty', 'check-difficulty', None),
-    # 26.3 removed the daytime element: query the clock's absolute time (26.3
-    # wrapTime) and require the value /time set 1000 installed.
+    # (command, label, expected result or None) recorded after the unrecorded setting.
+    ('/gamerule spawn_mobs', 'check-spawn_mobs', 0),
+    ('/gamerule mob_drops', 'check-mob_drops', 0),
+    ('/gamerule entity_drops', 'check-entity_drops', 0),
+    ('/gamerule advance_time', 'check-advance-time', 0),
+    ('/gamerule advance_weather', 'check-advance-weather', 0),
+    ('/gamerule spawn_wandering_traders', 'check-spawn_wandering_traders', 0),
+    ('/gamerule spawn_patrols', 'check-spawn-patrols', 0),
+    ('/gamerule spawn_phantoms', 'check-spawn-phantoms', 0),
+    ('/gamerule spawn_wardens', 'check-spawn-wardens', 0),
+    ('/gamerule show_advancement_messages', 'check-show-advancement-messages', 0),
+    ('/gamerule fire_spread_radius_around_player', 'check-fire-spread-radius', 0),
+    ('/difficulty', 'check-difficulty', 2),
+    # 26.3 has no daytime element: query absolute time and require the 1000 ticks /time set installs.
     ('/time query time', 'check-time', 1000),
     ('/weather clear 1t', 'check-weather', 1),
 )
@@ -118,16 +112,31 @@ ISOLATION_CONTRACT = {
     'rng': 'shared; a random-tick cluster carries its own sync_randoms op',
 }
 
-RUNNER = None
+RUNNERS = {}
 
 
-def runner_module():
-    """The existing strict comparator; imported once, lazily."""
-    global RUNNER
-    if RUNNER is None:
+def runner_module(root=None):
+    """The strict comparator from *root*'s checkout (the driver's own by default)."""
+    base = _root(root)
+    key = str(base)
+    if key in RUNNERS:
+        return RUNNERS[key]
+    path = base / 'tools' / 'test_command_exec_parity.py'
+    if not path.is_file():
+        raise SystemExit(f'mega-harness: comparator not found in {base}: {path}')
+    if base == ROOT.resolve():
         from tools import test_command_exec_parity as module
-        RUNNER = module
-    return RUNNER
+    else:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(f'mega_runner_{abs(hash(key))}', path)
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(base))
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(str(base))
+    RUNNERS[key] = module
+    return module
 
 
 def _root(root=None) -> Path:
@@ -144,9 +153,11 @@ def _raw_quarantine(path):
         return []
     try:
         raw = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return []
-    return raw if isinstance(raw, list) else []
+    except (OSError, ValueError) as error:
+        raise SystemExit(f'mega-harness: malformed quarantine file {path}: {error}')
+    if not isinstance(raw, list):
+        raise SystemExit(f'mega-harness: malformed quarantine file {path}: expected a list')
+    return raw
 
 
 def quarantine_entries(path=None):
@@ -201,10 +212,11 @@ def forceload_requests(count):
                          f'{plot_chunk_count()} chunks; vanilla accepts {MAX_FORCELOAD_CHUNKS}')
     ops = []
     control_x = CONTROL_PLOT * SPACING
-    ops.append(cmd_ops(f'/forceload add {control_x} 0', 'control-force', record=False))
+    ops.append(cmd_ops(f'/forceload add {control_x} 0', 'control-force', expect_result=1))
     for index in _plot_indices(count):
         x, _, z = plot_origin(index)
-        ops.append(cmd_ops(f'/forceload add {x} {z}', f'plot-{index}-force', record=False))
+        ops.append(cmd_ops(f'/forceload add {x} {z}', f'plot-{index}-force',
+                           expect_result=1))
     return ops
 
 
@@ -235,34 +247,37 @@ def preamble(count, walls: bool = True):
     setup('/time set 1000', 'time')
     setup('/gamemode creative @s', 'owner-mode')
     setup('/kill @e[type=!player]', 'kill-leftovers')
-    # Recorded probes: the preamble itself must match on both engines before a
-    # single fill runs, so a silently rejected gamerule cannot pass as a plot.
+    # Recorded probes: preamble state must match on both engines before the first fill.
     for text, label, expected in PREAMBLE_CHECKS:
         ops.append(cmd_ops(text, label, expect_result=expected))
-    # Force-load every plot before any fill: a distant fill must never land in
-    # an unloaded chunk.
+    # Force-load every plot before any fill so no fill lands in an unloaded chunk.
     ops.extend(forceload_requests(count))
+    # Fill counts depend on terrain, so record them for strict cross-engine comparison only.
+    build = lambda text, label: ops.append(cmd_ops(text, label))
     control_x, _, control_z = plot_origin(CONTROL_PLOT)
-    setup(f'/fill {control_x} {PLOT_Y - 1} {control_z} '
+    build(f'/fill {control_x} {PLOT_Y - 1} {control_z} '
           f'{control_x + PLOT_SIZE - 1} {PLOT_Y - 1} {control_z + PLOT_SIZE - 1} stone',
           'control-floor')
-    setup(f'/fill {control_x} {PLOT_Y} {control_z} '
-          f'{control_x + PLOT_SIZE - 1} {PLOT_Y + 4} {control_z + PLOT_SIZE - 1} air', 'control-air')
+    build(f'/fill {control_x} {PLOT_Y} {control_z} '
+          f'{control_x + PLOT_SIZE - 1} {PLOT_Y + 4} {control_z + PLOT_SIZE - 1} air',
+          'control-air')
     for index in _plot_indices(count):
         x, y, z = plot_origin(index)
-        setup(f'/fill {x} {y - 1} {z} {x + PLOT_SIZE - 1} {y - 1} {z + PLOT_SIZE - 1} stone',
+        build(f'/fill {x} {y - 1} {z} {x + PLOT_SIZE - 1} {y - 1} {z + PLOT_SIZE - 1} stone',
               f'plot-{index}-floor')
-        setup(f'/fill {x} {y} {z} {x + PLOT_SIZE - 1} {y + 4} {z + PLOT_SIZE - 1} air',
+        build(f'/fill {x} {y} {z} {x + PLOT_SIZE - 1} {y + 4} {z + PLOT_SIZE - 1} air',
               f'plot-{index}-air')
         if walls:
-            setup(f'/fill {x} {y} {z} {x + PLOT_SIZE - 1} {y + 2} {z} barrier',
+            build(f'/fill {x} {y} {z} {x + PLOT_SIZE - 1} {y + 2} {z} barrier',
                   f'plot-{index}-wall-s')
-            setup(f'/fill {x} {y} {z + PLOT_SIZE - 1} '
-                  f'{x + PLOT_SIZE - 1} {y + 2} {z + PLOT_SIZE - 1} barrier', f'plot-{index}-wall-n')
-            setup(f'/fill {x} {y} {z} {x} {y + 2} {z + PLOT_SIZE - 1} barrier',
+            build(f'/fill {x} {y} {z + PLOT_SIZE - 1} '
+                  f'{x + PLOT_SIZE - 1} {y + 2} {z + PLOT_SIZE - 1} barrier',
+                  f'plot-{index}-wall-n')
+            build(f'/fill {x} {y} {z} {x} {y + 2} {z + PLOT_SIZE - 1} barrier',
                   f'plot-{index}-wall-w')
-            setup(f'/fill {x + PLOT_SIZE - 1} {y} {z} '
-                  f'{x + PLOT_SIZE - 1} {y + 2} {z + PLOT_SIZE - 1} barrier', f'plot-{index}-wall-e')
+            build(f'/fill {x + PLOT_SIZE - 1} {y} {z} '
+                  f'{x + PLOT_SIZE - 1} {y + 2} {z + PLOT_SIZE - 1} barrier',
+                  f'plot-{index}-wall-e')
     setup(f'/tp @s {control_x + 8}.5 {PLOT_Y + 1} {control_z + 8}.5 0 0', 'owner-position')
     ops.append({'op': 'settle', 'required_chunks': _plot_chunks(count)})
     ops.append({'op': 'tick', 'n': 2})
@@ -271,11 +286,11 @@ def preamble(count, walls: bool = True):
 
 
 def _recorded(op):
+    if op['op'] in ('tick', 'random_tick'):
+        return bool(op.get('record'))
     if op['op'] in RECORDED_KINDS:
         return True
-    if op['op'] == 'cmd':
-        return op.get('record', True)
-    return op['op'] == 'tick' and bool(op.get('record'))
+    return op['op'] == 'cmd' and op.get('record', True)
 
 
 def _slug(text):
@@ -287,8 +302,8 @@ def _label_map(cluster):
     for op in cluster['ops']:
         if not _recorded(op):
             continue
-        if op['op'] == 'tick':
-            out.append('#tick')
+        if op['op'] in ('tick', 'random_tick'):
+            out.append(f'#{op["op"]}')
         else:
             out.append(op.get('label') or op.get('cmd') or f'#{op["op"]}')
     return out
@@ -373,15 +388,15 @@ def _recorded_ops(cluster):
     return [op for op in cluster['ops'] if _recorded(op)]
 
 
-def failure_signature(kind, vanilla, rust):
-    """The same-failure key used by ddmin: kind plus strict-visible content."""
-    module = runner_module()
-    messages = module.masked(vanilla)
+def failure_signature(kind, vanilla, rust, module=None):
+    """The same-failure key: kind, command and both engines' strict-visible feedback."""
+    module = module or runner_module()
     extras = json.dumps([vanilla.get('components'), vanilla.get('results'), vanilla.get('state')],
                         sort_keys=True)
     other = json.dumps([rust.get('components'), rust.get('results'), rust.get('state')],
                        sort_keys=True)
-    return [kind, messages, extras, other]
+    return [kind, str(vanilla.get('cmd', '')), module.masked(vanilla), module.masked(rust),
+            extras, other]
 
 
 def _json_exact(value):
@@ -396,11 +411,11 @@ def typed_mismatch(vanilla, rust):
     return None
 
 
-def strict_mismatches(vanilla, rust, recorded_ops):
+def strict_mismatches(vanilla, rust, recorded_ops, module=None):
     """Every position where the runner's strict contract differs, with signature."""
     if len(vanilla) != len(rust):
         raise ValueError(f'record count differs: vanilla {len(vanilla)} rust {len(rust)}')
-    module = runner_module()
+    module = module or runner_module()
     rows = []
     for position, (left, right) in enumerate(zip(vanilla, rust)):
         if left.get('cmd') != right.get('cmd'):
@@ -409,14 +424,13 @@ def strict_mismatches(vanilla, rust, recorded_ops):
             comparison = (recorded_ops[position] or {}).get('comparison')
             kind = module.compare(left, right, comparison)
             if kind is None and comparison is None and not str(left.get('cmd', '')).startswith('/debug stop'):
-                # Presence-only comparisons and /debug stop deliberately ignore
-                # raw counts/timings; type-exactness must not re-flag them.
+                # Presence-only and /debug stop ignore raw counts; do not re-flag them.
                 kind = typed_mismatch(left, right)
         if kind:
             rows.append({
                 'position': position,
                 'kind': kind,
-                'signature': failure_signature(kind, left, right),
+                'signature': failure_signature(kind, left, right, module),
                 'vanilla': left,
                 'rust': right,
             })
@@ -493,8 +507,7 @@ def minimize_cluster(cluster, runner, signature, max_runs=24):
         return original, calls, False, False
     reduced = _probe_ops(cluster, reduced)
     if calls >= max_runs:
-        # The budget ended before the emitted order could be verified; report
-        # the original script rather than an unverified reduction.
+        # The budget ended before verification; report the original script, not an unverified one.
         return original, calls, False, False
     minimized = reduced
     calls += 1
@@ -548,7 +561,7 @@ def verify_non_noop(cluster, labels, records):
     if compared or kind == 'random_tick':
         return {'suspect': True, 'changed': [], 'advances': True,
                 'reason': 'all before/after observations equal'}
-    return {'suspect': False, 'changed': [], 'advances': bool(kind in ('random_tick', 'ai_tick')),
+    return {'suspect': False, 'changed': [], 'advances': advances,
             'reason': 'no before/after assertions to compare'}
 
 
@@ -738,7 +751,8 @@ def run_matrix(matrix, binary=None, work_dir=None, only=None, include_quarantine
                              f'the runner recorded {hi - lo}; refusing to attribute by guess')
         for offset, op in enumerate(recorded):
             recorded_ops[lo + offset] = op
-    mismatches = strict_mismatches(vanilla, native, recorded_ops)
+    comparator = runner_module(base)
+    mismatches = strict_mismatches(vanilla, native, recorded_ops, comparator)
     if len(mismatches) < report.get('mismatches'):
         raise SystemExit(f'mega-harness: strict recount found {len(mismatches)} mismatches but the '
                          f'command runner reported {report.get("mismatches")}; verdicts disagree')
@@ -821,12 +835,15 @@ def run_matrix(matrix, binary=None, work_dir=None, only=None, include_quarantine
                 flags.append('--include-quarantined')
             write_repro(reduced, path, root=base, args=flags)
             row['repro'] = str(path.relative_to(work))
-            code, repro_log = _verify_repro(path, binary, base, work, timeout)
-            row['repro_verified'] = code == 1
+            code, repro_log, same_signature = _verify_repro(
+                path, binary, base, work, timeout, row['signatures'])
+            row['repro_verified'] = code == 1 and same_signature
             row['repro_exit'] = code
-            if code != 1:
+            row['repro_signature_matches'] = same_signature
+            if not row['repro_verified']:
                 repro_unverified.append({'cluster': row['cluster'], 'repro': row['repro'],
-                                         'exit': code, 'log': _tail(repro_log)})
+                                         'exit': code, 'signature_matches': same_signature,
+                                         'log': _tail(repro_log)})
             repros.append(row['repro'])
     result = {
         'schema': 2, 'domain': domain, 'generated': stamp, 'binary': str(binary),
@@ -883,7 +900,8 @@ def run_matrix(matrix, binary=None, work_dir=None, only=None, include_quarantine
     return result
 
 
-def _verify_repro(path, binary, base, work, timeout):
+def _verify_repro(path, binary, base, work, timeout, signature):
+    """Run the emitted wrapper and require it to fail with the same signature."""
     run_dir = _unique_dir(work / 'repro-runs', 'verify-')
     env = dict(os.environ)
     env['CARGO_TARGET_DIR'] = str(parity_paths.cargo_target(base))
@@ -892,19 +910,61 @@ def _verify_repro(path, binary, base, work, timeout):
                                '--work-dir', str(run_dir)], cwd=str(base), env=env,
                               capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        return 124, f'timeout after {error.timeout}s'
+        return 124, f'timeout after {error.timeout}s', False
     log = proc.stdout + '\n---stderr---\n' + proc.stderr
-    return proc.returncode, log
+    expected = {tuple(item) for item in signature}
+    produced = set()
+    report_path = run_dir / 'turbo-report.json'
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text(encoding='utf-8'))
+            produced = {tuple(item) for row in report.get('results', ())
+                        for item in row.get('signatures', ())}
+        except (OSError, ValueError):
+            produced = set()
+    return proc.returncode, log, expected <= produced
 
 
-def run_failed(result):
+def case_run_failed(result):
     return bool(result['failed_clusters'] or result['preamble']['mismatches']
                 or result['unattributed'] or result['repro_unverified'])
 
 
+def run_failed(result):
+    return case_run_failed(result) or bool(result.get('noop_suspects'))
+
+
+def order_differences(left_raw, right_raw, cluster, module):
+    """Compare one cluster's raw records across two runs with the strict comparator."""
+    differences = []
+    labels = left_raw.get('labels') or []
+    recorded_ops = _recorded_ops(cluster)
+    for side in ('vanilla', 'rust'):
+        left = left_raw.get(side) or []
+        right = right_raw.get(side) or []
+        if len(left) != len(right):
+            differences.append({'cluster': cluster['id'], 'engine': side,
+                                'reason': f'record count {len(left)} != {len(right)}'})
+            continue
+        for row in strict_mismatches(left, right, recorded_ops, module):
+            position = row['position']
+            differences.append({'cluster': cluster['id'], 'engine': side,
+                                'label': labels[position] if position < len(labels)
+                                else f'record-{position}', 'kind': row['kind']})
+    return differences
+
+
+def _run_verdict(result):
+    return {'failed_clusters': result['failed_clusters'],
+            'preamble_mismatches': len(result['preamble']['mismatches']),
+            'unattributed': len(result['unattributed']),
+            'repro_unverified': len(result['repro_unverified']),
+            'records': result['records']}
+
+
 def check_order_independence(matrix, binary=None, root=None, work_dir=None, timeout=3600,
                              quiet=False, shuffle_seed=None):
-    """Run a batch forward and reversed; every raw record must be identical."""
+    """Run a batch forward and reversed; every raw record must match strictly."""
     base = _root(root)
     work = _prepare_work(base, work_dir, 'order')
     forwards = run_matrix(matrix, binary=binary, root=base, work_dir=work / 'forward',
@@ -916,6 +976,8 @@ def check_order_independence(matrix, binary=None, root=None, work_dir=None, time
                            timeout=timeout, quiet=True, minimize=False, verify_noop=False,
                            write_last=False, capture_raw=True,
                            shuffle_seed=0 if shuffle_seed is None else shuffle_seed)
+    module = runner_module(base)
+    by_id = {cluster['id']: cluster for cluster in matrix['clusters']}
     differences, clusters, records = [], 0, 0
     reverse_rows = {row['cluster']: row for row in backwards['results']}
     for row in forwards['results']:
@@ -924,24 +986,14 @@ def check_order_independence(matrix, binary=None, root=None, work_dir=None, time
         if other is None:
             differences.append({'cluster': row['cluster'], 'reason': 'missing in reversed run'})
             continue
-        labels = row.get('raw', {}).get('labels') or []
-        records += len(labels)
-        for side in ('vanilla', 'rust'):
-            left = row.get('raw', {}).get(side) or []
-            right = other.get('raw', {}).get(side) or []
-            if left == right:
-                continue
-            if len(left) != len(right):
-                differences.append({'cluster': row['cluster'], 'engine': side,
-                                    'reason': f'record count {len(left)} != {len(right)}'})
-                continue
-            for label, a, b in zip(labels, left, right):
-                if a != b:
-                    differences.append({'cluster': row['cluster'], 'engine': side,
-                                        'label': label})
+        records += len(row.get('raw', {}).get('labels') or [])
+        differences.extend(order_differences(row.get('raw', {}) or {},
+                                             other.get('raw', {}) or {},
+                                             by_id[row['cluster']], module))
     report = {'schema': 1, 'work_dir': str(work), 'clusters': clusters, 'records': records,
               'identical': not differences, 'differences': differences,
-              'comparison': 'raw records, strict JSON equality (no canonicalisation)'}
+              'forward': _run_verdict(forwards), 'reverse': _run_verdict(backwards),
+              'comparison': 'strict typed per-record comparison; raw records kept under work dir'}
     (work / 'order-independence.json').write_text(json.dumps(report, indent=2) + '\n',
                                                   encoding='utf-8')
     if not quiet:
@@ -967,6 +1019,50 @@ def load_quarantine_matrix(root=None):
     return {'domain': 'quarantine', 'clusters': clusters}
 
 
+def _entry_repro(entry, base):
+    raw = entry.get('repro')
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    return (path if path.is_absolute() else (base / path)).resolve()
+
+
+def _run_repro_witness(path, binary, base, work, timeout):
+    """Run a named repro; return its exit, typed signatures and log."""
+    binary = Path(binary) if binary else parity_paths.binary(base)
+    if not binary.is_file():
+        raise SystemExit(f'mega-harness: Sunrise binary not found: {binary} '
+                         '(pass --binary or set TURBO_BINARY)')
+    run_dir = _unique_dir(work, 'repro-')
+    env = dict(os.environ)
+    env['CARGO_TARGET_DIR'] = str(parity_paths.cargo_target(base))
+    try:
+        proc = subprocess.run([sys.executable, str(path), '--binary', str(binary),
+                               '--work-dir', str(run_dir)], cwd=str(base), env=env,
+                              capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        return 124, set(), f'timeout after {error.timeout}s'
+    log = proc.stdout + '\n---stderr---\n' + proc.stderr
+    signatures = set()
+    report_path = run_dir / 'turbo-report.json'
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text(encoding='utf-8'))
+            signatures = {tuple(item) for row in report.get('results', ())
+                          for item in row.get('signatures', ())}
+        except (OSError, ValueError):
+            signatures = set()
+    return proc.returncode, signatures, log
+
+
+def _entry_witness(entry):
+    witness = entry.get('signature') or entry.get('witness') or []
+    try:
+        return {tuple(item) for item in witness}
+    except TypeError:
+        raise SystemExit(f'mega-harness: malformed witness for {entry.get("id")}: {witness!r}')
+
+
 def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=False,
                        work_dir=None, timeout=3600, quiet=False, **kwargs):
     """Re-run each quarantined case alone; promote only verified reproductions.
@@ -980,17 +1076,37 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
     entries = quarantine_entries(path)
     source = matrix or load_quarantine_matrix(root)
     by_id = {cluster['id']: cluster for cluster in source['clusters']}
-    missing = [entry['id'] for entry in entries if entry['id'] not in by_id]
+    missing = [entry['id'] for entry in entries
+               if not entry.get('repro') and entry['id'] not in by_id]
+    missing_repros = []
     checked, fixed, still, noop = 0, [], [], []
     results = []
     base = _root(root)
     for entry in entries:
+        work_base = Path(work_dir).expanduser().resolve() if work_dir else base / '.local' / 'turbo'
+        repro = _entry_repro(entry, base)
+        if repro is not None:
+            checked += 1
+            if not repro.is_file():
+                missing_repros.append(entry['id'])
+                continue
+            code, signatures, log = _run_repro_witness(repro, binary, base,
+                                                       work_base, timeout)
+            witness = _entry_witness(entry)
+            matched = not witness or witness <= signatures
+            results.append({'cluster': entry['id'], 'repro': str(repro), 'exit': code,
+                            'signatures': [list(item) for item in sorted(signatures)],
+                            'witness_matched': matched, 'log': _tail(log)})
+            if code != 0:
+                still.append(entry['id'])
+            else:
+                fixed.append(entry['id'])
+            continue
         cluster = by_id.get(entry['id'])
         if cluster is None:
             continue
         checked += 1
-        case_work = _unique_dir(Path(work_dir).expanduser().resolve() if work_dir else
-                                base / '.local' / 'turbo', f'recheck-{_slug(entry["id"])}-')
+        case_work = _unique_dir(work_base, f'recheck-{_slug(entry["id"])}-')
         case = run_matrix({'domain': 'quarantine', 'clusters': [cluster]}, binary=binary,
                           work_dir=case_work, include_quarantined=True, isolate=False,
                           keep_work=True, timeout=timeout, quiet=True, minimize=False,
@@ -1000,16 +1116,17 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
         observation = row.get('noop') or {}
         reproduces = bool(row['mismatches'])
         transition = (not observation.get('advances')) or bool(observation.get('changed'))
-        if reproduces or run_failed(case):
+        if reproduces or case_run_failed(case):
             still.append(entry['id'])
         elif observation.get('suspect') or not transition:
             noop.append(entry['id'])
         else:
             fixed.append(entry['id'])
     report = {'schema': 2, 'checked': checked, 'fixed': fixed, 'still_failing': still,
-              'noop_suspects': noop, 'missing_from_matrices': missing, 'results': results,
+              'noop_suspects': noop, 'missing_from_matrices': missing,
+              'missing_repros': missing_repros, 'results': results,
               'work_dir': str(Path(work_dir).expanduser().resolve()) if work_dir else None}
-    report['ok'] = not (still or noop or missing)
+    report['ok'] = not (still or noop or missing or missing_repros)
     report_path = RECHECK_REPORT if root is None else (
         _root(root) / '.local' / 'turbo' / 'quarantine-recheck.json')
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1022,7 +1139,8 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
     if not quiet:
         print(f'quarantine recheck: {len(still)} still fail, {len(noop)} no-op suspects, '
               f'{len(fixed)} verified fixed'
-              + (f', {len(missing)} not in a matrix' if missing else ''))
+              + (f', {len(missing)} not in a matrix' if missing else '')
+              + (f', {len(missing_repros)} repro missing' if missing_repros else ''))
         for qid in fixed:
             print(f'  VERIFIED / READY TO PROMOTE {qid}')
         for qid in still:
@@ -1031,6 +1149,8 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
             print(f'  no-op suspect {qid}')
         for qid in missing:
             print(f'  no matrix case {qid}')
+        for qid in missing_repros:
+            print(f'  repro file missing {qid}')
         if auto_unquarantine and fixed:
             print(f'auto-unquarantined {len(fixed)} verified case(s)')
     return report
