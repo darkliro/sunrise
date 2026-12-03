@@ -4,8 +4,8 @@
 Shared by the Wave-2 minimal repros; the case id is a key in `CASES` in
 `tools/anvil_roundtrip_mega.py` (`be:<block entity>` or `ent:<entity>`).
 
-Exit status: 0 = the engines differ (the finding is reproduced), 1 = they
-agree, 2 = the run failed (setup refused, server error).
+Exit status: 0 = the known signature is reproduced, 1 = it is not or an
+unrelated mismatch appeared, 2 = the run failed (setup refused, server error).
 
 Run: python3 tools/repro_wave2_anvil_<name>.py [--binary PATH] [--keep]
 """
@@ -18,10 +18,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import anvil_roundtrip_mega as mega, lab  # noqa: E402
-
-
-def differs(java, sunrise, case_id):
-    return any(java[stage].get(case_id) != sunrise[stage].get(case_id) for stage in ('before', 'after'))
 
 
 def main(case_id: str, argv=None):
@@ -43,13 +39,18 @@ def main(case_id: str, argv=None):
         except (RuntimeError, AssertionError) as error:
             print(f'run failed: {error}', file=sys.stderr)
             return 2
-        print('case:', case_id)
-        for engine, result in (('java', java), ('sunrise', sunrise)):
-            print(engine, 'before:', result['before'][case_id])
-            print(engine, 'after :', result['after'][case_id])
-            if case_id in mega.GENERATED:
-                print(engine, 'saved id:', result['region'].get(case_id))
-        return 0 if differs(java, sunrise, case_id) else 1
+        known, new = mega.compare_engine(java, sunrise, [case])
+        known_problems, unknown_problems = mega.compare_problems(java, sunrise)
+        for row in new + unknown_problems:
+            print('UNRELATED', row)
+        if new or unknown_problems:
+            return 1
+        rows = known + known_problems
+        if not rows:
+            print('not reproduced: no known-signature difference')
+            return 1
+        print('reproduced:', [(row['stage'], row['field'], row.get('issue')) for row in rows])
+        return 0
     finally:
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)

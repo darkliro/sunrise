@@ -32,7 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import anvil_dump, entity_save_reload as esr, lab  # noqa: E402
-from tools.snbt import SnbtError, parse_snbt  # noqa: E402
+from tools.snbt import SnbtError, parse_snbt, record  # noqa: E402
 
 SERVER = lab.GAME / 'jars' / 'server.jar'
 RUN = lab.LOCAL / 'wave2' / 'anvil'
@@ -218,13 +218,35 @@ ENTITY_NEEDS_ARGS = {
 }
 # Entities `Entity.saveWithoutId` never writes: observed before the save, absent after the reload.
 NO_SAVE = {'ent:lightning_bolt'}
-# Known, filed divergences, scoped to the exact stage and field (a new field still fails).
+# Known, filed divergences: case -> stage -> field -> (issue, (java value, sunrise value), refusal regex).
+# A mismatch is exempt only when the observed values (problem kind for a refusal) or refusal text match.
+def _known(issue, compare=None, refusal=None):
+    return (issue, compare, refusal)
+
+
 KNOWN = {
-    'armor_stand': {'engine.before': {'HandItems[0].id': 7977}, 'engine.after': {'HandItems[0].id': 7977}},
-    'item_display': {'engine.before': {'Item.id': 7977}, 'engine.after': {'Item.id': 7977}},
-    'be:brewing_stand': {'engine.before': {'total_brew_time': 7973, 'total_fuel': 7973},
-                         'engine.after': {'total_brew_time': 7973, 'total_fuel': 7973}},
-    'be:structure_block': {'engine.before': {'mode': 7974}, 'engine.after': {'mode': 7974}},
+    'armor_stand': {
+        'engine.before': {'HandItems[0].id': _known(7977, (('problem',), ('str', 'minecraft:diamond_sword')),
+                                                   r'Found no elements matching HandItems')},
+        'engine.after': {'HandItems[0].id': _known(7977, (('problem',), ('str', 'minecraft:diamond_sword')),
+                                                  r'Found no elements matching HandItems')},
+    },
+    'item_display': {
+        'engine.before': {'Item.id': _known(7977, (('problem',), ('str', 'minecraft:diamond')),
+                                            r'Found no elements matching Item')},
+        'engine.after': {'Item.id': _known(7977, (('problem',), ('str', 'minecraft:diamond')),
+                                           r'Found no elements matching Item')},
+    },
+    'be:brewing_stand': {
+        'engine.before': {'total_brew_time': _known(7973, (('i', 0), ('i', 400))),
+                          'total_fuel': _known(7973, (('i', 0), ('i', 20)))},
+        'engine.after': {'total_brew_time': _known(7973, (('i', 0), ('i', 400))),
+                         'total_fuel': _known(7973, (('i', 0), ('i', 20)))},
+    },
+    'be:structure_block': {
+        'engine.before': {'mode': _known(7974, (('str', 'LOAD'), ('str', 'SAVE')))},
+        'engine.after': {'mode': _known(7974, (('str', 'LOAD'), ('str', 'SAVE')))},
+    },
 }
 
 
@@ -277,22 +299,7 @@ GENERATED = {case[0]: case for case in CASES[len(PILOT_CASES):]}
 
 # ---- typed values ------------------------------------------------------
 
-def flatten(value, path=''):
-    if isinstance(value, dict):
-        for key in sorted(value):
-            yield from flatten(value[key], f'{path}.{key}' if path else key)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from flatten(item, f'{path}[{index}]')
-    else:
-        yield path or '$', value
-
-
 MASK = re.compile(r'(?:^|\.)(UUID|WorldUUID)$')
-
-
-def record(value):
-    return {path: item for path, item in flatten(value)}
 
 
 def canon(line: str) -> str:
@@ -314,28 +321,42 @@ def check_field(command):
     return ' '.join(tokens[1:]) or 'entity'
 
 
+SERVER_NOISE = re.compile(r'Saving chunks for level|Saving players|Saving worlds')
+
+
+def say_text(command):
+    match = re.search(r'\brun say (.+)$', command)
+    return match.group(1).strip() if match else None
+
+
 def evaluate(command, lines, expected_absent):
+    command = command.strip()
     text = [canon(line) for line in lines if canon(line)]
+    text = [line for line in text if not SERVER_NOISE.search(line)]
     if expected_absent:
-        if any(ABSENT.search(line) for line in text):
+        if command.startswith('execute '):
+            if not text:
+                return ('absent',), None
+            return None, f'expected absence, got {text[:2]!r}'
+        if command.startswith('data get ') and len(text) == 1 and ABSENT.search(text[0]) and not DATA.search(text[0]):
             return ('absent',), None
-        # `execute if` prints nothing when false; the marker proved the command ran.
-        if not text and command.lstrip().startswith('execute '):
-            return ('absent',), None
-        return None, 'expected absence, got ' + repr(text[:2])
-    if not text:
-        return None, 'empty reply'
-    for line in text:
-        if REFUSED.search(line):
-            return None, 'refused: ' + line[:160]
-    for line in text:
-        match = DATA.search(line)
-        if match:
-            try:
-                return parse_snbt(match.group(1)), None
-            except SnbtError as error:
-                return None, f'unparsable data ({error}): ' + line[:160]
-    return ('text', tuple(text)), None
+        return None, f'expected absence, got {text[:2]!r}'
+    if command.startswith('execute '):
+        expected = say_text(command)
+        if expected is None:
+            return None, f'unsupported execute assertion: {command[:100]}'
+        if text == [expected]:
+            return ('say', expected), None
+        return None, f'expected say {expected!r}, got {text[:2]!r}'
+    if not command.startswith('data get '):
+        return None, f'unsupported assertion: {command[:100]}'
+    if len(text) != 1 or not DATA.search(text[0]):
+        return None, f'expected one data line, got {text[:2]!r}'
+    match = DATA.search(text[0])
+    try:
+        return parse_snbt(match.group(1)), None
+    except SnbtError as error:
+        return None, f'unparsable data ({error}): ' + text[0][:160]
 
 
 def assert_cases(console, cases, stage):
@@ -391,40 +412,52 @@ def wait_loaded(console, strip, timeout=180):
     raise RuntimeError(f'chunks {strip["x0"]}..{strip["x1"]} never loaded')
 
 
-def checked(console, command):
-    """Run a setup command that must print a positive outcome and no refusal."""
+def checked(console, command, expect):
+    """Run a prepare command; require its exact success line and no refusal."""
     lines = console.run(command)
     text = [canon(line) for line in lines if canon(line)]
-    if not text or any(REFUSED.search(line) for line in text):
+    if any(REFUSED.search(line) for line in text):
         raise RuntimeError(f'refused: {command} -> {text[:2]}')
+    if not any(re.search(expect, line, re.I) for line in text):
+        raise RuntimeError(f'unexpected reply: {command} -> {text[:3]}')
     return text
 
 
 def prepare_strip(console, strip):
-    checked(console, 'gamerule random_tick_speed 0')
+    checked(console, 'gamerule random_tick_speed 0', r'Game rule random_tick_speed is now set to 0')
     for rule in ('advance_time', 'advance_weather', 'spawn_mobs', 'spawn_monsters',
                  'spawn_wandering_traders', 'spawn_patrols', 'spawn_phantoms', 'raids'):
-        checked(console, f'gamerule {rule} false')
-    checked(console, 'tick freeze')
-    checked(console, f'forceload add {strip["x0"]} {PLOT_Z} {strip["x1"]} {PLOT_Z}')
+        checked(console, f'gamerule {rule} false', rf'Game rule {rule} is now set to false')
+    checked(console, 'tick freeze', r'The game is (?:now )?frozen|The game is already frozen')
+    checked(console, f'forceload add {strip["x0"]} {PLOT_Z} {strip["x1"]} {PLOT_Z}', r'Marked \d+ chunks?|No chunks were marked')
     wait_loaded(console, strip)
-    checked(console, f'fill {strip["x0"]} {FLOOR_Y} {PLOT_Z} {strip["x1"]} {FLOOR_Y} {PLOT_Z} minecraft:bedrock')
+    checked(console, f'fill {strip["x0"]} {FLOOR_Y} {PLOT_Z} {strip["x1"]} {FLOOR_Y} {PLOT_Z} minecraft:bedrock',
+            r'Successfully filled \d+ block')
     wait_loaded(console, strip)
-    checked(console, 'time set 6000')
-    checked(console, 'tick freeze')
+    checked(console, 'time set 6000', r'Set .*to 6000')
+    checked(console, 'tick freeze', r'The game is (?:now )?frozen|The game is already frozen')
 
 
-SILENT_SETUP = re.compile(r'\bdata (modify|merge)\b')
+SETUP_EXPECT = (
+    (re.compile(r'^setblock '), r'Changed the block at'),
+    (re.compile(r'^summon '), r'Summoned new'),
+    (re.compile(r'^ride '), r'started riding'),
+    (re.compile(r'\bdata (?:modify|merge)\b'), r'Modified entity data'),
+)
 
 
 def run_setup(console, cases):
     failures = []
     for case_id, setup, _ in cases:
         for command in setup:
+            expect = next((pattern for rx, pattern in SETUP_EXPECT if rx.search(command)), None)
+            if expect is None:
+                failures.append((case_id, command, ['unsupported setup command']))
+                break
             lines = console.run(command)
             text = [canon(line) for line in lines if canon(line)]
-            silent = SILENT_SETUP.search(command)
-            if (not text and not silent) or any(REFUSED.search(line) for line in text):
+            if any(REFUSED.search(line) for line in text) or not any(
+                    re.search(expect, line, re.I) for line in text):
                 failures.append((case_id, command, text[:2]))
                 break
     if failures:
@@ -453,18 +486,21 @@ def start_server(engine, binary, directory, name, world=None):
     command = (['java', '-Xmx2g', '-jar', str(SERVER), '--nogui'] if engine == 'java'
                else [binary, '--resources', str(lab.RESOURCES), '--dedicated', '--nogui'])
     server = esr.Server(command, directory, name)
-    server.console('tick freeze')  # Sunrise applies this before its first tick; vanilla reads it after `Done`.
-    server.wait_for(r'Done \(', timeout=600)
-    console = esr.Console(server)
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        console.run('tick freeze')
-        reply = console.run('tick query')
-        if any('frozen' in line for line in reply):
-            return server, console
-        time.sleep(0.5)
-    server.stop()
-    raise RuntimeError(f'{engine}: the tick loop never froze')
+    try:
+        server.console('tick freeze')  # Sunrise applies this before its first tick; vanilla reads it after `Done`.
+        server.wait_for(r'Done \(', timeout=600)
+        console = esr.Console(server)
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            console.run('tick freeze')
+            reply = console.run('tick query')
+            if any(re.search(r'The game is (?:now )?frozen|already frozen', line) for line in reply):
+                return server, console
+            time.sleep(0.5)
+        raise RuntimeError(f'{engine}: the tick loop never froze')
+    except BaseException:
+        server.stop()  # kills and reaps a child that never became ready
+        raise
 
 
 # ---- persisted region NBT ----------------------------------------------
@@ -520,7 +556,7 @@ def run_roundtrip(work_root: Path, engine, binary, cases, label, keep=False):
         reply = console.run('save-all flush', timeout=300)
         if not any('Saved the game' in line for line in reply):
             raise RuntimeError(f'{engine}: save-all flush did not confirm: {reply[-5:]}')
-        console.run('save-off')
+        checked(console, 'save-off', r'Automatic saving is now disabled')
         saved = work_root / f'{label}-{engine}-saved'
         copy_world(work, saved)
     finally:
@@ -533,8 +569,8 @@ def run_roundtrip(work_root: Path, engine, binary, cases, label, keep=False):
     after = {}
     try:
         for strip in strips(cases):
-            console.run('tick freeze')
-            console.run(f'forceload add {strip["x0"]} {PLOT_Z} {strip["x1"]} {PLOT_Z}')
+            checked(console, 'tick freeze', r'The game is (?:now )?frozen|The game is already frozen')
+            checked(console, f'forceload add {strip["x0"]} {PLOT_Z} {strip["x1"]} {PLOT_Z}', r'Marked \d+ chunks?|No chunks were marked')
             wait_loaded(console, strip)
             records, stage_problems = assert_cases(console, strip['cases'], 'after')
             after.update(records)
@@ -565,18 +601,22 @@ def leaf_of(key):
     return path if path and path != '$' else field
 
 
-def scoped(case_id, stage, field, whole_case=False):
-    for prefix, issue in KNOWN.get(case_id, {}).get(stage, {}).items():
-        if prefix == '$':
-            if whole_case:
-                return issue
-        elif field == prefix or field.startswith(prefix + '.') or field.startswith(prefix + '['):
-            return issue
-    return None
+def normalize(value):
+    return ('problem',) if isinstance(value, tuple) and value[:1] == ('problem',) else value
 
 
-def empty_record(values):
-    return not values or all(isinstance(item, tuple) and item[:1] == ('problem',) for item in values.values())
+def known_value(case_id, stage, field, left, right):
+    entry = KNOWN.get(case_id, {}).get(stage, {}).get(field)
+    if entry is None or entry[1] is None:
+        return None
+    return entry[0] if (normalize(left), normalize(right)) == entry[1] else None
+
+
+def known_problem(case_id, stage, field, reason):
+    entry = KNOWN.get(case_id, {}).get(stage, {}).get(field)
+    if entry is None or entry[2] is None or not re.search(entry[2], reason):
+        return None
+    return entry[0]
 
 
 def compare_engine(java, sunrise, selected):
@@ -590,8 +630,7 @@ def compare_engine(java, sunrise, selected):
                 if before.get(key) == after.get(key):
                     continue
                 field = leaf_of(key)
-                whole = empty_record(before) or empty_record(after)
-                issue = scoped(case_id, f'{engine}.reopen', field, whole)
+                issue = known_value(case_id, f'{engine}.reopen', field, before.get(key), after.get(key))
                 (known if issue else new).append(
                     {'case': case_id, 'stage': f'{engine}.reopen', 'field': key,
                      'issue': issue, 'before': before.get(key), 'after': after.get(key)})
@@ -602,8 +641,7 @@ def compare_engine(java, sunrise, selected):
                 if left.get(key) == right.get(key):
                     continue
                 field = leaf_of(key)
-                whole = empty_record(left) or empty_record(right)
-                issue = scoped(case_id, f'engine.{stage}', field, whole)
+                issue = known_value(case_id, f'engine.{stage}', field, left.get(key), right.get(key))
                 (known if issue else new).append(
                     {'case': case_id, 'stage': f'engine.{stage}', 'field': key,
                      'issue': issue, 'java': left.get(key), 'sunrise': right.get(key)})
@@ -613,28 +651,28 @@ def compare_engine(java, sunrise, selected):
 def compare_region(java, sunrise, selected):
     new = []
     for case_id in (case[0] for case in selected if case[0] in GENERATED):
-        if case_id in NO_SAVE:
-            continue
-        expected = f'minecraft:{case_id.split(":", 1)[1]}'
         for engine, result in (('java', java), ('sunrise', sunrise)):
             identity = result['region'].get(case_id) or {}
-            if identity.get('id') == expected:
+            if case_id in NO_SAVE:
+                if identity.get('id') is not None:
+                    new.append({'case': case_id, 'stage': f'{engine}.region', 'field': '$',
+                                'expected': 'absent (.noSave())', 'saved': identity.get('id')})
                 continue
-            if identity.get('id') is None and scoped(case_id, f'{engine}.reopen', '$', True):
-                continue
-            new.append({'case': case_id, 'stage': f'{engine}.region', 'field': '$',
-                        'expected': expected, 'saved': identity.get('id')})
+            expected = f'minecraft:{case_id.split(":", 1)[1]}'
+            if identity.get('id') != expected:
+                new.append({'case': case_id, 'stage': f'{engine}.region', 'field': '$',
+                            'expected': expected, 'saved': identity.get('id')})
     return new
 
 
 def compare_problems(java, sunrise):
-    """Every refused or unparsable observation fails unless that exact field is scoped known."""
+    """Every refused or unparsable observation fails unless its exact reason is scoped known."""
     known, new = [], []
     for engine, result in (('java', java), ('sunrise', sunrise)):
         for stage in ('before', 'after'):
             for case_id, field, reason in result['problems'].get(stage, []):
                 stage_key = f'engine.{stage}' if engine == 'java' else f'{engine}.{stage}'
-                issue = scoped(case_id, stage_key, field)
+                issue = known_problem(case_id, stage_key, field, reason)
                 row = {'case': case_id, 'stage': stage_key, 'field': field,
                        'issue': issue, 'reason': reason}
                 (known if issue else new).append(row)
@@ -677,11 +715,13 @@ def neutrality(work_root, binary, sample, keep=False):
         runs['alone'] = {}
         for case in sample:
             result = run_roundtrip(work_root, engine, binary, [case], f'neutral-alone-{case[0]}-{engine}', keep=keep)
-            runs['alone'][case[0]] = (result['before'][case[0]], result['after'][case[0]])
+            runs['alone'][case[0]] = (result['before'][case[0]], result['after'][case[0]],
+                                      result['region'].get(case[0]))
             collect_problems(problems, engine, 'alone', result)
         for mode, cases in (('batched', sample), ('shuffled', list(reversed(sample)))):
             result = run_roundtrip(work_root, engine, binary, cases, f'neutral-{mode}-{engine}', keep=keep)
-            runs[mode] = {case[0]: (result['before'][case[0]], result['after'][case[0]])
+            runs[mode] = {case[0]: (result['before'][case[0]], result['after'][case[0]],
+                                    result['region'].get(case[0]))
                           for case in cases}
             collect_problems(problems, engine, mode, result)
         for case in sample:
@@ -699,7 +739,8 @@ def collect_problems(rows, engine, mode, result):
         for case_id, field, reason in result['problems'].get(stage, []):
             stage_key = f'engine.{stage}' if engine == 'java' else f'{engine}.{stage}'
             rows.append({'engine': engine, 'mode': mode, 'case': case_id, 'stage': stage_key,
-                         'field': field, 'reason': reason, 'issue': scoped(case_id, stage_key, field)})
+                         'field': field, 'reason': reason,
+                         'issue': known_problem(case_id, stage_key, field, reason)})
 
 
 def main(argv=None):

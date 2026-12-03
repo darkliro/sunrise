@@ -6,7 +6,8 @@ reported to save fuse=N, then reopen the world and report N-1. The harness now
 freezes the tick loop before the world's first tick; this script re-runs the
 case through that path and reports whether the loss still reproduces.
 
-Exit status: 0 = the loss is reproduced, 1 = it is not, 2 = the run failed.
+Exit status: 0 = the fuse is the only field that changed (loss reproduced),
+1 = it is not or another field changed, 2 = the run failed.
 
 Run: python3 tools/repro_wave2_anvil_tnt_fuse.py [--binary PATH] [--keep]
 """
@@ -39,7 +40,12 @@ def main(argv=None):
         before, after = result['before']['tnt'], result['after']['tnt']
         print('before:', before)
         print('after :', after)
-        return 0 if before != after else 1
+        if result['problems']['before'] or result['problems']['after']:
+            print('unexpected problems:', result['problems'])
+            return 1
+        differences = sorted(key for key in set(before) | set(after) if before.get(key) != after.get(key))
+        print('differences:', differences)
+        return 0 if differences == ['fuse/$'] else 1
     finally:
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)

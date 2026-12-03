@@ -5,7 +5,7 @@ module on a clean checkout. Values are Python structures whose leaves are
 `('b'|'s'|'i'|'l'|'f'|'d', number)`, `('I'|'L'|'B', tuple)`, or `('str', text)`.
 """
 
-__all__ = ['SnbtError', 'parse_snbt']
+__all__ = ['SnbtError', 'flatten', 'parse_snbt', 'record']
 
 
 class SnbtError(ValueError):
@@ -26,8 +26,19 @@ def _parse_string(text, index, quote='"'):
         if char == '\\':
             index += 1
             escape = text[index]
-            out.append({'n': '\n', 't': '\t', 'r': '\r', '"': '"', "'": "'", '\\': '\\'}.get(escape, escape))
-            index += 1
+            if escape == 'u':
+                digits = text[index + 1:index + 5]
+                if len(digits) != 4:
+                    raise SnbtError('short \\u escape')
+                try:
+                    out.append(chr(int(digits, 16)))
+                except ValueError as error:
+                    raise SnbtError(f'bad \\u escape: {digits!r}') from error
+                index += 5
+            else:
+                out.append({'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f',
+                            '"': '"', "'": "'", '\\': '\\'}.get(escape, escape))
+                index += 1
         elif char == quote:
             return ''.join(out), index + 1
         else:
@@ -54,9 +65,13 @@ def _parse_value(text, index):
     token = text[start:index].strip()
     if not token:
         raise SnbtError('empty value')
-    if len(token) > 1 and token[-1] in 'bslfd':
-        kind, number = token[-1], token[:-1]
-        return (kind, int(number) if kind in 'bsl' else float(number)), index
+    if len(token) > 1 and token[-1] in 'bslfdBSL':
+        suffix, number = token[-1], token[:-1]
+        kind = suffix.lower()
+        try:
+            return (kind, int(number) if kind in 'bsl' else float(number)), index
+        except ValueError:
+            return ('str', token), index
     try:
         return ('i', int(token)), index
     except ValueError:
@@ -128,3 +143,25 @@ def parse_snbt(text: str):
     if index != len(text):
         raise SnbtError(f'trailing text at {index}: {text[index:index + 40]!r}')
     return value
+
+
+def flatten(value, path=''):
+    """Leaf paths; an empty compound/list stays a value so absence cannot compare equal."""
+    if isinstance(value, dict):
+        if not value:
+            yield path or '$', ('empty', 'compound')
+            return
+        for key in sorted(value):
+            yield from flatten(value[key], f'{path}.{key}' if path else key)
+    elif isinstance(value, list):
+        if not value:
+            yield path or '$', ('empty', 'list')
+            return
+        for index, item in enumerate(value):
+            yield from flatten(item, f'{path}[{index}]')
+    else:
+        yield path or '$', value
+
+
+def record(value):
+    return {path: item for path, item in flatten(value)}
