@@ -13,6 +13,8 @@ impl crate::game::ClientGame<'_> {
         if !is_client_start(&self.common.options) {
             return;
         }
+        // A capture snap does not outlive the world it pinned (a release client never keeps it).
+        self.restore_render_clock_snap();
         if let Some(remote) = self.client.remote.as_mut() {
             if remote.logged_out {
                 return;
@@ -49,6 +51,8 @@ impl crate::game::ClientGame<'_> {
     /// `Minecraft.setLevel` / `clearClientLevel`: once per installed level,
     /// while it is still the active level and its chunks and handles resolve.
     pub(super) fn unload_client_level(&mut self) {
+        // A capture snap belongs to the level it pinned, not the next one.
+        self.restore_render_clock_snap();
         if let Some(dimension) = self
             .client
             .remote

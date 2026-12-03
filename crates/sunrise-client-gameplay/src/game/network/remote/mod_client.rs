@@ -715,9 +715,17 @@ impl crate::game::ClientGame<'_> {
             C::TickingState(p) if self.client.remote.as_ref().is_some_and(Remote::has_level) => {
                 self.common.clock.set_rate(p.rate);
                 self.common.clock.set_frozen(p.frozen);
+                // A snap is the still capture's: unfrozen or stepping, it ends with the pin.
+                if !p.frozen {
+                    self.restore_render_clock_snap();
+                }
             }
             C::TickingStep(p) if self.client.remote.as_ref().is_some_and(Remote::has_level) => {
                 self.common.clock.set_frozen_ticks_to_run(p.steps);
+                // A step moves the scene on: the snapped frame is stale.
+                if p.steps > 0 {
+                    self.restore_render_clock_snap();
+                }
             }
             C::TickingState(_) | C::TickingStep(_) => {}
             C::UpdateAdvancements(p) => self.remote_advancements(p),

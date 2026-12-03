@@ -300,6 +300,15 @@ pub struct StepState {
     pub remaining: i32,
 }
 
+/// The animation time `FixedStep::animation_state` reads and `restore_animation_state` puts back
+/// (`render-clocks snap`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimationState {
+    phase: f64,
+    offset: Option<f64>,
+    level_ticks: Option<u64>,
+}
+
 /// The game's clock: `DeltaTracker.Timer` pacing driven by the
 /// `ServerTickRateManager` the `/tick` command controls, over a virtual
 /// millisecond clock built from the frame times it is fed. The integrated
@@ -456,6 +465,26 @@ impl FixedStep {
     /// This is not a world or camera partial tick and need not be between zero and one.
     pub fn animation_phase(&self) -> f64 {
         self.animation_phase
+    }
+    /// The animation time a capture snap saves, `restore_animation_state` puts back.
+    pub fn animation_state(&self) -> AnimationState {
+        AnimationState {
+            phase: self.animation_phase,
+            offset: self.animation_offset,
+            level_ticks: self.animation_level_ticks,
+        }
+    }
+    /// Put back the animation time `animation_state` read (the capture ended).
+    pub fn restore_animation_state(&mut self, state: AnimationState) {
+        self.animation_phase = state.phase;
+        self.animation_offset = state.offset;
+        self.animation_level_ticks = state.level_ticks;
+    }
+    /// Start a frozen capture's animation time at zero: a scene drawn after others must not draw
+    /// their phase, which `update_animation_phase(0)` alone keeps while frozen.
+    pub fn reset_animation_phase(&mut self) {
+        self.animation_phase = 0.0;
+        self.animation_offset = None;
     }
     /// The partial tick for interpolation (`getGameTimeDeltaPartialTick(false)`).
     pub fn fraction(&self) -> f64 {

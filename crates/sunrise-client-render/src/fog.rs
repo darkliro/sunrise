@@ -71,6 +71,14 @@ impl Default for FogState {
     }
 }
 impl FogState {
+    /// The flicker a frozen scene starts from: no walk behind it and the same stream ahead, so a
+    /// scene's lightmap does not depend on the ticks that ran before it (`render-clocks snap`).
+    /// The stream is fixed, not `RandomSource.create()`: its seeds step a process-wide counter,
+    /// so two runs that drew different numbers of randoms would still differ.
+    pub fn reset_flicker(&mut self) {
+        self.block_light_flicker = 0.0;
+        self.flicker_random = LegacyRandom::new(0);
+    }
     /// `LightmapRenderStateExtractor.tick`: the torch light flickers.
     pub fn tick_flicker(&mut self) {
         let r = &mut self.flicker_random;
@@ -892,6 +900,29 @@ mod tests {
             eased.rain_fog_multiplier.to_bits(),
             (0.1f32 + (0.5f32 - 0.1) * 1.0 * 0.2).to_bits()
         );
+    }
+    /// A frozen scene's flicker starts from nothing and repeats the same walk, however many
+    /// ticks drew before it (`render-clocks snap`).
+    #[test]
+    fn a_reset_flicker_repeats_its_stream() {
+        let mut walked = FogState::default();
+        for _ in 0..37 {
+            walked.tick_flicker();
+        }
+        assert_ne!(walked.block_light_flicker, 0.0);
+        walked.reset_flicker();
+        assert_eq!(walked.block_light_flicker, 0.0);
+        let mut fresh = FogState::default();
+        fresh.reset_flicker();
+        for step in 0..5 {
+            walked.tick_flicker();
+            fresh.tick_flicker();
+            assert_eq!(
+                walked.block_light_flicker.to_bits(),
+                fresh.block_light_flicker.to_bits(),
+                "step {step} walked the same stream"
+            );
+        }
     }
     #[test]
     fn rain_fog_pulls_fog_in() {

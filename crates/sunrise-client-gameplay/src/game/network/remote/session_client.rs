@@ -206,6 +206,8 @@ impl crate::game::ClientGame<'_> {
     ) {
         // The replacement player starts with its inventory menu, even if the
         // server switched levels without closing the previous container.
+        // A capture snap belongs to the level it pinned, not the next one.
+        self.restore_render_clock_snap();
         self.remote_close_local();
         self.common.carried = None;
         self.common.craft_grid.fill(None);

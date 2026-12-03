@@ -1096,8 +1096,11 @@ impl crate::game::ClientGame<'_> {
 
     /// The ticks the frame shows (animated textures, the HUD, a shader pack's clock): the
     /// client's, or under `SUNRISE_STILL` (`FixedStep::still`) the world's game time, which
-    /// moves only while the world runs.
+    /// moves only while the world runs; `render-clocks snap` pins it.
     pub(in crate::game) fn visual_ticks(&self) -> u64 {
+        if let Some(pinned) = self.client.frame_clock_pin {
+            return pinned;
+        }
         if self.common.clock.still() {
             self.common.world.game_time.max(0) as u64
         } else {
@@ -1108,6 +1111,9 @@ impl crate::game::ClientGame<'_> {
     /// The clock of the animated textures: `Minecraft.runTick` ticks the `TextureManager`
     /// only while the level runs normally. Under `SUNRISE_STILL` it is the world's ticks.
     pub(in crate::game::client_side) fn texture_clock(&self) -> u64 {
+        if let Some(pinned) = self.client.frame_clock_pin {
+            return pinned;
+        }
         if self.common.clock.still() {
             self.visual_ticks()
         } else {
@@ -1118,7 +1124,7 @@ impl crate::game::ClientGame<'_> {
     /// `Util.getMillis` for what the frame shows (the world border's scroll, the hearts' blink,
     /// the glint's under the switch): under `SUNRISE_STILL`, the world's ticks in milliseconds.
     pub(in crate::game::client_side) fn visual_millis(&self) -> i64 {
-        if self.common.clock.still() {
+        if self.client.frame_clock_pin.is_some() || self.common.clock.still() {
             self.visual_ticks() as i64 * 50
         } else {
             self.client.started.elapsed().as_millis() as i64
