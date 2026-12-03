@@ -45,3 +45,7 @@
 
 # Visual Studio editor state.
 .vs/
+
+# Generated parity matrices and repros go to /.local/turbo (ignored above); never in tools/.
+/tools/matrix_*.json
+/tools/repro_turbo_*_generated.py

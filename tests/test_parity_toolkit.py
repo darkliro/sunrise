@@ -13,6 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools import gen_parity_matrix as matrix  # noqa: E402
 from tools import mega_harness_driver as driver  # noqa: E402
 from tools import parity_case_executor  # noqa: E402
 from tools import parity_paths  # noqa: E402
@@ -1046,6 +1047,294 @@ class RunVerdictTests(unittest.TestCase):
             self.assertFalse(driver.run_failed(result))
             self.assertEqual(result['repros'], [])
             self.assertEqual(result['results'][0]['mismatches'], [])
+
+
+def write_fixture(root):
+    """A minimal prepared root: no external action-plan, no decompiled sources."""
+    prepared = Path(root) / '.local' / 'sunrise-client' / '26.3'
+    prepared.mkdir(parents=True, exist_ok=True)
+    bars_on = {'east': 'true', 'north': 'false', 'south': 'false', 'waterlogged': 'false', 'west': 'false'}
+    bars_off = dict(bars_on, east='false')
+    (prepared / 'facts.json').write_text(json.dumps({
+        'defaults': {'minecraft:air': {}},
+        'states': [
+            ['minecraft:iron_bars', False, False, '', {'properties': bars_on}],
+            ['minecraft:iron_bars', False, False, '', {'properties': bars_off}],
+            ['minecraft:wheat', False, False, '', {'properties': {'age': '0'}}],
+            ['minecraft:wheat', False, False, '', {'properties': {'age': '1'}}],
+        ]}))
+    (prepared / 'block-behaviours.json').write_text(json.dumps({'blocks': [
+        {'name': 'minecraft:iron_bars', 'class': ['IronBarsBlock']},
+    ]}))
+    (prepared / 'entity-types.json').write_text(json.dumps({
+        'minecraft:pig': {'attributes': {}}, 'minecraft:villager': {'attributes': {}}}))
+    harness = Path(root) / 'crates/sunrise-gameplay/src/game/administration/command_harness.rs'
+    harness.parent.mkdir(parents=True, exist_ok=True)
+    harness.write_text('match kind {\n    "tick" => {}\n    _ => {}\n}\n')
+    return prepared
+
+
+class NonNoopTests(unittest.TestCase):
+    def random_tick_cluster(self):
+        return {'id': 'random_tick:wheat', 'kind': 'random_tick', 'ops': [
+            {'op': 'random_tick'},
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=0]', 'label': 'self-outcome-0'},
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=1]', 'label': 'self-outcome-1'},
+        ]}
+
+    def test_initial_age_only_is_a_noop_suspect(self):
+        cluster = self.random_tick_cluster()
+        labels = ['#random_tick', 'self-outcome-0', 'self-outcome-1']
+        records = [record('ok'), record('Test passed', True), record('Test failed', False)]
+        verdict = driver.verify_non_noop(cluster, labels, records)
+        self.assertTrue(verdict['suspect'])
+
+    def test_grown_age_is_observable_state_change(self):
+        cluster = self.random_tick_cluster()
+        labels = ['#random_tick', 'self-outcome-0', 'self-outcome-1']
+        records = [record('ok'), record('Test failed', False), record('Test passed', True)]
+        self.assertFalse(driver.verify_non_noop(cluster, labels, records)['suspect'])
+
+    def test_ai_tick_equal_before_after_is_flagged(self):
+        cluster = {'id': 'ai_tick:Bee', 'kind': 'ai_tick', 'ops': [{'op': 'tick'}]}
+        labels = ['health-before', 'health-after']
+        verdict = driver.verify_non_noop(cluster, labels, [record('20'), record('20')])
+        self.assertTrue(verdict['suspect'])
+
+    def test_exclusive_state_predicates_that_both_pass_moved(self):
+        cluster = {'id': 'update:bars', 'kind': 'block_update', 'ops': [
+            {'op': 'tick'},
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 bars[east=false]', 'label': 'bars-before'},
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 bars[east=true]', 'label': 'bars-after'},
+        ]}
+        labels = ['bars-before', 'bars-after']
+        verdict = driver.verify_non_noop(cluster, labels, [record('ok'), record('ok')])
+        self.assertFalse(verdict['suspect'])
+
+    def test_identical_failing_observations_stay_suspect(self):
+        cluster = {'id': 'update:bars', 'kind': 'block_update', 'ops': [
+            {'op': 'tick'},
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 bars[east=false]', 'label': 'bars-before'},
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 bars[east=true]', 'label': 'bars-after'},
+        ]}
+        labels = ['bars-before', 'bars-after']
+        failed = record('no', False)
+        verdict = driver.verify_non_noop(cluster, labels, [failed, failed])
+        self.assertTrue(verdict['suspect'])
+
+    def test_ai_tick_stimulus_pair_moves(self):
+        cluster = {'id': 'ai_tick:Bee', 'kind': 'ai_tick', 'ops': [{'op': 'tick'}]}
+        labels = ['health-before', 'health-after']
+        verdict = driver.verify_non_noop(cluster, labels, [record('20'), record('16')])
+        self.assertFalse(verdict['suspect'])
+
+    def test_static_precheck_flags_missing_state_assertion(self):
+        cluster = {'id': 'random_tick:x', 'kind': 'random_tick', 'ops': [
+            {'op': 'random_tick'},
+            {'op': 'cmd', 'cmd': '/say hi', 'label': 'self-outcome-0'},
+        ]}
+        flags = matrix.static_noop_flags([cluster])
+        self.assertEqual(len(flags), 1)
+        self.assertIn('no block/NBT state assertion', flags[0]['reason'])
+
+    def test_static_precheck_uses_the_runtime_outcome_labels(self):
+        cluster = {'id': 'random_tick:x', 'kind': 'random_tick', 'ops': [
+            {'op': 'random_tick'},
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=0]', 'label': 'above-outcome-0'},
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=0]', 'label': 'self-outcome-0'},
+        ]}
+        flags = matrix.static_noop_flags([cluster])
+        self.assertIn('only asserts the initial state', flags[0]['reason'])
+
+
+class WitnessTests(unittest.TestCase):
+    def test_expect_result_mismatch_fails_the_prerequisite(self):
+        cluster = {'id': 'entity:Pig', 'ops': [
+            {'op': 'cmd', 'cmd': '/summon pig', 'label': 'summon', 'record': False},
+            {'op': 'cmd', 'cmd': '/execute if entity @e', 'label': 'identity', 'expect_result': 1},
+        ]}
+        failures = driver.prerequisite_failures(cluster, [{'results': [[False, 0]]}])
+        self.assertEqual(len(failures), 1)
+        self.assertIn('expected result 1', failures[0]['reason'])
+
+    def test_proven_prerequisite_passes(self):
+        cluster = {'id': 'entity:Pig', 'ops': [
+            {'op': 'cmd', 'cmd': '/execute if entity @e', 'label': 'identity', 'expect_result': 1},
+        ]}
+        self.assertEqual(driver.prerequisite_failures(cluster, [{'results': [[True, 1]]}]), [])
+
+    def test_missing_intended_transition_fails_the_fixture(self):
+        cluster = {'id': 'random_tick:ice', 'require_any': ['self-outcome-1', 'self-outcome-2'], 'ops': [
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 ice', 'label': 'self-outcome-1'},
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 air', 'label': 'self-outcome-2'},
+        ]}
+        failures = driver.prerequisite_failures(
+            cluster, [{'results': [[False, 0]]}, {'results': [[False, 0]]}])
+        self.assertEqual([f['reason'] for f in failures], ['missing intended vanilla transition'])
+
+    def test_observed_transition_passes(self):
+        cluster = {'id': 'random_tick:ice', 'require_any': ['self-outcome-1'], 'ops': [
+            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 ice', 'label': 'self-outcome-1'},
+        ]}
+        self.assertEqual(driver.prerequisite_failures(cluster, [{'results': [[True, 1]]}]), [])
+
+
+class MatrixContentTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(matrix.configure, ROOT)
+        write_fixture(self.tmp.name)
+        self.root = Path(self.tmp.name)
+
+    def built(self, domain):
+        matrix.configure(self.root)
+        return matrix.build(domain)
+
+    def test_random_tick_pool_excludes_scheduled_tick_blocks(self):
+        matrix.configure(self.root)
+        ids = {case[0] for case in matrix.RT_REST_CASES}
+        self.assertNotIn('minecraft:barrel', ids)
+        self.assertNotIn('minecraft:lava[level=0]', ids)
+        scale = {case[0] for case in matrix.RT_SCALE_CASES}
+        self.assertNotIn('minecraft:frogspawn', scale)
+
+    def test_lava_case_requires_a_fire_transition(self):
+        matrix.configure(self.root)
+        ops = [op for op in matrix._lava_fire_labels()]
+        self.assertTrue(ops)
+        self.assertTrue(all(re.search(r'outcome-\d+$', label) for label in ops))
+
+    def test_entity_ids_are_typed_and_identities_are_witnessed(self):
+        b = matrix.Builder({'defaults': {}, 'states': []}, {'blocks': []},
+                           {'minecraft:pig': {'attributes': {}}})
+        matrix.entity_clusters(b, limit=1)
+        cluster = b.batch[0]
+        cmds = [op['cmd'] for op in cluster['ops'] if op['op'] == 'cmd']
+        self.assertTrue(any('type=minecraft:pig' in cmd for cmd in cmds))
+        identities = [op for op in cluster['ops'] if op.get('label') == 'identity-summon']
+        self.assertEqual(identities[0].get('expect_result'), 1)
+        self.assertFalse(any(cmd.startswith('/tick step') for cmd in cmds))
+        self.assertTrue(any(op['op'] == 'tick' for op in cluster['ops']))
+
+    def test_be_keys_are_load_payload_only(self):
+        source = Path(self.tmp.name) / 'HopperBlockEntity.java'
+        source.write_text('''class HopperBlockEntity extends BlockEntity {
+   public static int x(CompoundTag tag) { return tag.getIntOr("x", 0); }
+   protected void loadAdditional(ValueInput input) {
+      this.cooldown = input.getIntOr("TransferCooldown", -1);
+      this.conditional = input.getIntOr("OnlyWithBook", 0);
+   }
+   protected void saveAdditional(ValueOutput output) {
+      super.saveAdditional(output);
+      if (!this.book.isEmpty()) {
+         output.putInt("OnlyWithBook", this.conditional);
+      }
+      output.putInt("TransferCooldown", this.cooldown);
+   }
+}''')
+        self.assertEqual(matrix.extract_be_keys(source), {'TransferCooldown': 'int'})
+
+    def test_generated_ai_cases_pair_the_tick_stimulus(self):
+        b = self.built('ai_tick_scale')
+        cluster = next(c for c in b.batch if c['id'] == 'ai_tick:Villager')
+        labels = [op.get('label') for op in cluster['ops'] if op['op'] == 'cmd']
+        self.assertIn('before-portal', labels)
+        self.assertIn('after-portal', labels)
+        self.assertIn('health-pre', labels)
+        self.assertNotIn('health-before', labels)
+
+
+class SourceHygieneTests(unittest.TestCase):
+    def test_no_multiline_comment_banners(self):
+        for name in ('gen_parity_matrix.py', 'test_parity_matrix_parity.py'):
+            lines = (ROOT / 'tools' / name).read_text().splitlines()
+            banners = [(i + 1, line) for i, line in enumerate(lines[1:], start=0)
+                       if line.strip().startswith('#') and lines[i].strip().startswith('#')]
+            self.assertEqual(banners, [], name)
+
+    def test_generator_never_unlinks_tracked_tests(self):
+        text = (ROOT / 'tools' / 'gen_parity_matrix.py').read_text()
+        self.assertNotIn('unlink', text)
+        self.assertNotIn('test_wave1_', text)
+
+    def test_all_includes_ai_and_random_tick_domains(self):
+        text = (ROOT / 'tools' / 'gen_parity_matrix.py').read_text()
+        for domain in ("'random_tick'", "'ai_tick'", "'ai_tick_scale'", "'random_tick_rest'"):
+            self.assertIn(domain, text)
+
+    def test_repros_are_pinned_typed_and_runnable(self):
+        repros = sorted((ROOT / 'tools').glob('repro_turbo_*.py'))
+        self.assertEqual(len(repros), 16)
+        for path in repros:
+            text = path.read_text()
+            self.assertIn('--include-quarantined', text, path.name)
+            self.assertIn('witness', text, path.name)
+            if 'block_entity:' not in text:
+                self.assertIn('type=minecraft:', text, path.name)
+            self.assertIn("'plot': 0", text, path.name)
+
+
+class CleanCheckoutTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(matrix.configure, ROOT)
+        self.root = Path(self.tmp.name)
+        write_fixture(self.root)
+
+    def test_generation_needs_no_external_action_plan_and_writes_under_root(self):
+        written, _ = matrix.generate(self.root, ['blocks'])
+        paths = [Path(path) for path in written]
+        for path in paths:
+            self.assertTrue(str(path).startswith(str(self.root)), path)
+            self.assertFalse(matrix.validate_matrix(json.loads(path.read_text())), path)
+        launcher = (self.root / '.local/turbo/wave1_blocks_mega.py').read_text()
+        self.assertIn('absolute().parents[2]', launcher)
+        self.assertIn("'--root'", launcher)
+        self.assertNotIn(str(self.root), launcher)  # resolved at run time, not embedded
+
+    def test_random_tick_domains_generate_with_the_harness_op(self):
+        harness = self.root / 'crates/sunrise-gameplay/src/game/administration/command_harness.rs'
+        harness.write_text('match kind {\n    "random_tick" => {}\n    _ => {}\n}\n')
+        written, _ = matrix.generate(self.root, ['random_tick', 'random_tick_scale', 'random_tick_rest'])
+        self.assertTrue(written)
+        random_tick = json.loads((self.root / '.local/turbo/matrix_random_tick.json').read_text())
+        lava = next(c for c in random_tick['clusters'] if c['id'] == 'random_tick:lava')
+        self.assertTrue(lava['require_any'])
+        self.assertTrue(all(re.search(r'outcome-\d+$', label) for label in lava['require_any']))
+        scale = json.loads((self.root / '.local/turbo/matrix_random_tick_scale.json').read_text())
+        ids = [c['id'] for c in scale['clusters']]
+        self.assertFalse(any('frogspawn' in cid for cid in ids))
+        ice = next(c for c in scale['clusters'] if c['id'] == 'random_tick:FrostedIceBlock:frosted_ice'
+                   or c['id'] == 'random_tick:IceBlock:ice')
+        self.assertTrue(ice['require_any'])
+
+    def test_missing_harness_op_is_reported(self):
+        with self.assertRaises(SystemExit) as caught:
+            matrix.generate(self.root, ['random_tick'])
+        self.assertIn('#7963', str(caught.exception))
+        self.assertFalse((self.root / '.local/turbo/matrix_random_tick.json').exists())
+
+    def test_external_gap_dir_is_not_read(self):
+        with mock.patch.dict('os.environ', {'PARITY_GAP_DIR': '/nonexistent/gap'}):
+            written, _ = matrix.generate(self.root, ['blocks'])
+        self.assertTrue(written)
+        self.assertFalse((Path('/nonexistent/gap') / 'action-plan.json').exists())
+
+class GeneratorCliTests(unittest.TestCase):
+    def test_generator_lists_domains_without_inputs(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(matrix.main(['--root', str(ROOT), '--list']), 0)
+        self.assertIn('random_tick', out.getvalue())
+
+    def test_no_absolute_build_paths_in_the_tools(self):
+        for name in ('gen_parity_matrix.py', 'mega_harness_driver.py', 'test_parity_matrix_parity.py'):
+            text = (ROOT / 'tools' / name).read_text(encoding='utf-8')
+            self.assertNotIn('/srv/build/', text, name)
 
 
 if __name__ == '__main__':
