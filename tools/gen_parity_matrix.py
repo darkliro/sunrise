@@ -107,7 +107,7 @@ class Builder:
     def variant_text(self, props):
         return '[' + ','.join(f'{k}={v}' for k, v in sorted(props.items())) + ']'
 
-    def add(self, cid, label, kind, ops, cls, wave1=False, require_any=None):
+    def add(self, cid, label, kind, ops, cls, wave1=False, require_any=None, baseline=None):
         plot = len(self.batch)
         x = plot * SPACING
         cluster = {
@@ -122,6 +122,8 @@ class Builder:
         }
         if require_any:
             cluster['require_any'] = list(require_any)
+        if baseline:
+            cluster['baseline'] = list(baseline)
         self.batch.append(cluster)
 
     def pos(self, plot, dx=4, dz=5, dy=0):
@@ -652,238 +654,54 @@ def ai_tick_clusters(b: Builder):
         b.add(f'ai_tick:{cls}', f'{eid} seeded 20-tick AI', 'ai_tick', ops, cls)
 
 
-def random_tick_clusters(b: Builder):
-    """The random_tick op: one fixed position, a seeded level random, one assertion per outcome."""
-    cases = [
-        ('minecraft:wheat', 'minecraft:farmland[moisture=7]', 'wheat', ['age=%d' % i for i in range(8)], 1),
-        ('minecraft:sugar_cane', 'minecraft:sand', 'sugar-cane', ['age=%d' % i for i in range(16)], 1),
-        ('minecraft:cactus', 'minecraft:sand', 'cactus', ['age=%d' % i for i in range(16)], 1),
-        ('minecraft:copper_block', None, 'copper', [None, 'minecraft:exposed_copper', 'minecraft:weathered_copper', 'minecraft:oxidized_copper'], 64),
-        ('minecraft:fire', None, 'fire', [None, 'minecraft:air'], 4),
-    ]
-    for i, (block, support, slug, outcomes, n) in enumerate(cases):
-        plot = len(b.batch)
-        x, y, z = b.pos(plot)
-        if support:
-            ops = [setup(f'/setblock {x} {y - 1} {z} {support}', f'support-{slug}')]
-        else:
-            ops = []
-        ops.append({'op': 'sync_randoms', 'uniquifier': 52000 + plot,
-                    'entity_id': 5_200_000 + 1000 * plot, 'level_seed': 12000 + plot})
-        state = block if block != 'minecraft:wheat' else 'minecraft:wheat[age=0]'
-        ops.append(setup(f'/setblock {x} {y} {z} {state}', f'place-{slug}'))
-        ops.append(witness(f'/execute if block {x} {y} {z} {state}', f'{slug}-identity'))
-        ops.append({'op': 'random_tick', 'pos': [x, y, z], 'n': n, 'record': True})
-        for j, outcome in enumerate(outcomes):
-            text = outcome if outcome and ':' in outcome else (f'{block}[{outcome}]' if outcome else block)
-            if block == 'minecraft:fire' and outcome is None:
-                continue
-            ops.append(cmd(f'/execute if block {x} {y} {z} {text}', f'{slug}-outcome-{j}'))
-        ops.append(cmd(f'/setblock {x} {y} {z} minecraft:air', f'clear-{slug}'))
-        b.add(f'random_tick:{slug}', f'{block} seeded random tick x{n}', 'random_tick', ops, None)
-    _lava_fire_cluster(b)
+# Source-audited 26.3 overrides: the placed state is random_ticks and the first draw changes it.
+RANDOM_TICK_CASES = [
+    # (placed state, support below, extra [(dx,dy,dz,state)], expected transition, n, class)
+    ('minecraft:sugar_cane[age=0]', 'minecraft:sand', [], 'minecraft:sugar_cane[age=1]', 1, 'SugarCaneBlock'),
+    ('minecraft:cactus[age=0]', 'minecraft:sand', [], 'minecraft:cactus[age=1]', 1, 'CactusBlock'),
+    ('minecraft:farmland[moisture=7]', None, [], 'minecraft:farmland[moisture=6]', 1, 'FarmlandBlock'),
+    ('minecraft:redstone_ore[lit=true]', None, [], 'minecraft:redstone_ore[lit=false]', 1, 'RedStoneOreBlock'),
+    ('minecraft:ice', None, [(-1, 0, 0, 'minecraft:glowstone')], 'minecraft:water', 1, 'IceBlock'),
+    ('minecraft:snow[layers=1]', None, [(-1, 0, 0, 'minecraft:glowstone')], 'minecraft:air', 1, 'SnowLayerBlock'),
+]
+RANDOM_TICK_DOMAIN_CASES = {'random_tick': (0, 3), 'random_tick_scale': (3, 6)}
 
 
-LAVA_FIRE_NEIGHBOURS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
-
-
-def _lava_fire_labels():
-    return [f'above-outcome-{j}' for j in range(len(LAVA_FIRE_NEIGHBOURS))]
-
-
-def _lava_fire_cluster(b: Builder):
-    """Lava's fluid tick must ignite a flammable neighbour: the RNG side effect #7963 mirrors."""
+def _random_tick_case(b: Builder, state, support, extra, expected, n, cls):
+    """One seeded draw at one position, with the no-change state and the required transition probed."""
     plot = len(b.batch)
     x, y, z = b.pos(plot)
-    ops = [setup('/gamerule doFireTick true', 'fire-tick'),
-           setup(f'/setblock {x} {y} {z} minecraft:lava', 'place-lava')]
-    for dx, dz in LAVA_FIRE_NEIGHBOURS:
-        ops.append(setup(f'/setblock {x + dx} {y} {z + dz} minecraft:oak_planks', f'planks-{dx}-{dz}'))
-        ops.append(setup(f'/setblock {x + dx} {y + 1} {z + dz} minecraft:air', f'air-{dx}-{dz}'))
-    ops.append({'op': 'sync_randoms', 'uniquifier': 95000 + plot,
-                'entity_id': 9_500_000 + 1000 * plot, 'level_seed': 71000 + plot})
-    ops.append(witness(f'/execute if block {x} {y} {z} minecraft:lava', 'identity-lava'))
-    ops.append({'op': 'random_tick', 'pos': [x, y, z], 'n': 96, 'record': True})
-    fire_labels = _lava_fire_labels()
-    for label, (dx, dz) in zip(fire_labels, LAVA_FIRE_NEIGHBOURS):
-        ops.append(cmd(f'/execute if block {x + dx} {y + 1} {z + dz} minecraft:fire', label))
-    ops.append(witness(f'/execute if block {x} {y} {z} minecraft:lava', 'lava-still-there'))
-    ops.append(setup('/gamerule doFireTick false', 'fire-tick-restore'))
-    ops.append(cmd(f'/setblock {x} {y} {z} minecraft:air', 'clear-lava'))
-    b.add('random_tick:lava', 'minecraft:lava seeded fluid tick ignites a neighbour', 'random_tick',
-          ops, 'LavaFluid', require_any=fire_labels)
+    ops = []
+    if support:
+        ops.append(setup(f'/setblock {x} {y - 1} {z} {support}', f'support-{cls}'))
+    for dx, dy, dz, extra_state in extra:
+        ops.append(setup(f'/setblock {x + dx} {y + dy} {z + dz} {extra_state}', f'extra-{cls}'))
+    ops.append({'op': 'sync_randoms', 'uniquifier': 71000 + plot,
+                'entity_id': 7_100_000 + 1000 * plot, 'level_seed': 31000 + plot})
+    ops.append(setup(f'/setblock {x} {y} {z} {state}', f'place-{cls}'))
+    ops.append(witness(f'/execute if block {x} {y} {z} {state}', f'{cls}-identity'))
+    ops.append({'op': 'random_tick', 'pos': [x, y, z], 'n': n, 'record': True})
+    ops.append(cmd(f'/execute if block {x} {y} {z} {state}', 'self-outcome-0'))
+    ops.append(cmd(f'/execute if block {x} {y} {z} {expected}', 'self-outcome-1'))
+    ops.append(cmd(f'/setblock {x} {y} {z} minecraft:air', f'clear-{cls}'))
+    slug = state.split('[', 1)[0].split(':', 1)[1]
+    b.add(f'random_tick:{cls}:{slug}', f'{state} seeded random tick x{n} ({cls})', 'random_tick',
+          ops, cls, require_any=['self-outcome-1'], baseline=['self-outcome-0'])
 
 
-# Scale-up batches: every case has a firing precondition and one probe per observable outcome.
-
-def _prop_probes(b, block, prop, cap=20):
-    vals = []
-    for props in b.variants.get(block, []):
-        value = props.get(prop)
-        if value is not None and value not in vals:
-            vals.append(value)
-    return [f'{block}[{prop}={value}]' for value in vals[:cap]]
-
-
-def _id_probes(states):
-    return [s if ':' in s else 'minecraft:' + s for s in states]
-
-
-# (state, support-below, extra [(dx,dy,dz,state)], probe spec, n, class); probe spec is ('prop'|'id'|'above'|'unless', ...).
-RT_SCALE_CASES = [
-    ('minecraft:wheat[age=0]', 'minecraft:farmland[moisture=7]', [], ('prop', 'minecraft:wheat', 'age'), 96, 'CropBlock'),
-    ('minecraft:carrots[age=0]', 'minecraft:farmland[moisture=7]', [], ('prop', 'minecraft:carrots', 'age'), 96, 'CropBlock'),
-    ('minecraft:potatoes[age=0]', 'minecraft:farmland[moisture=7]', [], ('prop', 'minecraft:potatoes', 'age'), 96, 'CropBlock'),
-    ('minecraft:beetroots[age=0]', 'minecraft:farmland[moisture=7]', [], ('prop', 'minecraft:beetroots', 'age'), 96, 'BeetrootBlock'),
-    ('minecraft:torchflower_crop[age=0]', 'minecraft:farmland[moisture=7]', [], [('prop', 'minecraft:torchflower_crop', 'age'),
-                                                                              ('id', ['minecraft:air']),
-                                                                              ('unless', 'minecraft:torchflower_crop[age=0]')], 96, 'TorchflowerCropBlock'),
-    ('minecraft:sugar_cane[age=0]', 'minecraft:sand', [], [('prop', 'minecraft:sugar_cane', 'age'),
-                                                          ('above', 'prop', 'minecraft:sugar_cane', 'age'),
-                                                          ('above', 'id', ['minecraft:sugar_cane', 'minecraft:air'])], 96, 'SugarCaneBlock'),
-    ('minecraft:cactus[age=0]', 'minecraft:sand', [], [('prop', 'minecraft:cactus', 'age'),
-                                                       ('above', 'prop', 'minecraft:cactus', 'age'),
-                                                       ('above', 'id', ['minecraft:cactus', 'minecraft:air'])], 96, 'CactusBlock'),
-    ('minecraft:bamboo[age=0]', 'minecraft:dirt', [], [('prop', 'minecraft:bamboo', 'age'),
-                                                       ('above', 'prop', 'minecraft:bamboo', 'age'),
-                                                       ('above', 'id', ['minecraft:bamboo', 'minecraft:air'])], 96, 'BambooStalkBlock'),
-    ('minecraft:bamboo_sapling', 'minecraft:dirt', [], ('id', ['minecraft:bamboo_sapling', 'minecraft:bamboo']), 96, 'BambooSaplingBlock'),
-    ('minecraft:kelp[age=0]', 'minecraft:water', [(0, 1, 0, 'minecraft:water')], [('prop', 'minecraft:kelp', 'age'),
-                                                                              ('above', 'prop', 'minecraft:kelp_plant', 'age'),
-                                                                              ('above', 'id', ['minecraft:kelp_plant', 'minecraft:kelp', 'minecraft:water'])], 96, 'GrowingPlantHeadBlock'),
-    ('minecraft:sweet_berry_bush[age=0]', 'minecraft:dirt', [], ('prop', 'minecraft:sweet_berry_bush', 'age'), 96, 'SweetBerryBushBlock'),
-    ('minecraft:nether_wart[age=0]', 'minecraft:soul_sand', [], ('prop', 'minecraft:nether_wart', 'age'), 96, 'NetherWartBlock'),
-    ('minecraft:cocoa[age=0,facing=north]', None, [(0, 0, -1, 'minecraft:jungle_log')], ('prop', 'minecraft:cocoa', 'age'), 96, 'CocoaBlock'),
-    ('minecraft:chorus_flower[age=0]', 'minecraft:end_stone', [], [('prop', 'minecraft:chorus_flower', 'age'),
-                                                                   ('id', ['minecraft:air', 'minecraft:chorus_plant']),
-                                                                   ('unless', 'minecraft:chorus_flower[age=0]')], 96, 'ChorusFlowerBlock'),
-    ('minecraft:pumpkin_stem[age=0]', 'minecraft:farmland[moisture=7]', [], ('prop', 'minecraft:pumpkin_stem', 'age'), 96, 'StemBlock'),
-    ('minecraft:melon_stem[age=0]', 'minecraft:farmland[moisture=7]', [], ('prop', 'minecraft:melon_stem', 'age'), 96, 'StemBlock'),
-    ('minecraft:farmland[moisture=7]', None, [], ('id', ['minecraft:farmland', 'minecraft:dirt']), 96, 'FarmlandBlock'),
-    ('minecraft:grass_block[snowy=false]', 'minecraft:dirt', [], [('id', ['minecraft:grass_block', 'minecraft:dirt']),
-                                                                  ('prop', 'minecraft:grass_block', 'snowy')], 96, 'GrassBlock'),
-    ('minecraft:mycelium[snowy=false]', 'minecraft:dirt', [], [('id', ['minecraft:mycelium', 'minecraft:dirt']),
-                                                              ('prop', 'minecraft:mycelium', 'snowy')], 96, 'SpreadingSnowyBlock'),
-    ('minecraft:crimson_nylium', 'minecraft:netherrack', [], ('id', ['minecraft:crimson_nylium', 'minecraft:netherrack']), 96, 'NyliumBlock'),
-    ('minecraft:warped_nylium', 'minecraft:netherrack', [], ('id', ['minecraft:warped_nylium', 'minecraft:netherrack']), 96, 'NyliumBlock'),
-    ('minecraft:ice', None, [], ('id', ['minecraft:ice', 'minecraft:water']), 160, 'IceBlock'),
-    ('minecraft:frosted_ice[age=0]', None, [], [('id', ['minecraft:frosted_ice', 'minecraft:water']),
-                                                ('prop', 'minecraft:frosted_ice', 'age')], 160, 'FrostedIceBlock'),
-    ('minecraft:snow[layers=1]', None, [], [('id', ['minecraft:snow', 'minecraft:air']),
-                                            ('prop', 'minecraft:snow', 'layers')], 160, 'SnowLayerBlock'),
-    ('minecraft:vine[up=false,north=true]', None, [(0, 0, -1, 'minecraft:stone')], [('id', ['minecraft:vine', 'minecraft:air']),
-                                                                                   ('prop', 'minecraft:vine', 'north'),
-                                                                                   ('prop', 'minecraft:vine', 'up')], 96, 'VineBlock'),
-    ('minecraft:glow_lichen[up=false,north=true]', None, [(0, 0, -1, 'minecraft:stone')], [('id', ['minecraft:glow_lichen', 'minecraft:air']),
-                                                                                           ('prop', 'minecraft:glow_lichen', 'north')], 96, 'GlowLichenBlock'),
-    ('minecraft:pale_hanging_moss[tip=true]', None, [(0, 1, 0, 'minecraft:pale_hanging_moss[tip=false]')], [('id', ['minecraft:pale_hanging_moss', 'minecraft:air']),
-                                                                                                             ('prop', 'minecraft:pale_hanging_moss', 'tip')], 96, 'HangingMossBlock'),
-    ('minecraft:pale_moss_carpet[bottom=true]', 'minecraft:pale_moss_block', [], [('id', ['minecraft:pale_moss_carpet', 'minecraft:air']),
-                                                                                  ('prop', 'minecraft:pale_moss_carpet', 'bottom')], 96, 'MossyCarpetBlock'),
-    ('minecraft:pointed_dripstone[thickness=tip,vertical_direction=down,waterlogged=false]', None, [], ('prop', 'minecraft:pointed_dripstone', 'thickness'), 96, 'PointedDripstoneBlock'),
-    ('minecraft:big_dripleaf[tilt=none,facing=north,waterlogged=false]', 'minecraft:clay', [], ('prop', 'minecraft:big_dripleaf', 'tilt'), 96, 'BigDripleafBlock'),
-    ('minecraft:small_dripleaf[half=lower,facing=north,waterlogged=false]', 'minecraft:clay', [], [('id', ['minecraft:small_dripleaf', 'minecraft:big_dripleaf']),
-                                                                                                   ('prop', 'minecraft:small_dripleaf', 'half')], 96, 'SmallDripleafBlock'),
-    ('minecraft:sea_pickle[pickles=1,waterlogged=true]', 'minecraft:sand', [(0, 1, 0, 'minecraft:water')], ('prop', 'minecraft:sea_pickle', 'pickles'), 96, 'SeaPickleBlock'),
-    ('minecraft:turtle_egg[eggs=1,hatch=0]', 'minecraft:sand', [], [('id', ['minecraft:turtle_egg', 'minecraft:air']),
-                                                                    ('prop', 'minecraft:turtle_egg', 'hatch'),
-                                                                    ('prop', 'minecraft:turtle_egg', 'eggs')], 200, 'TurtleEggBlock'),
-    ('minecraft:sniffer_egg[hatch=0]', 'minecraft:sand', [], [('id', ['minecraft:sniffer_egg', 'minecraft:air']),
-                                                              ('prop', 'minecraft:sniffer_egg', 'hatch')], 200, 'SnifferEggBlock'),
-    ('minecraft:budding_amethyst', None, [], ('above', 'id', ['minecraft:air', 'minecraft:small_amethyst_bud',
-                                                              'minecraft:medium_amethyst_bud',
-                                                              'minecraft:large_amethyst_bud',
-                                                              'minecraft:amethyst_cluster']), 128, 'BuddingAmethystBlock'),
-    ('minecraft:redstone_ore[lit=true]', None, [], ('prop', 'minecraft:redstone_ore', 'lit'), 16, 'RedStoneOreBlock'),
-    ('minecraft:redstone_lamp[lit=true]', None, [], ('prop', 'minecraft:redstone_lamp', 'lit'), 16, 'RedstoneLampBlock'),
-    ('minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]', None, [], ('id', ['minecraft:oak_leaves', 'minecraft:air']), 160, 'LeavesBlock'),
-    ('minecraft:tube_coral_block', 'minecraft:water', [], ('id', ['minecraft:tube_coral_block', 'minecraft:dead_tube_coral_block']), 96, 'CoralBlock'),
-    ('minecraft:tube_coral[waterlogged=false]', 'minecraft:water', [(0, 1, 0, 'minecraft:water')], [('id', ['minecraft:tube_coral', 'minecraft:dead_tube_coral']),
-                                                                                                     ('prop', 'minecraft:tube_coral', 'waterlogged')], 96, 'CoralPlantBlock'),
-    ('minecraft:tube_coral_fan[waterlogged=false]', 'minecraft:water', [(0, 1, 0, 'minecraft:water')], [('id', ['minecraft:tube_coral_fan', 'minecraft:dead_tube_coral_fan']),
-                                                                                                         ('prop', 'minecraft:tube_coral_fan', 'waterlogged')], 96, 'CoralFanBlock'),
-    ('minecraft:seagrass', 'minecraft:sand', [], ('id', ['minecraft:seagrass', 'minecraft:air']), 96, 'SeagrassBlock'),
-    ('minecraft:mangrove_propagule[age=0,hanging=false,stage=0,waterlogged=false]', 'minecraft:dirt', [], [('prop', 'minecraft:mangrove_propagule', 'age'),
-                                                                                                           ('id', ['minecraft:air']),
-                                                                                                           ('unless', 'minecraft:mangrove_propagule[age=0,hanging=false,stage=0,waterlogged=false]')], 160, 'MangrovePropaguleBlock'),
-    ('minecraft:oak_sapling[stage=0]', 'minecraft:dirt', [], ('id', ['minecraft:oak_sapling', 'minecraft:oak_log', 'minecraft:air']), 200, 'SaplingBlock'),
-    ('minecraft:azalea', 'minecraft:dirt', [], ('id', ['minecraft:azalea', 'minecraft:oak_log']), 200, 'AzaleaBlock'),
-    ('minecraft:short_grass', 'minecraft:dirt', [], ('id', ['minecraft:short_grass', 'minecraft:air']), 96, 'TallGrassBlock'),
-    ('minecraft:closed_eyeblossom', 'minecraft:dirt', [], ('id', ['minecraft:closed_eyeblossom', 'minecraft:open_eyeblossom']), 96, 'EyeblossomBlock'),
-    ('minecraft:sculk_catalyst', 'minecraft:sculk', [], ('id', ['minecraft:sculk_catalyst', 'minecraft:sculk']), 64, 'SculkCatalystBlock'),
-    ('minecraft:sculk_shrieker[can_summon=true,shrieking=false,waterlogged=false]', 'minecraft:sculk', [], [('id', ['minecraft:sculk_shrieker', 'minecraft:sculk']),
-                                                                                                           ('prop', 'minecraft:sculk_shrieker', 'shrieking')], 16, 'SculkShriekerBlock'),
-]
-
-# Transitions a seeded fixture must show in vanilla: frost/snow/ice/redstone/farmland are deterministic.
-REQUIRED_TRANSITIONS = {
-    'minecraft:ice': {'minecraft:water'},
-    'minecraft:frosted_ice': {'minecraft:water'},
-    'minecraft:snow': {'minecraft:air'},
-    'minecraft:farmland': {'minecraft:dirt'},
-    'minecraft:redstone_ore': {'minecraft:redstone_ore[lit=false]'},
-    'minecraft:redstone_lamp': {'minecraft:redstone_lamp[lit=false]'},
-}
-
-
-def _run_probes(ops, x, y, z, probes, where='self'):
-    """Emit one recorded outcome probe per candidate state (labels share the runtime detector's form)."""
-    px, py, pz = (x, y + 1, z) if where == 'above' else (x, y, z)
-    labels = []
-    for j, state in enumerate(probes):
-        label = f'{where}-outcome-{j}'
-        labels.append((label, state))
-        ops.append(cmd(f'/execute if block {px} {py} {pz} {state}', label))
-    return labels
-
-
-def _require_transitions(base_block, labels):
-    """Labels whose state proves the intended, deterministic vanilla transition, if any."""
-    required = REQUIRED_TRANSITIONS.get(base_block, set())
-    return [label for label, state in labels if state in required]
+def random_tick_clusters(b: Builder):
+    """Seeded single-position random ticks whose transition is unconditional in 26.3."""
+    for case in RANDOM_TICK_CASES[slice(*RANDOM_TICK_DOMAIN_CASES['random_tick'])]:
+        _random_tick_case(b, *case)
 
 
 def random_tick_scale_clusters(b: Builder, limit=None):
-    cases = list(RT_SCALE_CASES)
+    """Preconditioned random-tick fixtures (placed light for ice/snow; lit ore; drying farmland)."""
+    cases = RANDOM_TICK_CASES[slice(*RANDOM_TICK_DOMAIN_CASES['random_tick_scale'])]
     if limit is not None:
         cases = cases[:limit]
-    for state, support, extra, spec, n, cls in cases:
-        block = state.split('[', 1)[0]
-        plot = len(b.batch)
-        x, y, z = b.pos(plot)
-        ops = []
-        if support:
-            ops.append(setup(f'/setblock {x} {y - 1} {z} {support}', f'support-{cls}'))
-        for dx, dy, dz, extra_state in extra:
-            ops.append(setup(f'/setblock {x + dx} {y + dy} {z + dz} {extra_state}', f'extra-{cls}'))
-        ops.append({'op': 'sync_randoms', 'uniquifier': 71000 + plot,
-                    'entity_id': 7_100_000 + 1000 * plot, 'level_seed': 31000 + plot})
-        ops.append(setup(f'/setblock {x} {y} {z} {state}', f'place-{cls}'))
-        ops.append(witness(f'/execute if block {x} {y} {z} {state}', f'{cls}-identity'))
-        ops.append({'op': 'random_tick', 'pos': [x, y, z], 'n': n, 'record': True})
-        specs = spec if isinstance(spec, list) else [spec]
-        labels = []
-        for one in specs:
-            kind = one[0]
-            if kind == 'prop':
-                labels += _run_probes(ops, x, y, z, _prop_probes(b, one[1], one[2]))
-            elif kind == 'id':
-                labels += _run_probes(ops, x, y, z, _id_probes(one[1]))
-            elif kind == 'above':
-                if one[1] == 'prop':
-                    probes = _prop_probes(b, one[2], one[3])
-                else:
-                    probes = _id_probes(one[2])
-                labels += _run_probes(ops, x, y, z, probes, where='above')
-            elif kind == 'unless':
-                ops.append(witness(f'/execute unless block {x} {y} {z} {one[1]}', f'absent-outcome-{len(ops)}'))
-            elif kind == 'unless-above':
-                ops.append(witness(f'/execute unless block {x} {y + 1} {z} {one[1]}', f'above-absent-outcome-{len(ops)}'))
-        ops.append(cmd(f'/setblock {x} {y} {z} minecraft:air', f'clear-{cls}'))
-        require_any = _require_transitions(block, labels)
-        b.add(f'random_tick:{cls}:{state.split("[")[0].split(":")[1]}',
-              f'{block} seeded random tick x{n} ({cls})', 'random_tick', ops, cls,
-              require_any=require_any)
+    for case in cases:
+        _random_tick_case(b, *case)
 
 
 AI_SCALE_CASES = [
@@ -1020,106 +838,39 @@ def ai_tick_scale_clusters(b: Builder, limit=None):
         b.add(f'ai_tick:{cls}', f'{eid} seeded 20-tick AI tick', 'ai_tick', ops, cls)
 
 
-RT_REST_CASES = [
-    # (block, class, support-below, extra [(dx,dy,dz,state)], property, n)
-    ('minecraft:stone_pressure_plate', 'BasePressurePlateBlock', 'minecraft:stone', [], 'powered', 96),
-    ('minecraft:big_dripleaf_stem', 'BigDripleafStemBlock', 'minecraft:clay', [], 'facing', 96),
-    ('minecraft:suspicious_sand', 'BrushableBlock', 'minecraft:sand', [], 'dusted', 96),
-    ('minecraft:bubble_column', 'BubbleColumnBlock', 'minecraft:magma_block', [(0, 1, 0, 'minecraft:water')], 'drag', 96),
-    ('minecraft:stone_button', 'ButtonBlock', 'minecraft:stone', [], 'powered', 96),
-    ('minecraft:cave_vines[age=0,berries=false]', 'CaveVinesBlock', None, [(0, 1, 0, 'minecraft:stone')], 'berries', 160),
-    ('minecraft:cave_vines_plant[berries=false]', 'CaveVinesPlantBlock', None, [(0, 1, 0, 'minecraft:cave_vines[age=0,berries=false]')], 'berries', 160),
-    ('minecraft:chest', 'ChestBlock', None, [], 'facing', 96),
-    ('minecraft:chorus_plant', 'ChorusPlantBlock', 'minecraft:end_stone', [], 'north', 96),
-    ('minecraft:command_block[facing=north,conditional=false]', 'CommandBlock', None, [], 'conditional', 96),
-    ('minecraft:comparator[facing=north]', 'ComparatorBlock', None, [], 'powered', 96),
-    ('minecraft:composter', 'ComposterBlock', None, [], 'level', 160),
-    ('minecraft:crafter[facing=north,crafting=false,triggered=false]', 'CrafterBlock', None, [], 'crafting', 96),
-    ('minecraft:creaking_heart[axis=y,active=false]', 'CreakingHeartBlock', 'minecraft:pale_oak_log', [], 'active', 96),
-    ('minecraft:detector_rail', 'DetectorRailBlock', None, [], 'powered', 96),
-    ('minecraft:repeater[facing=north]', 'DiodeBlock', None, [], 'powered', 96),
-    ('minecraft:dispenser[facing=north,triggered=false]', 'DispenserBlock', None, [], 'triggered', 96),
-    ('minecraft:dried_ghast[facing=north,waterlogged=false]', 'DriedGhastBlock', None, [], 'facing', 96),
-    ('minecraft:ender_chest[facing=north,waterlogged=false]', 'EnderChestBlock', None, [], 'waterlogged', 96),
-    ('minecraft:sand', 'FallingBlock', None, [], None, 96),
-    ('minecraft:firefly_bush', 'FireflyBushBlock', 'minecraft:dirt', [], None, 96),
-    ('minecraft:wildflowers[facing=north,flower_amount=1]', 'FlowerBedBlock', 'minecraft:dirt', [], 'flower_amount', 96),
-    ('minecraft:potted_oak_sapling', 'FlowerPotBlock', None, [], None, 96),
-    ('minecraft:twisting_vines_plant', 'GrowingPlantBodyBlock', None, [(0, 1, 0, 'minecraft:twisting_vines[age=0]')], 'age', 160),
-    ('minecraft:twisting_vines[age=0]', 'GrowingPlantBlock', 'minecraft:netherrack', [], 'age', 160),
-    ('minecraft:kelp[age=0]', 'KelpBlock', 'minecraft:water', [(0, 1, 0, 'minecraft:water')], 'age', 160),
-    ('minecraft:lectern[facing=north,has_book=false,powered=false]', 'LecternBlock', None, [], 'has_book', 96),
-    ('minecraft:lightning_rod[facing=up,powered=false,waterlogged=false]', 'LightningRodBlock', None, [], 'powered', 96),
-    ('minecraft:water[level=0]', 'LiquidBlock', None, [], 'level', 96),
-    ('minecraft:brown_mushroom_block[down=true,east=true,north=true,south=true,up=true,west=true]', 'MushroomBlock', None, [], 'down', 96),
-    ('minecraft:crimson_fungus', 'NetherFungusBlock', 'minecraft:crimson_nylium', [], None, 96),
-    ('minecraft:nether_portal[axis=x]', 'NetherPortalBlock', None, [], 'axis', 96),
-    ('minecraft:weeping_vines[age=0]', 'NetherVines', None, [(0, 1, 0, 'minecraft:netherrack')], 'age', 160),
-    ('minecraft:netherrack', 'NetherrackBlock', None, [], None, 96),
-    ('minecraft:observer[facing=north,powered=false]', 'ObserverBlock', None, [], 'powered', 96),
-    ('minecraft:dirt_path', 'PathBlock', 'minecraft:dirt', [], None, 96),
-    ('minecraft:pitcher_crop[age=0,half=lower]', 'PitcherCropBlock', 'minecraft:farmland[moisture=7]', [], 'age', 160),
-    ('minecraft:redstone_torch[lit=true]', 'RedstoneTorchBlock', None, [], 'lit', 96),
-    ('minecraft:rooted_dirt', 'RootedDirtBlock', None, [], None, 96),
-    ('minecraft:scaffolding[bottom=false,distance=7,waterlogged=false]', 'ScaffoldingBlock', None, [], 'distance', 96),
-    ('minecraft:brown_mushroom', 'ShelfMushroomBlock', 'minecraft:dirt', [], None, 96),
-    ('minecraft:short_dry_grass', 'ShortDryGrassBlock', 'minecraft:sand', [], None, 96),
-    ('minecraft:tall_dry_grass[half=lower]', 'TallDryGrassBlock', 'minecraft:sand', [], 'half', 96),
-    ('minecraft:target', 'TargetBlock', None, [], 'power', 96),
-    ('minecraft:test_block[mode=start]', 'TestBlock', None, [], 'mode', 96),
-    ('minecraft:tripwire[attached=false,disarmed=false,east=false,north=false,powered=false,south=false,west=false]', 'TripWireBlock', None, [], 'powered', 96),
-    ('minecraft:tripwire_hook[attached=false,facing=north,powered=false]', 'TripWireHookBlock', None, [], 'powered', 96),
-    ('minecraft:copper_chest[facing=north,type=single,waterlogged=false]', 'WeatheringCopperChestBlock', None, [], 'type', 96),
-    ('minecraft:copper_door[facing=north,half=lower,hinge=left,open=false,powered=false]', 'WeatheringCopperDoorBlock', None, [], 'open', 96),
-    ('minecraft:water_cauldron[level=1]', 'LayeredCauldronBlock', None, [], 'level', 96),
-    ('minecraft:powder_snow_cauldron[level=1]', 'LayeredCauldronBlock', None, [], 'level', 96),
-    ('minecraft:campfire[lit=true,facing=north,signal_fire=false,waterlogged=false]', 'CampfireBlock', None, [], 'lit', 96),
-    ('minecraft:sculk_sensor[power=0,sculk_sensor_phase=inactive,waterlogged=false]', 'SculkSensorBlock', None, [], 'power', 96),
-    ('minecraft:calibrated_sculk_sensor[power=0,sculk_sensor_phase=inactive,waterlogged=false]', 'CalibratedSculkSensorBlock', None, [], 'power', 96),
-]
+LAVA_FIRE_NEIGHBOURS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+
+
+def _lava_fire_labels():
+    return [f'above-outcome-{j}' for j in range(len(LAVA_FIRE_NEIGHBOURS))]
+
+
+def _lava_fire_cluster(b: Builder):
+    """Lava's fluid tick must ignite a flammable neighbour: the RNG side effect #7963 mirrors."""
+    plot = len(b.batch)
+    x, y, z = b.pos(plot)
+    ops = [setup('/gamerule fire_spread_radius_around_player -1', 'fire-spread-anywhere'),
+           setup(f'/setblock {x} {y} {z} minecraft:lava', 'place-lava')]
+    for dx, dz in LAVA_FIRE_NEIGHBOURS:
+        ops.append(setup(f'/setblock {x + dx} {y} {z + dz} minecraft:oak_planks', f'planks-{dx}-{dz}'))
+        ops.append(setup(f'/setblock {x + dx} {y + 1} {z + dz} minecraft:air', f'air-{dx}-{dz}'))
+    ops.append({'op': 'sync_randoms', 'uniquifier': 95000 + plot,
+                'entity_id': 9_500_000 + 1000 * plot, 'level_seed': 71000 + plot})
+    ops.append(witness(f'/execute if block {x} {y} {z} minecraft:lava', 'identity-lava'))
+    ops.append({'op': 'random_tick', 'pos': [x, y, z], 'n': 96, 'record': True})
+    fire_labels = _lava_fire_labels()
+    for label, (dx, dz) in zip(fire_labels, LAVA_FIRE_NEIGHBOURS):
+        ops.append(cmd(f'/execute if block {x + dx} {y + 1} {z + dz} minecraft:fire', label))
+    ops.append(witness(f'/execute if block {x} {y} {z} minecraft:lava', 'lava-still-there'))
+    ops.append(setup('/gamerule fire_spread_radius_around_player 0', 'fire-spread-restore'))
+    ops.append(cmd(f'/setblock {x} {y} {z} minecraft:air', 'clear-lava'))
+    b.add('random_tick:lava', 'minecraft:lava seeded fluid tick ignites a neighbour', 'random_tick',
+          ops, 'LavaFluid', require_any=fire_labels)
 
 
 def random_tick_rest_clusters(b: Builder):
-    """Remaining random-tick pool: property-level probes for every outcome."""
-    used = {c['id'] for c in b.batch}
-    for block, cls, support, extra, prop, n in RT_REST_CASES:
-        base_block = block.split('[', 1)[0]
-        variants = b.variants.get(base_block, [])
-        if '[' in block:
-            state = block
-        elif prop is not None:
-            state_variants = [p for p in variants if prop in p]
-            if not state_variants:
-                continue
-            state = base_block + b.variant_text(state_variants[0])
-        else:
-            state = base_block
-        plot = len(b.batch)
-        x, y, z = b.pos(plot)
-        ops = []
-        if support:
-            ops.append(setup(f'/setblock {x} {y - 1} {z} {support}', f'support-{cls}'))
-        for dx, dy, dz, extra_state in extra:
-            ops.append(setup(f'/setblock {x + dx} {y + dy} {z + dz} {extra_state}', f'extra-{cls}'))
-        ops.append({'op': 'sync_randoms', 'uniquifier': 91000 + plot,
-                    'entity_id': 9_100_000 + 1000 * plot, 'level_seed': 51000 + plot})
-        ops.append(setup(f'/setblock {x} {y} {z} {state}', f'place-{cls}'))
-        ops.append(witness(f'/execute if block {x} {y} {z} {state}', f'{cls}-identity'))
-        ops.append({'op': 'random_tick', 'pos': [x, y, z], 'n': n, 'record': True})
-        if prop is not None:
-            probes = _prop_probes(b, base_block, prop)
-        else:
-            probes = _id_probes([base_block, 'minecraft:air'])
-        if not probes:
-            probes = _id_probes([base_block, 'minecraft:air'])
-        labels = _run_probes(ops, x, y, z, probes)
-        ops.append(witness(f'/execute if block {x} {y} {z} {base_block}', f'{cls}-kept'))
-        ops.append(cmd(f'/setblock {x} {y} {z} minecraft:air', f'clear-{cls}'))
-        cid = f'random_tick_rest:{cls}:{base_block.split(":")[1]}'
-        if cid in used:
-            continue
-        b.add(cid, f'{block} seeded random tick x{n} ({cls})', 'random_tick', ops, cls,
-              require_any=_require_transitions(base_block, labels))
+    """Lava's fluid tick must ignite a flammable neighbour: the RNG side effect #7963 mirrors."""
+    _lava_fire_cluster(b)
 
 
 BLOCKS_SCALE_2_FAMILIES = [
@@ -1446,7 +1197,7 @@ DOCS = {
     'random_tick_scale': 'Seeded random-tick fixtures: precondition, identity witness, full outcome probe.',
     'ai_tick_scale': 'Seeded 20-tick AI with a portal-cooldown pair and scalar/brain reads.',
     'block_entities_scale': 'Inherited NBT keys + three tick-stepped block entities.',
-    'random_tick_rest': 'Rest of the random-tick pool: property-level outcome probes.',
+    'random_tick_rest': 'Lava fluid-tick ignition at a seeded draw (the #7963 RNG side effect).',
     'ai_tick_scale_2': 'Remaining summonable entities through the real tick op.',
     'ai_tick_scale_3': 'Grounded 20-tick AI subset: OnGround/FallDistance without NoGravity.',
     'blocks_scale_2': 'Stairs/slabs/walls/fences/gates/doors/trapdoors/buttons/plates.',
@@ -1611,10 +1362,12 @@ def static_noop_flags(clusters):
         elif cluster.get('kind') == 'random_tick':
             outcomes = [op.get('label', '') for op in asserted
                         if re.search(r'outcome-\d+$', op.get('label') or '')]
+            baseline = set(cluster.get('baseline') or ())
+            required = [label for label in cluster.get('require_any') or () if label not in baseline]
             if not outcomes:
                 reason = 'random_tick has no outcome assertion'
-            elif not any(int(re.search(r'outcome-(\d+)$', label).group(1)) > 0 for label in outcomes):
-                reason = 'random_tick only asserts the initial state'
+            elif not required:
+                reason = 'random_tick declares no non-baseline transition'
         if reason:
             flags.append({'cluster': cluster['id'], 'kind': cluster.get('kind'), 'reason': reason})
     return flags
@@ -1661,9 +1414,10 @@ def validate_clusters(clusters):
                         errors.append(f'{cid}: sync_randoms needs integer {field}')
             elif not isinstance(kind, str):
                 errors.append(f'{cid}: op without a kind')
-        for label in cluster.get('require_any') or ():
-            if not any(op.get('label') == label for op in ops):
-                errors.append(f'{cid}: require_any names an absent label {label!r}')
+        for field in ('require_any', 'baseline'):
+            for label in cluster.get(field) or ():
+                if not any(op.get('label') == label for op in ops):
+                    errors.append(f'{cid}: {field} names an absent label {label!r}')
     if errors:
         raise ValueError('parity matrix: ' + '; '.join(errors[:12]))
 

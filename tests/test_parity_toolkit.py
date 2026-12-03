@@ -1076,7 +1076,8 @@ def write_fixture(root):
 
 class NonNoopTests(unittest.TestCase):
     def random_tick_cluster(self):
-        return {'id': 'random_tick:wheat', 'kind': 'random_tick', 'ops': [
+        return {'id': 'random_tick:wheat', 'kind': 'random_tick',
+                'baseline': ['self-outcome-0'], 'require_any': ['self-outcome-1'], 'ops': [
             {'op': 'random_tick'},
             {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=0]', 'label': 'self-outcome-0'},
             {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=1]', 'label': 'self-outcome-1'},
@@ -1088,6 +1089,17 @@ class NonNoopTests(unittest.TestCase):
         records = [record('ok'), record('Test passed', True), record('Test failed', False)]
         verdict = driver.verify_non_noop(cluster, labels, records)
         self.assertTrue(verdict['suspect'])
+
+    def test_above_probe_baseline_is_not_movement(self):
+        # Sugar cane: above-outcome-1 is the initial air, above-outcome-0 the grown cane.
+        cluster = {'id': 'random_tick:SugarCaneBlock:sugar_cane', 'kind': 'random_tick',
+                   'baseline': ['self-outcome-0', 'above-outcome-1'],
+                   'require_any': ['above-outcome-0'], 'ops': [{'op': 'random_tick'}]}
+        labels = ['self-outcome-0', 'above-outcome-0', 'above-outcome-1']
+        records = [record('ok'), record('no', False), record('air', True)]
+        self.assertTrue(driver.verify_non_noop(cluster, labels, records)['suspect'])
+        records = [record('ok'), record('cane', True), record('no', False)]
+        self.assertFalse(driver.verify_non_noop(cluster, labels, records)['suspect'])
 
     def test_grown_age_is_observable_state_change(self):
         cluster = self.random_tick_cluster()
@@ -1138,13 +1150,14 @@ class NonNoopTests(unittest.TestCase):
         self.assertIn('no block/NBT state assertion', flags[0]['reason'])
 
     def test_static_precheck_uses_the_runtime_outcome_labels(self):
-        cluster = {'id': 'random_tick:x', 'kind': 'random_tick', 'ops': [
+        cluster = {'id': 'random_tick:x', 'kind': 'random_tick',
+                   'baseline': ['above-outcome-0', 'self-outcome-0'], 'ops': [
             {'op': 'random_tick'},
             {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=0]', 'label': 'above-outcome-0'},
             {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=0]', 'label': 'self-outcome-0'},
         ]}
         flags = matrix.static_noop_flags([cluster])
-        self.assertIn('only asserts the initial state', flags[0]['reason'])
+        self.assertIn('no non-baseline transition', flags[0]['reason'])
 
 
 class WitnessTests(unittest.TestCase):
@@ -1191,13 +1204,34 @@ class MatrixContentTests(unittest.TestCase):
         matrix.configure(self.root)
         return matrix.build(domain)
 
-    def test_random_tick_pool_excludes_scheduled_tick_blocks(self):
+    def test_random_tick_cases_are_only_real_random_tick_overrides(self):
+        # Source audit: these overrides change state on the first draw with no RNG gate.
         matrix.configure(self.root)
-        ids = {case[0] for case in matrix.RT_REST_CASES}
-        self.assertNotIn('minecraft:barrel', ids)
-        self.assertNotIn('minecraft:lava[level=0]', ids)
-        scale = {case[0] for case in matrix.RT_SCALE_CASES}
-        self.assertNotIn('minecraft:frogspawn', scale)
+        states = {case[0] for case in matrix.RANDOM_TICK_CASES}
+        self.assertEqual(states, {
+            'minecraft:sugar_cane[age=0]', 'minecraft:cactus[age=0]',
+            'minecraft:farmland[moisture=7]', 'minecraft:redstone_ore[lit=true]',
+            'minecraft:ice', 'minecraft:snow[layers=1]'})
+        for gone in ('minecraft:barrel', 'minecraft:frogspawn', 'minecraft:frosted_ice',
+                     'minecraft:redstone_lamp', 'minecraft:chest', 'minecraft:comparator'):
+            self.assertNotIn(gone, {state.split('[', 1)[0] for state in states})
+
+    def test_every_random_tick_case_declares_a_fireable_transition(self):
+        harness = self.root / 'crates/sunrise-gameplay/src/game/administration/command_harness.rs'
+        harness.write_text('match kind {\n    "random_tick" => {}\n    _ => {}\n}\n')
+        written, _ = matrix.generate(self.root, ['random_tick', 'random_tick_scale', 'random_tick_rest'])
+        self.assertTrue(written)
+        clusters = [cluster for path in written for cluster in json.loads(path.read_text())['clusters']]
+        self.assertTrue(clusters)
+        for cluster in clusters:
+            self.assertEqual(cluster['kind'], 'random_tick', cluster['id'])
+            required = set(cluster.get('require_any') or ())
+            baseline = set(cluster.get('baseline') or ())
+            labels = {op.get('label') for op in cluster['ops']}
+            self.assertTrue(required, cluster['id'])
+            self.assertEqual(required & baseline, set(), cluster['id'])
+            self.assertTrue((required | baseline) <= labels, cluster['id'])
+        self.assertEqual(matrix.static_noop_flags(clusters), [])
 
     def test_lava_case_requires_a_fire_transition(self):
         matrix.configure(self.root)
@@ -1299,15 +1333,15 @@ class CleanCheckoutTests(unittest.TestCase):
         harness.write_text('match kind {\n    "random_tick" => {}\n    _ => {}\n}\n')
         written, _ = matrix.generate(self.root, ['random_tick', 'random_tick_scale', 'random_tick_rest'])
         self.assertTrue(written)
-        random_tick = json.loads((self.root / '.local/turbo/matrix_random_tick.json').read_text())
-        lava = next(c for c in random_tick['clusters'] if c['id'] == 'random_tick:lava')
+        rest = json.loads((self.root / '.local/turbo/matrix_random_tick_rest.json').read_text())
+        lava = next(c for c in rest['clusters'] if c['id'] == 'random_tick:lava')
         self.assertTrue(lava['require_any'])
         self.assertTrue(all(re.search(r'outcome-\d+$', label) for label in lava['require_any']))
         scale = json.loads((self.root / '.local/turbo/matrix_random_tick_scale.json').read_text())
         ids = [c['id'] for c in scale['clusters']]
-        self.assertFalse(any('frogspawn' in cid for cid in ids))
-        ice = next(c for c in scale['clusters'] if c['id'] == 'random_tick:FrostedIceBlock:frosted_ice'
-                   or c['id'] == 'random_tick:IceBlock:ice')
+        self.assertFalse(any('frogspawn' in cid or 'frosted_ice' in cid or 'redstone_lamp' in cid
+                             for cid in ids))
+        ice = next(c for c in scale['clusters'] if c['id'] == 'random_tick:IceBlock:ice')
         self.assertTrue(ice['require_any'])
 
     def test_missing_harness_op_is_reported(self):
@@ -1321,6 +1355,45 @@ class CleanCheckoutTests(unittest.TestCase):
             written, _ = matrix.generate(self.root, ['blocks'])
         self.assertTrue(written)
         self.assertFalse((Path('/nonexistent/gap') / 'action-plan.json').exists())
+
+class RecheckMatrixLocationTests(unittest.TestCase):
+    def test_recheck_finds_the_generated_matrix_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_fixture(root)
+            self.addCleanup(matrix.configure, ROOT)
+            matrix.generate(root, ['blocks'])
+            data = json.loads((root / '.local/turbo/matrix_blocks.json').read_text())
+            cid = data['clusters'][0]['id']
+            (root / 'tools').mkdir(parents=True, exist_ok=True)
+            (root / 'tools/quarantine.json').write_text(json.dumps([{'id': cid, 'reason': 'r'}]))
+            found = driver.load_quarantine_matrix(root)
+            self.assertIn(cid, {cluster['id'] for cluster in found['clusters']})
+            fake = {'failed_clusters': [], 'unattributed': [], 'preamble': {'mismatches': []},
+                    'repro_unverified': [], 'work_dir': str(root),
+                    'results': [{'cluster': cid, 'mismatches': [],
+                                 'noop': {'suspect': False, 'advances': True, 'changed': ['x']}}]}
+            with mock.patch.object(driver, 'run_matrix', return_value=fake):
+                report = driver.recheck_quarantine(root=root, quiet=True)
+            self.assertEqual(report['missing_from_matrices'], [])
+            self.assertEqual(report['checked'], 1)
+            self.assertEqual(report['fixed'], [cid])
+
+
+class ParityScopeTests(unittest.TestCase):
+    def test_declared_scope_resolves_to_sources(self):
+        from tools import parity
+        scope = parity.harness_settings(
+            ROOT / 'tools/test_parity_matrix_parity.py').get('PARITY_RUST_SCOPE')
+        self.assertTrue(scope)
+        files = [path.relative_to(ROOT).as_posix() for path in (ROOT / 'crates').rglob('*.rs')]
+        for prefix in scope:
+            self.assertTrue(prefix.endswith('/'), prefix)
+            self.assertTrue(any(path.startswith(prefix) for path in files), prefix)
+        kept, _reason = parity.narrow_rust_sources(
+            ['crates/sunrise-gameplay/src/game/administration/command_harness.rs'], scope)
+        self.assertEqual(kept, ['crates/sunrise-gameplay/src/game/administration/command_harness.rs'])
+
 
 class GeneratorCliTests(unittest.TestCase):
     def test_generator_lists_domains_without_inputs(self):

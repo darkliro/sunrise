@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import gen_parity_matrix as gen, mega_harness_driver as driver, parity_paths  # noqa: E402
 
-PARITY_RUST_SCOPE = ['crates/sunrise-gameplay/src/game/administration']
+PARITY_RUST_SCOPE = ['crates/sunrise-gameplay/src/game/administration/']
 
 
 def main(argv=None):

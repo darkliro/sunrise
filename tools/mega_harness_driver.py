@@ -789,13 +789,14 @@ def verify_non_noop(case, labels, records):
                      if sides.get('before') is not None and sides.get('after') is not None
                      and sides['before'] != sides['after'])
     if kind == 'random_tick':
+        # Compare real state: an outcome is movement unless it is a declared no-change baseline.
+        baseline = set(cluster.get('baseline') or ())
         for label, record in zip(labels, records):
-            match = re.search(r'outcome-(\d+)', label)
+            if not re.search(r'outcome-\d+$', label) or label in baseline:
+                continue
             results = record.get('results') or []
-            if match and results and results[0] and results[0][0]:
-                if int(match.group(1)) > 0:
-                    changed.append(f'random_tick:age>{match.group(1)}')
-                break
+            if results and results[0] and results[0][0]:
+                changed.append(f'random_tick:{label}')
     if changed:
         return {'suspect': False, 'changed': changed, 'advances': True,
                 'reason': 'observable state moved'}
@@ -1499,17 +1500,20 @@ def _observation_view(row):
 # ---------------------------------------------------------------------------------------------------------------------
 
 def load_quarantine_matrix(root=None):
-    """Union every generated matrix so a quarantine id is found wherever it lives."""
+    """Union every generated matrix (generated location first) so an id is found wherever it lives."""
     clusters, seen = [], set()
-    for path in sorted((_root(root) / 'tools').glob('matrix_*.json')):
-        try:
-            data = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            continue
-        for cluster in data.get('clusters', ()):
-            if cluster['id'] not in seen:
-                seen.add(cluster['id'])
-                clusters.append(cluster)
+    base = _root(root)
+    directories = [base / '.local' / 'turbo', base / 'tools']
+    for directory in directories:
+        for path in sorted(directory.glob('matrix_*.json')):
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            for cluster in data.get('clusters', ()):
+                if cluster['id'] not in seen:
+                    seen.add(cluster['id'])
+                    clusters.append(cluster)
     return {'domain': 'quarantine', 'clusters': clusters}
 
 
