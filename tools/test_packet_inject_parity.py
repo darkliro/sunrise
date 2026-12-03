@@ -2,10 +2,14 @@
 """Domain 2 (scaled): every inbound play packet, injected into a live session.
 
 `packet_inject {id,payload_hex}` decodes the fixed body with the engine's own
-Serverbound codec and delivers it through the normal server packet path
-(Java: the bound play protocol's `StreamCodec` then `Packet.handle`; Sunrise:
-`Serverbound::decode` then `lan_guest_packet`).  Probes after the op are normal
-commands, so the digest is the existing exact command comparison.
+contextual codec and delivers it through the real handler ingress (Java: the
+bound play protocol's `StreamCodec` then `Packet.handle`; Sunrise: the
+connection's reader then the LAN hub's poll/inbox/move/input pass and the game
+handlers), capturing disconnects and, on Java, outbound replies.  Probes after
+the op are normal commands, so the digest is the existing exact command
+comparison.  A packet whose behaviour lives on the connection thread (keep-alive,
+cookie rejection, required resource packs) or whose only effect is an outbound
+reply is reported as a decoder smoke test, never as behavioural parity.
 
 Coverage is the 69 serverbound play packets 26.3 registers (ids 0..68, the
 `serverbound` `NAMES` table in `crates/sunrise-protocol/src/ids.rs`).  Packets
@@ -19,7 +23,7 @@ change_difficulty, use_item_on) on both engines (E5).  This driver runs the
 full matrix batched, cross-compares every per-case probe, and bisects a run
 that crashes so one bad packet cannot hide the rest.
 
-Usage: python3 tools/packet_inject_mega.py [--binary PATH] [--only a,b]
+Usage: python3 tools/test_packet_inject_parity.py [--binary PATH] [--only a,b]
        [--perm-level 0|4] [--neutrality] [--keep] [--list]
 
 `--perm-level 4` (default) is the permission-4 + instabuild pass: every handler
@@ -34,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
 import shutil
@@ -47,9 +52,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import lab  # noqa: E402
 
-RUN = ROOT / '.local' / 'wave2' / 'packets'
+RUN = Path(os.environ.get('SUNRISE_PACKET_RUN_DIR', ROOT / '.local' / 'wave2' / 'packets'))
 DRIVER = ROOT / 'tools' / 'test_command_exec_parity.py'
 IDS_RS = ROOT / 'crates' / 'sunrise-protocol' / 'src' / 'ids.rs'
+
+
+def default_binary():
+    """Cargo's fast sunrise-client, so no machine-specific path is committed."""
+    metadata = json.loads(subprocess.check_output(
+        ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=ROOT, text=True))
+    name = 'sunrise-client.exe' if sys.platform == 'win32' else 'sunrise-client'
+    return Path(metadata['target_directory']) / 'fast' / name
 
 
 def inventory():
@@ -103,18 +116,46 @@ def cmd(text, record=True):
     return {'op': 'cmd', 'cmd': text, 'record': record}
 
 
-def packet(name, payload: bytes, owner_id_prefix=False, perm_level=None):
+def packet(name, payload: bytes, extra=None, perm_level=None, record=True):
     pid = PACKETS.index(name)
     op = {'op': 'packet_inject', 'name': name, 'payload_hex': payload.hex(), 'id': pid}
-    if owner_id_prefix:
-        op['owner_id_prefix'] = True
+    op.update(extra or {})
     if perm_level is not None:
         op['perm_level'] = perm_level
+    if not record:
+        op['record'] = False
     return op
+
+
+def use_block(x, y, z, face=1):
+    return {'op': 'use_block', 'pos': [x, y, z], 'face': face}
+
+
+def menu_state(label):
+    return {'op': 'menu_state', 'label': label}
+
+
+def craft_menu_state(label):
+    return {'op': 'craft_menu_state', 'label': label}
+
+
+def lock_state():
+    return {'op': 'lock_state'}
+
+
+def place_player(x, y, z, yaw=0.0, pitch=0.0):
+    return {'op': 'place_player', 'pos': [x, y, z], 'yaw': yaw, 'pitch': pitch}
+
+
+def tick_end():
+    return packet('client_tick_end', b'', record=False)
 
 
 POS = packed_pos(8, 229, 8)
 AIR = 'minecraft:air'
+# Fixed UUIDs keep the summoned target's network id resolvable on both engines.
+ZOMBIE_UUID = [1, 2, 3, 4]
+MINECART_UUID = [1, 2, 3, 5]
 
 # Common probes: the player's position and held item are cheap and expose most
 # movement/hand packets; each case adds the state its packet is meant to change.
@@ -128,14 +169,15 @@ def probes(*extra):
 # name -> (setup commands, payload, extra probes).  Missing names are excluded.
 CASES = {
     'accept_teleportation': (
-        [cmd('/tp @s 8.5 230 8.5 0 0')],
-        varint(1) + double(9.5) + double(230) + double(8.5) + flt(0) + flt(0),
-        probes()),
+        [place_player(9.5, 230, 8.5)],
+        varint(0) + double(9.5) + double(230) + double(8.5) + flt(0) + flt(0),
+        probes(), {'teleport_id': 'current'}),
     'attack': (
         [cmd('/kill @e[type=!player]'),
-         cmd('/summon minecraft:zombie 9.5 230 8.5 {Tags:["w2pkt"],NoAI:1b,NoGravity:1b,Invulnerable:0b,PersistenceRequired:1b,Health:20f}'),
-         cmd('/tp @s 8.5 230 8.5 0 0')],
-        b'', probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Health')), True),
+         cmd('/summon minecraft:zombie 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,4],NoAI:1b,NoGravity:1b,Invulnerable:0b,PersistenceRequired:1b,Health:20f}'),
+         {'op': 'tick', 'n': 1}, cmd('/tp @s 8.5 230 8.5 0 0')],
+        b'', probes(cmd('/execute if entity @e[tag=w2pkt,limit=1,nbt={Health:20f}]')),
+        {'entity_uuid': ZOMBIE_UUID}),
     'block_entity_tag_query': (
         [cmd('/setblock 8 229 8 minecraft:chest{Items:[{Slot:0b,id:"minecraft:diamond",count:2}]}')],
         varint(1) + POS, probes(cmd('/data get block 8 229 8 Items'))),
@@ -171,10 +213,12 @@ CASES = {
         [], varint(0) + varint(0), probes(cmd('/data get entity @s Inventory'))),
     'container_click': (
         [cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 3')],
-        varint(0) + varint(1) + struct.pack('>h', 0) + bytes([0]) + varint(0)
-        + varint(0) + boolean(False), probes(cmd('/data get entity @s Inventory'))),
+        varint(0) + varint(0) + struct.pack('>h', 36) + bytes([0]) + varint(1)
+        + varint(0) + boolean(False), probes(cmd('/data get entity @s Inventory')),
+        {'state_id': 'current'}),
     'container_close': (
-        [], varint(0), probes(cmd('/data get entity @s Inventory'))),
+        [cmd('/setblock 8 229 8 minecraft:chest'), use_block(8, 229, 8)],
+        varint(0), probes(menu_state('after')), {'window': 'open'}, [menu_state('before')]),
     'container_slot_state_changed': (
         [], varint(0) + varint(0) + boolean(True), probes()),
     'cookie_response': (
@@ -189,10 +233,12 @@ CASES = {
         [cmd('/summon minecraft:zombie 9.5 230 8.5 {Tags:["w2pkt"],NoAI:1b,NoGravity:1b,PersistenceRequired:1b}')],
         varint(1) + varint(0), probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Health'))),
     'interact': (
-        [cmd('/summon minecraft:zombie 9.5 230 8.5 {Tags:["w2pkt"],NoAI:1b,NoGravity:1b,Invulnerable:0b,PersistenceRequired:1b,Health:20f}'),
+        [cmd('/kill @e[type=!player]'),
+         cmd('/summon minecraft:sheep 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,6],NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Sheared:0b}'),
+         {'op': 'tick', 'n': 1}, cmd('/clear @s'), cmd('/item replace entity @s weapon.mainhand with minecraft:shears 1'),
          cmd('/tp @s 8.5 230 8.5 0 0')],
-        varint(0) + bytes([0]) + boolean(False),
-        probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Health')), True),
+        bytes([0, 0]) + boolean(False),
+        probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Sheared')), {'entity_uuid': [1, 2, 3, 6]}),
     'jigsaw_generate': (
         [cmd('/setblock 8 229 8 minecraft:jigsaw')],
         POS + varint(1) + boolean(False), probes(cmd('/data get block 8 229 8'))),
@@ -200,31 +246,32 @@ CASES = {
         [], struct.pack('>q', 1), probes()),
     'lock_difficulty': (
         [cmd('/difficulty normal')],
-        boolean(True), probes(cmd('/difficulty'))),
+        boolean(True), probes(lock_state(), cmd('/difficulty')), None, [lock_state()]),
     'move_player_pos': (
-        [cmd('/tp @s 8.5 230 8.5 0 0')],
-        double(9.5) + double(230) + double(8.5) + bytes([1]), probes()),
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
+        double(9.5) + double(229) + double(8.5) + bytes([1]), probes()),
     'move_player_pos_rot': (
-        [cmd('/tp @s 8.5 230 8.5 0 0')],
-        double(9.5) + double(230) + double(8.5) + flt(90) + flt(10) + bytes([1]), probes()),
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
+        double(9.5) + double(229) + double(8.5) + flt(90) + flt(10) + bytes([1]), probes()),
     'move_player_rot': (
-        [cmd('/tp @s 8.5 230 8.5 0 0')],
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
         flt(90) + flt(10) + bytes([1]), probes()),
     'move_player_status_only': (
-        [cmd('/tp @s 8.5 230 8.5 0 0')],
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
         bytes([1]), probes()),
     'move_vehicle': (
-        [cmd('/tp @s 8.5 230 8.5 0 0')],
-        double(9.5) + double(230) + double(8.5) + flt(0) + flt(0) + boolean(True), probes()),
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
+        double(9.5) + double(229) + double(8.5) + flt(0) + flt(0) + boolean(True), probes()),
     'paddle_boat': (
         [], boolean(True) + boolean(False), probes()),
     'pick_item_from_block': (
         [cmd('/clear @s'), cmd('/setblock 8 229 8 minecraft:stone'), cmd('/tp @s 8.5 230 8.5 0 0')],
         POS + boolean(False), probes(cmd('/data get entity @s SelectedItem.id'))),
     'pick_item_from_entity': (
-        [cmd('/summon minecraft:zombie 9.5 230 8.5 {Tags:["w2pkt"],NoAI:1b,NoGravity:1b,PersistenceRequired:1b}'),
-         cmd('/clear @s')],
-        boolean(False), probes(cmd('/data get entity @s SelectedItem.id')), True),
+        [cmd('/kill @e[type=!player]'),
+         cmd('/summon minecraft:zombie 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,4],NoAI:1b,NoGravity:1b,PersistenceRequired:1b}'),
+         {'op': 'tick', 'n': 1}, cmd('/clear @s')],
+        boolean(False), probes(cmd('/data get entity @s SelectedItem.id')), {'entity_uuid': ZOMBIE_UUID}),
     'ping_request': (
         [], struct.pack('>q', 1), probes()),
     'place_recipe': (
@@ -256,8 +303,10 @@ CASES = {
     'recipe_book_seen_recipe': (
         [], varint(0), probes()),
     'rename_item': (
-        [cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 1')],
-        string('wave2'), probes(cmd('/data get entity @s SelectedItem.components'))),
+        [cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 1'),
+         cmd('/setblock 8 229 8 minecraft:anvil'), use_block(8, 229, 8)],
+        string('wave2'), probes(menu_state('after'), cmd('/data get entity @s SelectedItem.components')),
+        None, [menu_state('before')]),
     'resource_pack': (
         [], bytes(16) + varint(7), probes()),
     'seen_advancements': (
@@ -265,7 +314,8 @@ CASES = {
     'select_trade': (
         [], varint(0), probes()),
     'set_beacon': (
-        [], boolean(False) + boolean(False), probes()),
+        [cmd('/setblock 8 229 8 minecraft:beacon'), use_block(8, 229, 8)],
+        boolean(False) + boolean(False), probes(menu_state('after')), None, [menu_state('before')]),
     'set_carried_item': (
         [cmd('/clear @s'), cmd('/item replace entity @s hotbar.3 with minecraft:emerald 5')],
         struct.pack('>h', 3), probes(cmd('/data get entity @s SelectedItem.count'))),
@@ -274,9 +324,11 @@ CASES = {
         POS + string('say wave2') + varint(0) + bytes([0]),
         probes(cmd('/data get block 8 229 8 Command'))),
     'set_command_minecart': (
-        [cmd('/summon minecraft:command_block_minecart 9.5 230 8.5 {Tags:["w2pkt"],Command:"say before"}')],
-        varint(0) + string('say wave2') + boolean(True),
-        probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Command'))),
+        [cmd('/kill @e[type=!player]'),
+         cmd('/summon minecraft:command_block_minecart 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,5],Command:"say before"}'),
+         {'op': 'tick', 'n': 1}],
+        string('say wave2') + boolean(True),
+        probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Command')), {'entity_uuid': MINECART_UUID}),
     'set_creative_mode_slot': (
         [cmd('/item replace entity @s hotbar.0 with minecraft:stone 3')],
         struct.pack('>h', 36) + boolean(False),
@@ -339,13 +391,6 @@ EXCLUDED = {
     'configuration_acknowledged': 'acknowledging reconfiguration with no request throws "none was requested" (session-ending)',
 }
 
-# Packets whose only visible effect is computed off-thread in vanilla.  The
-# solo case passes; in the full batch the probe can race the server's text
-# filter, so a mismatch is recorded as known-racy rather than a new bug.
-KNOWN_RACY = {
-    'edit_book': "vanilla's book text filter completes asynchronously; solo case is exact",
-}
-
 # Handlers a survival player (permission 0, no instabuild) must not run.  Every
 # one is permission- or creative-gated in vanilla 26.3; the permission-0 pass
 # asserts the before/after probes are identical on both engines.
@@ -385,6 +430,7 @@ NEUTRALITY_SAMPLE = [
 SETUP = [
     # The two worlds are created with different default difficulties (vanilla
     # Normal, Sunrise Easy); normalise both before the per-case probes.
+    {'op': 'tick', 'n': 1},
     cmd('/difficulty normal'),
     cmd('/gamerule spawn_mobs false'), cmd('/gamerule advance_time false'),
     cmd('/gamerule advance_weather false'), cmd('/gamerule random_tick_speed 0'),
@@ -392,7 +438,7 @@ SETUP = [
     cmd('/tick freeze'), cmd('/kill @e[type=!player]'),
     cmd('/fill 6 228 6 10 232 10 minecraft:air'),
     cmd('/fill 6 228 6 10 228 10 minecraft:stone'),
-    cmd('/tp @s 8.5 230 8.5 0 0'),
+    place_player(8.5, 230, 8.5),
 ]
 
 
@@ -402,17 +448,22 @@ def unrecorded(ops):
 
 def group(name, perm_level=None):
     setup, payload, case_probes, *rest = CASES[name]
-    owner_prefix = bool(rest and rest[0])
+    extra = rest[0] if rest and isinstance(rest[0], dict) else ({'owner_id_prefix': True} if rest and rest[0] else None)
+    extra = dict(extra or {})
+    if name in CONNECTION_ONLY or name in ('set_beacon', 'accept_teleportation'):
+        extra['decode_only'] = True
     gamemode = '/gamemode survival' if perm_level == 0 else '/gamemode creative'
-    reset = [cmd(gamemode), cmd('/difficulty normal'),
-             cmd('/tp @s 8.5 230 8.5 0 0'), cmd('/clear @s')]
-    settle = [{'op': 'tick', 'n': 20}] if name == 'edit_book' else []
+    # Reset the connection's menu, pending teleport, difficulty lock and world rules between cases.
+    reset = [{'op': 'tick', 'n': 1}, cmd(gamemode), cmd('/difficulty normal'), {'op': 'lock', 'locked': False},
+             {'op': 'close_menu'}, {'op': 'tick', 'n': 1}, cmd('/gamerule keep_inventory false'),
+             place_player(8.5, 230, 8.5), cmd('/clear @s')]
+    settle = [{'op': 'tick', 'n': 60}] if name == 'edit_book' else []
     post = [*case_probes, *PERM0_EXTRA_PROBES] if perm_level is not None else case_probes
-    # A permission-0 case records the same probes before the injection too, so
-    # the report can tell "refused without a side effect" from "applied".
-    pre = [dict(op, record=True) for op in post] if perm_level is not None else []
-    return [name, [*unrecorded(reset), *unrecorded(setup), *pre,
-                   packet(name, payload, owner_prefix, perm_level), *settle, *post]]
+    # The same probes run before and after, so a state change is the difference of identical lists.
+    pre = [dict(op, record=True) for op in post]
+    boundary = [tick_end()] if name.startswith('move_') else []
+    return [name, [*unrecorded(reset), *unrecorded(setup), *pre, *boundary,
+                   packet(name, payload, extra, perm_level), *settle, *post]]
 
 
 def run(groups, label, binary):
@@ -423,10 +474,11 @@ def run(groups, label, binary):
     groups_path.write_text(json.dumps([['global', unrecorded(SETUP)], *groups], ensure_ascii=False),
                            encoding='utf-8')
     started = time.monotonic()
-    proc = subprocess.run(
-        [sys.executable, str(DRIVER), '--groups-file', str(groups_path), '--binary', str(binary),
-         '--work-dir', str(work / 'run'), '--allow-gaps', '--limit', '1000'],
-        cwd=str(ROOT), capture_output=True, text=True, timeout=3600)
+    command = [sys.executable, str(DRIVER), '--groups-file', str(groups_path),
+               '--work-dir', str(work / 'run'), '--allow-gaps', '--limit', '1000']
+    if binary is not None:
+        command[4:4] = ['--binary', str(binary)]
+    proc = subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True, timeout=3600)
     elapsed = time.monotonic() - started
     run_dir = work / 'run'
     if proc.returncode:
@@ -437,9 +489,11 @@ def run(groups, label, binary):
             if line.strip()]
     spans, at = {}, 0
     for cid, ops in groups:
-        count = sum(1 for op in ops
-                    if op.get('op') == 'packet_inject'
-                    or (op.get('op') == 'cmd' and op.get('record', True)))
+        count = sum(1 for op in ops if (
+            (op.get('op') == 'packet_inject' and op.get('record', True))
+            or (op.get('op') == 'cmd' and op.get('record', True))
+            or op.get('op') in ('menu_state', 'craft_menu_state', 'lock_state')
+            or (op.get('op') == 'tick' and op.get('record'))))
         spans[cid] = (at, at + count)
         at += count
     if len(vanilla) != at or len(rust) != at:
@@ -458,10 +512,10 @@ def bisect(names, binary, perm_level=None):
     """Run one group per case after a crash, so a single bad packet is isolated."""
     out = {}
     bad = []
-    suffix = '-perm0' if perm_level is not None else ''
+    suffix = f'-perm{perm_level}'
     for name in names:
         try:
-            result = run([group(name, perm_level)], f'solo{suffix}-{name}', binary)
+            result = run([group(name, perm_level)], f'bisect{suffix}', binary)
             out[name] = result['cases'][name]
         except Exception as error:  # noqa: BLE001 - reported per case
             out[name] = {'error': str(error)[:800]}
@@ -469,11 +523,54 @@ def bisect(names, binary, perm_level=None):
     return out, bad
 
 
+# Behaviour that lives on the connection thread (or only in an out-of-band reply) is
+# compared as a decoder smoke test: the packet must decode, but the report does not
+# call the reply/kick behavioural parity with the hub ingress.
+DECODER_ONLY = {
+    'keep_alive': 'the keep-alive guard runs on the connection thread before the hub',
+    'cookie_response': 'unsolicited-cookie rejection runs on the connection thread',
+    'resource_pack': 'required-pack refusal runs on the connection thread',
+    'ping_request': 'the pong reply is out of band and not captured on Sunrise',
+    'command_suggestion': 'the suggestion reply is out of band and not captured on Sunrise',
+    'entity_tag_query': 'the tag-query reply is out of band and not captured on Sunrise',
+    'block_entity_tag_query': 'the tag-query reply is out of band and not captured on Sunrise',
+    'set_beacon': 'vanilla disconnects unless the payment slot holds a payment item, which no command can fill',
+    'accept_teleportation': 'the headless client owns the teleport ack; an injected duplicate is rejected as invalid movement',
+}
+
+# These guards live on the connection thread; the oracle decodes the body and skips handle().
+CONNECTION_ONLY = {'keep_alive', 'cookie_response', 'resource_pack'}
+
+# Vanilla's creative-slot codec throws SkipPacketDecoderException before the handler;
+# Sunrise decodes and the handler ignores it, so both leave the same state.
+DECODE_SKIP_AT_PERM0 = {'set_creative_mode_slot'}
+
+# Privileged packets whose handler effect has no state witness in this fixture.
+NO_WITNESS = {'jigsaw_generate', 'test_instance_block_action'}
+
+
+def comparable(records):
+    """Records without the per-engine ingress detail (reply text, delivery channel)."""
+    out = []
+    for record in records:
+        if 'packet' in record:
+            packet = dict(record['packet'])
+            for key in ('replies', 'delivered', 'left', 'skipped'):
+                packet.pop(key, None)
+            record = dict(record, packet=packet)
+        if record.get('cmd', '').startswith('#menu_state'):
+            state = dict(record.get('state', {}))
+            state.pop('state_id', None)
+            record = dict(record, state=state)
+        out.append(record)
+    return [canonical(r) for r in out]
+
+
 def analyse(per, names, perm_level):
     """One row per case; permission-0 rows also say whether the state moved."""
     rows = []
     for name in names:
-        row = {'name': name, 'id': PACKETS.index(name)}
+        row = {'name': name, 'id': PACKETS.index(name), 'decoder_only': name in DECODER_ONLY}
         java = per[name].get('java')
         sun = per[name].get('sunrise')
         if java is None or sun is None:
@@ -487,19 +584,37 @@ def analyse(per, names, perm_level):
             return next((i for i, r in enumerate(records) if r.get('cmd') == marker), None)
 
         jidx, sidx = at(java), at(sun)
-        row['java_decode'] = (java[jidx].get('results', [[None]])[0][0]
-                              if jidx is not None else None)
-        row['sunrise_decode'] = (sun[sidx].get('results', [[None]])[0][0]
-                                 if sidx is not None else None)
-        row['cross_engine'] = [canonical(r) for r in java] == [canonical(r) for r in sun]
+        jpacket = java[jidx].get('packet', {}) if jidx is not None else {}
+        spacket = sun[sidx].get('packet', {}) if sidx is not None else {}
+        row['java_decode'] = jpacket.get('decode')
+        row['sunrise_decode'] = spacket.get('decode')
+        row['java_kicked'] = bool(jpacket.get('kicked'))
+        row['sunrise_kicked'] = bool(spacket.get('kicked'))
+        row['java_replies'] = jpacket.get('replies', [])
         row['privileged'] = name in PRIVILEGED
         row['state_observable'] = name not in REPLY_ONLY
+        row['witness'] = name not in NO_WITNESS
         row['java_no_side_effect'] = (
-            jidx is not None and canonical(java[:jidx]) == canonical(java[jidx + 1:]))
+            jidx is not None and comparable(java[:jidx]) == comparable(java[jidx + 1:]))
         row['sunrise_no_side_effect'] = (
-            sidx is not None and canonical(sun[:sidx]) == canonical(sun[sidx + 1:]))
+            sidx is not None and comparable(sun[:sidx]) == comparable(sun[sidx + 1:]))
         row['no_state_change'] = bool(row['java_no_side_effect']
                                       and row['sunrise_no_side_effect'])
+        if row['decoder_only']:
+            # A decoder case has to decode; its reply/kick is reported, not compared.
+            expected_skip = perm_level == 0 and name in DECODE_SKIP_AT_PERM0
+            row['cross_engine'] = (
+                (row['java_decode'] == 'skipped') if expected_skip
+                else (row['java_decode'] == 'ok')) and row['sunrise_decode'] == 'ok'
+        elif perm_level == 0 and name in DECODE_SKIP_AT_PERM0:
+            # Vanilla skips this packet at decode; Sunrise decodes and the handler ignores it.
+            row['cross_engine'] = (
+                row['java_decode'] == 'skipped' and row['sunrise_decode'] == 'ok'
+                and jidx is not None and sidx is not None
+                and comparable(java[:jidx]) == comparable(sun[:sidx])
+                and comparable(java[jidx + 1:]) == comparable(sun[sidx + 1:]))
+        else:
+            row['cross_engine'] = comparable(java) == comparable(sun)
         if not row['cross_engine']:
             row['java'] = java
             row['sunrise'] = sun
@@ -535,7 +650,8 @@ def neutrality(binary, perm_level=0):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--binary', type=Path, default=Path('/srv/build/target/fast/sunrise-client'))
+    parser.add_argument('--binary', type=Path,
+                        help='built sunrise-client; the driver builds the vanilla profile when omitted')
     parser.add_argument('--only')
     parser.add_argument('--perm-level', type=int, choices=(0, 4), default=4,
                         help='4 (default): op + instabuild; 0: survival, no instabuild')
@@ -546,10 +662,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.list:
         print(f'{len(PACKETS)} inbound play packets; {len(CASES)} injected; '
-              f'{len(EXCLUDED)} excluded')
+              f'{len(EXCLUDED)} excluded; {len(DECODER_ONLY)} decoder-only')
         for name in PACKETS:
             print(f'{PACKETS.index(name):2d} {name:32s}',
                   'privileged' if name in PRIVILEGED else '',
+                  'decoder-only' if name in DECODER_ONLY else '',
                   'excluded' if name in EXCLUDED else 'injected' if name in CASES else 'MISSING')
         return 0
     RUN.mkdir(parents=True, exist_ok=True)
@@ -560,10 +677,11 @@ def main(argv=None):
     if args.only:
         wanted = set(args.only.split(','))
         names = [n for n in names if n in wanted]
+    binary = args.binary.resolve() if args.binary else None
 
     if args.neutrality:
         started = time.monotonic()
-        result = neutrality(args.binary)
+        result = neutrality(binary)
         result['seconds'] = round(time.monotonic() - started, 2)
         (RUN / 'neutrality-perm0.json').write_text(
             json.dumps(result, indent=2) + '\n', encoding='utf-8')
@@ -575,67 +693,110 @@ def main(argv=None):
                 print('DIFF', row['name'], json.dumps(row, ensure_ascii=False)[:1200])
         return 0 if result['identical'] else 1
 
-    # Both levels record the same probes before and after the injection, so the
-    # report shows a privileged packet applying at level 4 and being refused
-    # quietly at level 0.
     perm_level = args.perm_level
-    suffix = '-perm0' if perm_level is not None else ''
+    suffix = f'-perm{perm_level}'
     started = time.monotonic()
     per = None
     isolated = []
+    batch_failed = False
+    # Movement rejects a second move in one client tick, and a teleport ack removes the owner
+    # from the batch if it does not match, so these cases run alone after their own boundary.
+    movement = [n for n in names if n.startswith('move_') or n == 'accept_teleportation']
+    batched_names = [n for n in names if n not in movement]
     try:
-        result = run([group(n, perm_level) for n in names], f'batched{suffix}', args.binary)
+        result = run([group(n, perm_level) for n in batched_names], f'batched{suffix}', binary)
         per = result['cases']
         seconds = result['seconds']
+        for name in movement:
+            solo = run([group(name, perm_level)], f'isolated{suffix}', binary)
+            per[name] = solo['cases'][name]
+            seconds += solo['seconds']
     except Exception as error:  # noqa: BLE001 - bisected below
         print('batched run failed, isolating per packet:', str(error)[:400])
-        per, isolated = bisect(names, args.binary, perm_level)
+        # Solo retries are diagnostic only: a failed batch still fails the run.
+        per, isolated = bisect(names, binary, perm_level)
+        batch_failed = True
         seconds = round(time.monotonic() - started, 2)
 
     rows = analyse(per, names, perm_level)
-    new_diffs = [r['name'] for r in rows
-                 if not r.get('cross_engine') and r['name'] not in KNOWN_RACY]
-    report = {
-        'domain': 'packets', 'perm_level': args.perm_level,
-        'inventory': len(PACKETS), 'injected': len(names),
-        'excluded': EXCLUDED, 'known_racy': KNOWN_RACY, 'seconds': seconds,
-        'decode_ok': {'java': sum(1 for r in rows if r.get('java_decode')),
-                      'sunrise': sum(1 for r in rows if r.get('sunrise_decode'))},
-        'cross_engine_ok': sum(1 for r in rows if r.get('cross_engine')),
-        'new_diffs': new_diffs, 'isolated': isolated, 'rows': rows,
-    }
-    report['privileged'] = sorted(PRIVILEGED)
-    report['no_state_change'] = sum(1 for r in rows if r.get('no_state_change'))
-    report['privileged_reply_only'] = sorted(REPLY_ONLY)
-    report['privileged_refused'] = sorted(
-        r['name'] for r in rows if r.get('privileged') and r.get('state_observable')
-        and r.get('no_state_change'))
-    report['privileged_applied'] = sorted(
-        r['name'] for r in rows if r.get('privileged') and r.get('state_observable')
-        and r.get('no_state_change') is False)
-    report['side_effect_mismatch'] = sorted(
+    behavioural = [r for r in rows if not r['decoder_only']]
+    new_diffs = [r['name'] for r in behavioural if not r.get('cross_engine')]
+    decoder_diffs = [r['name'] for r in rows if r['decoder_only'] and not r.get('cross_engine')]
+    side_effect_mismatch = sorted(
         r['name'] for r in rows if r.get('privileged')
         and r.get('java_no_side_effect') != r.get('sunrise_no_side_effect'))
-    report_path = RUN / ('packet-report-perm0.json' if perm_level == 0
-                         else 'packet-report.json')
+    witnessed = [r for r in rows if r.get('privileged') and r.get('state_observable')
+                 and r.get('witness')]
+    # A positive control: the permission-4 pass must show the handler's state change on both
+    # engines; the permission-0 pass must show no side effect on either.
+    if perm_level == 0:
+        permission_failures = sorted(
+            r['name'] for r in witnessed
+            if not (r.get('java_no_side_effect') and r.get('sunrise_no_side_effect')))
+        applied = []
+        refused = [r['name'] for r in witnessed if r.get('no_state_change')]
+    else:
+        permission_failures = sorted(
+            r['name'] for r in witnessed
+            if r.get('java_no_side_effect') or r.get('sunrise_no_side_effect'))
+        applied = [r['name'] for r in witnessed
+                   if not r.get('java_no_side_effect') and not r.get('sunrise_no_side_effect')]
+        refused = []
+    binary_path = binary or default_binary()
+    try:
+        from tools import test_rust_parity as base
+        lock, jars, _libraries = base.verify_artifacts()
+        provenance = {
+            'minecraft': lock['minecraft']['version'],
+            'server_jar_sha256': lab.digest(jars['server'], 'sha256'),
+            'binary': str(binary_path),
+            'binary_sha256': lab.digest(binary_path, 'sha256') if binary_path.exists() else None,
+        }
+    except Exception as error:  # noqa: BLE001 - provenance is reported, not a hidden pass
+        provenance = {'error': str(error)[:400]}
+    report = {
+        'domain': 'packets', 'perm_level': perm_level,
+        'inventory': len(PACKETS), 'injected': len(names),
+        'excluded': EXCLUDED, 'decoder_only': DECODER_ONLY, 'seconds': seconds,
+        'provenance': provenance,
+        'decode_ok': {'java': sum(1 for r in rows if r.get('java_decode')),
+                      'sunrise': sum(1 for r in rows if r.get('sunrise_decode'))},
+        'cross_engine_ok': sum(1 for r in behavioural if r.get('cross_engine')),
+        'decoder_ok': sum(1 for r in rows if r['decoder_only'] and r.get('cross_engine')),
+        'new_diffs': new_diffs, 'decoder_diffs': decoder_diffs, 'isolated': isolated,
+        'batch_failed': batch_failed, 'permission_failures': permission_failures,
+        'rows': rows,
+    }
+    report['privileged'] = sorted(PRIVILEGED)
+    report['privileged_no_witness'] = sorted(NO_WITNESS & PRIVILEGED)
+    report['no_state_change'] = sum(1 for r in rows if r.get('no_state_change'))
+    report['privileged_reply_only'] = sorted(REPLY_ONLY)
+    report['privileged_refused'] = refused
+    report['privileged_applied'] = applied
+    report['side_effect_mismatch'] = side_effect_mismatch
+    report_path = RUN / f'packet-report-perm{perm_level}.json'
     report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps({k: report[k] for k in ('perm_level', 'inventory', 'injected',
                                              'seconds', 'decode_ok', 'cross_engine_ok',
-                                             'new_diffs', 'isolated')}, indent=2))
+                                             'decoder_ok', 'new_diffs', 'decoder_diffs',
+                                             'isolated', 'batch_failed',
+                                             'permission_failures')}, indent=2))
     print(json.dumps({k: report[k] for k in ('no_state_change',
                                              'privileged_refused',
                                              'privileged_applied',
                                              'privileged_reply_only',
+                                             'privileged_no_witness',
                                              'side_effect_mismatch')}, indent=2))
     for row in rows:
         if not row.get('cross_engine'):
             print('DIFF', row['name'], json.dumps(row, ensure_ascii=False)[:900])
     if not args.keep:
         for path in RUN.iterdir():
-            if path.name not in ('packet-report.json', 'packet-report-perm0.json',
+            if path.name not in (f'packet-report-perm{perm_level}.json',
                                  'neutrality-perm0.json'):
                 shutil.rmtree(path, ignore_errors=True) if path.is_dir() else path.unlink()
-    return 0 if not new_diffs and not isolated else 1
+    return 0 if (not new_diffs and not decoder_diffs and not isolated and not batch_failed
+                 and not permission_failures and not side_effect_mismatch) else 1
 
 
 if __name__ == '__main__':
