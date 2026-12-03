@@ -18,7 +18,8 @@ impl Remote {
     pub(in crate::game) fn listed_player_count(&self) -> usize {
         self.listed.len()
     }
-    /// The synchronized clock supplying a time-based environment layer.
+    /// `ClientClockManager.getTotalTicks`: the synchronized clock's total, 0 for a clock the
+    /// registry has no holder for. A holder that exists but has not been updated yet is 0 too.
     pub(in crate::game) fn named_clock_time(&self, clock: &str) -> i64 {
         self.clock_time(self.registries.id("minecraft:world_clock", clock))
     }
@@ -69,7 +70,9 @@ impl Remote {
             .find(|(_, u)| **u == uuid)
             .map(|(id, _)| *id as u32)
     }
-    /// Resolve registry keys only when registries or the dimension change.
+    /// Resolve registry keys only when registries or the dimension change. `ClientClockManager`
+    /// holds one clock per synchronized `minecraft:world_clock`, each starting at zero ticks and
+    /// rate 1 until its state arrives, so a clock read before then is 0, not the level's time.
     pub(in crate::game::client_side) fn resolve_clocks(&mut self) {
         self.overworld_clock = self
             .registries
@@ -79,10 +82,7 @@ impl Remote {
             .default_clock
             .as_deref()
             .and_then(|name| self.registries.id("minecraft:world_clock", name));
-        for id in [self.overworld_clock, self.default_clock]
-            .into_iter()
-            .flatten()
-        {
+        for id in 0..self.registries.len("minecraft:world_clock") as i32 {
             self.clocks.entry(id).or_insert(play::ClockState {
                 clock: id,
                 total_ticks: 0,

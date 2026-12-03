@@ -4364,10 +4364,10 @@ impl crate::game::ClientGame<'_> {
             polytone_frame = Some(&frame);
         }
         let sample_clock = |clock: &str| {
-            self.client.remote.as_ref().map_or_else(
-                || self.common.command_clock_time(clock),
-                |remote| remote.named_clock_time(clock),
-            )
+            self.client
+                .remote
+                .as_ref()
+                .map_or(0, |remote| remote.named_clock_time(clock))
         };
         let mut sky = environment.sample_with_clock(
             &sunrise_level::environment::Sample {

@@ -316,6 +316,7 @@ impl Hub {
             last_rate: self.last_rate,
             last_level_clock: self.last_level_clock,
             weather: self.weather,
+            clocks: std::mem::take(&mut self.last_clocks),
         };
         let entering = self.level_sync.remove(dimension).unwrap_or_default();
         self.level_sync
@@ -331,6 +332,7 @@ impl Hub {
             entering.last_level_clock,
             entering.weather,
         );
+        self.last_clocks = entering.clocks;
         self.config.dimension = dimension.to_owned();
         self.dimension_type = self
             .sync

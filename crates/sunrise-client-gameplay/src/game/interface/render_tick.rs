@@ -861,25 +861,8 @@ impl crate::game::ClientGame<'_> {
                 self.common.dim.id(),
                 &self.dimension_type().id,
             );
-            let ui = &self.common.ui;
             let remote = self.client.remote.as_ref();
-            let clock = |name: &str| {
-                if let Some(remote) = remote {
-                    return remote.named_clock_time(name);
-                }
-                let active = if ui.active_clock.is_empty() {
-                    "minecraft:overworld"
-                } else {
-                    &ui.active_clock
-                };
-                if name == active {
-                    world.day_time
-                } else if name == "minecraft:the_end" {
-                    world.end_clock
-                } else {
-                    ui.command_clocks.get(name).map_or(0, |c| c.0)
-                }
-            };
+            let clock = |name: &str| remote.map_or(0, |remote| remote.named_clock_time(name));
             let ambient_particles = |[x, y, z]: [i32; 3]| {
                 // AMBIENT_PARTICLES isn't spatially interpolated and reads the noise biome.
                 let biome = world

@@ -503,53 +503,12 @@ impl Hub {
                 clocks: Vec::new(),
             }));
         }
-        // ServerClockManager.modifyClock: a day that jumped (`time set`, `time
-        // add`) or a new rate updates the overworld clock.
-        let (day, rate) = (self.overworld_day.unwrap_or(world.day_time), ctx.clock_rate);
-        let step = i64::from(rate.ceil() as i32).max(1);
-        if self.last_clock != i64::MIN
-            && ((day - self.last_clock).abs() > step || rate != self.last_rate)
-        {
-            let overworld = self
-                .sync
-                .id("minecraft:world_clock", "minecraft:overworld")
-                .unwrap_or(0);
+        let clocks = self.pending_clock_updates(world, ctx.clock_rate);
+        if !clocks.is_empty() {
             self.broadcast_level(&C::SetTime(play::SetTime {
                 game_time: world.game_time,
-                clocks: vec![play::ClockState {
-                    clock: overworld,
-                    total_ticks: day,
-                    partial_tick: 0.0,
-                    rate,
-                }],
+                clocks,
             }));
-        }
-        self.last_clock = day;
-        self.last_rate = rate;
-        // The same for the clock the level follows when it is not the Overworld's: a jump
-        // (`time set` in the level) or a new rate reaches its players at once.
-        match self.level_clock.clone() {
-            Some((name, level_rate)) => {
-                let total = world.day_time;
-                let (last_total, last_rate) = self.last_level_clock;
-                let step = i64::from(level_rate.ceil() as i32).max(1);
-                if last_total != i64::MIN
-                    && ((total - last_total).abs() > step || level_rate != last_rate)
-                    && let Some(clock) = self.sync.id("minecraft:world_clock", &name)
-                {
-                    self.broadcast_level(&C::SetTime(play::SetTime {
-                        game_time: world.game_time,
-                        clocks: vec![play::ClockState {
-                            clock,
-                            total_ticks: total,
-                            partial_tick: 0.0,
-                            rate: level_rate,
-                        }],
-                    }));
-                }
-                self.last_level_clock = (total, level_rate);
-            }
-            None => self.last_level_clock = (i64::MIN, 0.0),
         }
         self.sync_ticking(ctx.tick_rate, ctx.tick_frozen, ctx.tick_steps);
         let state = weather::state(world, &self.config.dimension);
@@ -557,6 +516,87 @@ impl Hub {
             self.broadcast_level(packet);
         });
         self.weather = state;
+    }
+
+    /// `ServerClockManager.modifyClock`: the clocks whose total or rate the players of the level
+    /// in place have not been told yet. A `time set` or `time add` on the Overworld's clock, the
+    /// level's own, or any other clock a pack or dimension declares reaches them at once. Only
+    /// this function records what was told: a join's full sync (`time_packet`) does not seed it,
+    /// so a jump the joining tick carried still reaches the guests already there (a duplicate to
+    /// the newcomer is harmless).
+    pub fn pending_clock_updates(&mut self, world: &World, rate: f32) -> Vec<play::ClockState> {
+        let mut clocks = Vec::new();
+        let overworld = self
+            .sync
+            .id("minecraft:world_clock", "minecraft:overworld")
+            .unwrap_or(0);
+        // A day that jumped (`time set`, `time add`) or a new rate updates the overworld clock.
+        let (day, day_rate) = (self.overworld_day.unwrap_or(world.day_time), rate);
+        let step = i64::from(day_rate.ceil() as i32).max(1);
+        if self.last_clock != i64::MIN
+            && ((day - self.last_clock).abs() > step || day_rate != self.last_rate)
+        {
+            clocks.push(play::ClockState {
+                clock: overworld,
+                total_ticks: day,
+                partial_tick: 0.0,
+                rate: day_rate,
+            });
+        }
+        self.last_clock = day;
+        self.last_rate = day_rate;
+        // The same for the clock the level follows when it is not the Overworld's.
+        let level_clock = match self.level_clock.clone() {
+            Some((name, level_rate)) => {
+                let total = world.day_time;
+                let (last_total, last_rate) = self.last_level_clock;
+                let step = i64::from(level_rate.ceil() as i32).max(1);
+                let id = self.sync.id("minecraft:world_clock", &name);
+                if last_total != i64::MIN
+                    && ((total - last_total).abs() > step || level_rate != last_rate)
+                    && let Some(clock) = id
+                {
+                    clocks.push(play::ClockState {
+                        clock,
+                        total_ticks: total,
+                        partial_tick: 0.0,
+                        rate: level_rate,
+                    });
+                }
+                self.last_level_clock = (total, level_rate);
+                id
+            }
+            None => {
+                self.last_level_clock = (i64::MIN, 0.0);
+                None
+            }
+        };
+        // Any other clock: its own total and rate, as `set_clock_state` last took them. These
+        // advance on their own, so a one-tick move is the client's own rate, not a jump.
+        for (&id, &(total, clock_rate)) in &self.clock_states {
+            if id == overworld || Some(id) == level_clock {
+                continue;
+            }
+            let (last_total, last_rate) = self
+                .last_clocks
+                .get(&id)
+                .copied()
+                .unwrap_or((i64::MIN, 0.0));
+            let step = i64::from(clock_rate.ceil() as i32).max(1);
+            if last_total != i64::MIN
+                && ((total - last_total).abs() <= step && clock_rate == last_rate)
+            {
+                continue;
+            }
+            clocks.push(play::ClockState {
+                clock: id,
+                total_ticks: total,
+                partial_tick: 0.0,
+                rate: clock_rate,
+            });
+        }
+        self.last_clocks.clone_from(&self.clock_states);
+        clocks
     }
 
     // ---- chunks --------------------------------------------------------
