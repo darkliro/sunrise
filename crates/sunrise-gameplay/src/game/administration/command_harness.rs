@@ -1322,14 +1322,18 @@ impl ServerGame<'_> {
                 }
                 "menu_state" => {
                     let (_, own_slots, window, state) = self.harness_owner_menu()?;
+                    let mut menu = json!({"own_slots": own_slots});
+                    if op["extended"].as_bool() == Some(true) {
+                        menu["window"] = json!(window);
+                        menu["state_id"] = json!(state);
+                    }
                     let record = json!({"cmd": format!("#menu_state {}", op["label"].as_str().unwrap_or("")),
-                        "messages": [], "results": [], "state": {"own_slots": own_slots, "window": window,
-                        "state_id": state}});
+                        "messages": [], "results": [], "state": menu});
                     out.push_str(&record.to_string());
                     out.push('\n');
                 }
                 "place_player" => {
-                    // A setup-only placement: no teleport packet, so the probe never waits for a client ack.
+                    // A real server teleport, acked here; the bumped challenge makes the client's late ack stale.
                     let pos = std::array::from_fn(|i| op["pos"][i].as_f64().unwrap_or(0.0));
                     let yaw = op["yaw"].as_f64().unwrap_or(0.0) as f32;
                     let pitch = op["pitch"].as_f64().unwrap_or(0.0) as f32;
@@ -1339,7 +1343,7 @@ impl ServerGame<'_> {
                         .as_ref()
                         .ok_or("command harness: no server")?
                         .owner;
-                    self.in_owner_level(|g| -> Result<()> {
+                    let (conn, challenge) = self.in_owner_level(|g| -> Result<(u32, i32)> {
                         let index = g
                             .server
                             .lan
@@ -1351,14 +1355,44 @@ impl ServerGame<'_> {
                                     .position(|guest| guest.uuid == owner && guest.placed)
                             })
                             .ok_or("place player: owner is not connected")?;
-                        if let Some(host) = g.server.lan.as_mut() {
+                        let host = g.server.lan.as_mut().ok_or("place player: no hub")?;
+                        host.hub.teleport(index, Some(pos));
+                        let guest = &host.hub.guests[index];
+                        Ok((guest.conn, guest.teleport_counter))
+                    })?;
+                    if self
+                        .server
+                        .lan
+                        .as_ref()
+                        .and_then(|host| host.hub.guest(conn))
+                        .is_some_and(|guest| guest.awaiting_teleport.is_some())
+                    {
+                        self.in_owner_level(|g| -> Result<()> {
+                            g.lan_guest_packet(
+                                conn,
+                                sunrise_protocol::packets::play::Serverbound::AcceptTeleportation(
+                                    sunrise_protocol::packets::play::AcceptTeleportation {
+                                        id: challenge,
+                                        x: pos[0],
+                                        y: pos[1],
+                                        z: pos[2],
+                                        yaw,
+                                        pitch,
+                                    },
+                                ),
+                            );
+                            Ok(())
+                        })?;
+                    }
+                    self.in_owner_level(|g| -> Result<()> {
+                        if let Some(host) = g.server.lan.as_mut()
+                            && let Some(index) =
+                                host.hub.guests.iter().position(|guest| guest.conn == conn)
+                        {
                             host.hub.guests.update(index, |guest| {
-                                guest.position = pos;
-                                guest.previous_position = pos;
-                                guest.first_good = pos;
-                                guest.last_reported = (pos, [yaw, pitch]);
-                                guest.awaiting_teleport = None;
+                                guest.teleport_counter = (challenge + 1) & 0x7FFF_FFFF;
                                 guest.position_this_tick = false;
+                                guest.awaiting_teleport = None;
                                 guest.moves.clear();
                             });
                         }
@@ -1503,15 +1537,9 @@ impl ServerGame<'_> {
                                     .guests
                                     .iter()
                                     .position(|guest| guest.uuid == owner && guest.placed)?;
-                                let before = h.hub.guests.iter().nth(index)?;
+                                let before = h.hub.guests.get(index)?;
                                 let prior = (before.permission, before.abilities.instabuild);
-                                h.hub.guests.update(index, |guest| {
-                                    guest.permission = perm_level.unwrap_or(4);
-                                    guest.abilities.instabuild =
-                                        perm_level.map_or(true, |level| level >= 2);
-                                });
-                                let guest = h.hub.guests.iter().nth(index)?;
-                                Some((guest.conn, guest.entity_id, prior))
+                                Some((before.conn, before.entity_id, prior))
                             })
                             .ok_or("command harness: owner is not connected")?;
                         let restore = |g: &mut Self| {
@@ -1598,6 +1626,14 @@ impl ServerGame<'_> {
                         {
                             restore(g);
                             return Ok(json!({"decode": "ok", "skipped": "negative sequence"}));
+                        }
+                        // Privileges are raised only after every fallible read and decode.
+                        if let Some(host) = g.server.lan.as_mut() {
+                            host.hub.guests.update_connection(conn, |guest| {
+                                guest.permission = perm_level.unwrap_or(4);
+                                guest.abilities.instabuild =
+                                    perm_level.is_none_or(|level| level >= 2);
+                            });
                         }
                         let queued = g.server.lan.as_mut().is_some_and(|host| {
                             host.hub
@@ -1790,11 +1826,11 @@ use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
 
 /// ASCII byte pairs; odd length, non-ASCII or a non-hex pair is an error, never a panic.
 fn packet_payload(hex: &str) -> Result<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err("packet_inject: odd payload_hex".into());
     }
     let mut payload = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         if !pair.iter().all(u8::is_ascii_hexdigit) {
             return Err("packet_inject: bad payload_hex".into());
         }

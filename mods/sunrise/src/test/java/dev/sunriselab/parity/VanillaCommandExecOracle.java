@@ -144,8 +144,7 @@ public final class VanillaCommandExecOracle {
         final LocalSampleLogger sampleLogger = new LocalSampleLogger(4);
         boolean ran;
         StateTranscript transcript;
-        // The oracle player is op; a `perm_level` injection lowers this for the
-        // handler only, then restores it (level 0 = survival, no instabuild).
+        // The oracle player is op; `perm_level` lowers this for the injection only, then restores it.
         LevelBasedPermissionSet harnessPermissions = LevelBasedPermissionSet.OWNER;
 
         static Server create(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, long seed, Path script, Path output) throws Exception {
@@ -1352,7 +1351,11 @@ public final class VanillaCommandExecOracle {
                     }
                     case "menu_state" -> {
                         int slots = player.containerMenu == player.inventoryMenu ? 0 : player.containerMenu.slots.size() - 36;
-                        JsonObject state = new JsonObject();state.addProperty("own_slots", slots);state.addProperty("window", player.containerMenu.containerId);state.addProperty("state_id", player.containerMenu.getStateId());
+                        JsonObject state = new JsonObject();state.addProperty("own_slots", slots);
+                        if (op.has("extended") && op.get("extended").getAsBoolean()) {
+                            state.addProperty("window", player.containerMenu.containerId);
+                            state.addProperty("state_id", player.containerMenu.getStateId());
+                        }
                         JsonObject record = new JsonObject();record.addProperty("cmd", "#menu_state " + op.get("label").getAsString());
                         record.add("messages", new JsonArray());record.add("results", new JsonArray());record.add("state", state);
                         out.append(gson.toJson(record)).append('\n');

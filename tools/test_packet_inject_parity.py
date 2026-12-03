@@ -132,7 +132,7 @@ def use_block(x, y, z, face=1):
 
 
 def menu_state(label):
-    return {'op': 'menu_state', 'label': label}
+    return {'op': 'menu_state', 'label': label, 'extended': True}
 
 
 def craft_menu_state(label):
@@ -145,6 +145,17 @@ def lock_state():
 
 def place_player(x, y, z, yaw=0.0, pitch=0.0):
     return {'op': 'place_player', 'pos': [x, y, z], 'yaw': yaw, 'pitch': pitch}
+
+
+def container_click(slot, button=0, mode=0, window='open', state='current'):
+    payload = (varint(0) + varint(0) + struct.pack('>h', slot) + bytes([button])
+               + varint(mode) + varint(0) + boolean(False))
+    extra = {}
+    if window:
+        extra['window'] = window
+    if state:
+        extra['state_id'] = state
+    return packet('container_click', payload, extra, record=False)
 
 
 def tick_end():
@@ -248,19 +259,25 @@ CASES = {
         [cmd('/difficulty normal')],
         boolean(True), probes(lock_state(), cmd('/difficulty')), None, [lock_state()]),
     'move_player_pos': (
-        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
+         {'op': 'tick', 'n': 1}, tick_end()],
         double(9.5) + double(229) + double(8.5) + bytes([1]), probes()),
     'move_player_pos_rot': (
-        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
-        double(9.5) + double(229) + double(8.5) + flt(90) + flt(10) + bytes([1]), probes()),
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
+         {'op': 'tick', 'n': 1}, tick_end()],
+        double(9.5) + double(229) + double(8.5) + flt(90) + flt(10) + bytes([1]),
+        probes(cmd('/data get entity @s Rotation'))),
     'move_player_rot': (
-        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
-        flt(90) + flt(10) + bytes([1]), probes()),
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
+         {'op': 'tick', 'n': 1}, tick_end()],
+        flt(90) + flt(10) + bytes([1]), probes(cmd('/data get entity @s Rotation'))),
     'move_player_status_only': (
-        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
+         {'op': 'tick', 'n': 1}, tick_end()],
         bytes([1]), probes()),
     'move_vehicle': (
-        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, tick_end()],
+        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
+         {'op': 'tick', 'n': 1}, tick_end()],
         double(9.5) + double(229) + double(8.5) + flt(0) + flt(0) + boolean(True), probes()),
     'paddle_boat': (
         [], boolean(True) + boolean(False), probes()),
@@ -304,9 +321,11 @@ CASES = {
         [], varint(0), probes()),
     'rename_item': (
         [cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 1'),
-         cmd('/setblock 8 229 8 minecraft:anvil'), use_block(8, 229, 8)],
-        string('wave2'), probes(menu_state('after'), cmd('/data get entity @s SelectedItem.components')),
-        None, [menu_state('before')]),
+         cmd('/setblock 8 229 8 minecraft:anvil'), cmd('/xp add @s 5 levels'),
+         use_block(8, 229, 8), container_click(30), container_click(0)],
+        string('wave2'), probes(menu_state('after'), cmd('/data get entity @s Inventory')),
+        {'after': [{'op': 'tick', 'n': 1}, container_click(2), {'op': 'tick', 'n': 1},
+                   container_click(30), {'op': 'tick', 'n': 1}]}),
     'resource_pack': (
         [], bytes(16) + varint(7), probes()),
     'seen_advancements': (
@@ -391,9 +410,7 @@ EXCLUDED = {
     'configuration_acknowledged': 'acknowledging reconfiguration with no request throws "none was requested" (session-ending)',
 }
 
-# Handlers a survival player (permission 0, no instabuild) must not run.  Every
-# one is permission- or creative-gated in vanilla 26.3; the permission-0 pass
-# asserts the before/after probes are identical on both engines.
+# Handlers a survival player (permission 0, no instabuild) must not run; the permission-0 pass asserts no state change.
 PRIVILEGED = {
     'change_difficulty', 'change_game_mode', 'set_game_rule', 'lock_difficulty',
     'set_command_block', 'set_command_minecart', 'set_structure_block',
@@ -402,14 +419,10 @@ PRIVILEGED = {
     'entity_tag_query', 'block_entity_tag_query',
 }
 
-# A tag query's whole effect is its out-of-band reply; refusing it leaves no
-# state behind either, so the state probes can only prove "no side effect",
-# not "refused".  Every other privileged packet has a state witness.
+# A tag query's whole effect is its out-of-band reply, so its state probes prove no side effect, not a refusal.
 REPLY_ONLY = {'entity_tag_query', 'block_entity_tag_query'}
 
-# Probes added to every permission-0 case, so the pass also covers side effects
-# outside the packet's own state: game mode, difficulty, a game rule and the held
-# item.  A privileged packet must leave all of them untouched.
+# Probes added to every permission-0 case, so the pass also covers state outside the packet's own.
 PERM0_EXTRA_PROBES = [
     cmd('/execute if entity @s[gamemode=survival]'),
     cmd('/execute if entity @s[gamemode=creative]'),
@@ -418,9 +431,7 @@ PERM0_EXTRA_PROBES = [
     cmd('/data get entity @s SelectedItem.id'),
 ]
 
-# Privileged packets are what a batch could leak across cases (a refused command
-# block edit must not be applied by a later case), so the sample is all of them
-# plus `change_difficulty` and `set_game_rule`.
+# Privileged packets are what a batch could leak across cases, so the sample is all of them.
 NEUTRALITY_SAMPLE = [
     'change_difficulty', 'change_game_mode', 'set_command_block',
     'set_command_minecart', 'set_structure_block', 'set_jigsaw_block',
@@ -428,8 +439,7 @@ NEUTRALITY_SAMPLE = [
 ]
 
 SETUP = [
-    # The two worlds are created with different default difficulties (vanilla
-    # Normal, Sunrise Easy); normalise both before the per-case probes.
+    # The two worlds default to different difficulties (vanilla Normal, Sunrise Easy); normalise both.
     {'op': 'tick', 'n': 1},
     cmd('/difficulty normal'),
     cmd('/gamerule spawn_mobs false'), cmd('/gamerule advance_time false'),
@@ -450,12 +460,13 @@ def group(name, perm_level=None):
     setup, payload, case_probes, *rest = CASES[name]
     extra = rest[0] if rest and isinstance(rest[0], dict) else ({'owner_id_prefix': True} if rest and rest[0] else None)
     extra = dict(extra or {})
+    after = extra.pop('after', [])
     if name in CONNECTION_ONLY or name in ('set_beacon', 'accept_teleportation'):
         extra['decode_only'] = True
     gamemode = '/gamemode survival' if perm_level == 0 else '/gamemode creative'
     # Reset the connection's menu, pending teleport, difficulty lock and world rules between cases.
     reset = [{'op': 'tick', 'n': 1}, cmd(gamemode), cmd('/difficulty normal'), {'op': 'lock', 'locked': False},
-             {'op': 'close_menu'}, {'op': 'tick', 'n': 1}, cmd('/gamerule keep_inventory false'),
+             {'op': 'close_menu'}, {'op': 'tick', 'n': 2}, cmd('/gamerule keep_inventory false'),
              place_player(8.5, 230, 8.5), cmd('/clear @s')]
     settle = [{'op': 'tick', 'n': 60}] if name == 'edit_book' else []
     post = [*case_probes, *PERM0_EXTRA_PROBES] if perm_level is not None else case_probes
@@ -463,7 +474,7 @@ def group(name, perm_level=None):
     pre = [dict(op, record=True) for op in post]
     boundary = [tick_end()] if name.startswith('move_') else []
     return [name, [*unrecorded(reset), *unrecorded(setup), *pre, *boundary,
-                   packet(name, payload, extra, perm_level), *settle, *post]]
+                   packet(name, payload, extra, perm_level), *after, *settle, *post]]
 
 
 def run(groups, label, binary):
@@ -523,9 +534,7 @@ def bisect(names, binary, perm_level=None):
     return out, bad
 
 
-# Behaviour that lives on the connection thread (or only in an out-of-band reply) is
-# compared as a decoder smoke test: the packet must decode, but the report does not
-# call the reply/kick behavioural parity with the hub ingress.
+# Connection-thread and reply-only cases are decoder smoke tests, never behavioural parity.
 DECODER_ONLY = {
     'keep_alive': 'the keep-alive guard runs on the connection thread before the hub',
     'cookie_response': 'unsolicited-cookie rejection runs on the connection thread',
@@ -541,8 +550,7 @@ DECODER_ONLY = {
 # These guards live on the connection thread; the oracle decodes the body and skips handle().
 CONNECTION_ONLY = {'keep_alive', 'cookie_response', 'resource_pack'}
 
-# Vanilla's creative-slot codec throws SkipPacketDecoderException before the handler;
-# Sunrise decodes and the handler ignores it, so both leave the same state.
+# Vanilla's creative-slot codec throws SkipPacketDecoderException; Sunrise's handler ignores it.
 DECODE_SKIP_AT_PERM0 = {'set_creative_mode_slot'}
 
 # Privileged packets whose handler effect has no state witness in this fixture.
@@ -699,9 +707,9 @@ def main(argv=None):
     per = None
     isolated = []
     batch_failed = False
-    # Movement rejects a second move in one client tick, and a teleport ack removes the owner
-    # from the batch if it does not match, so these cases run alone after their own boundary.
-    movement = [n for n in names if n.startswith('move_') or n == 'accept_teleportation']
+    # Movement, the teleport ack and the anvil rename run alone, after their own clean setup.
+    movement = [n for n in names
+                if n.startswith('move_') or n in ('accept_teleportation', 'rename_item')]
     batched_names = [n for n in names if n not in movement]
     try:
         result = run([group(n, perm_level) for n in batched_names], f'batched{suffix}', binary)
@@ -727,8 +735,7 @@ def main(argv=None):
         and r.get('java_no_side_effect') != r.get('sunrise_no_side_effect'))
     witnessed = [r for r in rows if r.get('privileged') and r.get('state_observable')
                  and r.get('witness')]
-    # A positive control: the permission-4 pass must show the handler's state change on both
-    # engines; the permission-0 pass must show no side effect on either.
+    # A positive control: perm-4 shows the state change on both engines, perm-0 no side effect.
     if perm_level == 0:
         permission_failures = sorted(
             r['name'] for r in witnessed
