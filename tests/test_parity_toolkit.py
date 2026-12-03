@@ -1,5 +1,7 @@
 """Unit tests for the parity-turbo toolkit upgrades (no game/JVM needed)."""
 import json
+import os
+import re
 import sys
 import tempfile
 import unittest
@@ -13,21 +15,61 @@ from tools import mega_harness_driver as driver  # noqa: E402
 from tools import parity_paths  # noqa: E402
 
 
-def record(text, result=True):
+def record(text, result=True, style=None):
     return {'cmd': '/data get entity @e[...] Foo',
-            'messages': [[[text, [None, False, False, False, False, False]]]],
+            'messages': [[[text, [style, False, False, False, False, False]]]],
             'results': [[result, 1 if result else 0]]}
 
 
-class CanonicalDiffTests(unittest.TestCase):
-    def test_chat_style_and_typed_scalars_are_normalised(self):
-        vanilla = {'messages': [[['Health: ', [None, False, False, False, False, False]],
-                                 ['1', [16755200, False, False, False, False, False]]]],
-                   'results': [[True, 1]]}
-        rust = {'messages': [[['Health: ', [None, True, False, False, False, False]],
-                              [' 1b ', [16733525, False, False, False, False, False]]]],
-                'results': [[True, 1]]}
-        self.assertEqual(driver.canonical(vanilla), driver.canonical(rust))
+def typed(text, results=[[True, 1]]):
+    row = record(text)
+    row['results'] = results
+    return row
+
+
+class StrictVerdictTests(unittest.TestCase):
+    """The exit verdict is the strict contract; canonical() is diagnostics only."""
+
+    def assert_strict_but_canonical_equal(self, vanilla, rust):
+        self.assertEqual(driver.canonical(vanilla), driver.canonical(rust),
+                         'the canonical view must still look equal (diagnostics only)')
+        self.assertTrue(driver.strict_mismatches([vanilla], [rust], [{}]),
+                        'strict verdict must fail on a typed/bit-exact difference')
+
+    def test_nbt_suffixes_are_typed(self):
+        for left, right in (('1b', '1L'), ('1b', '1'), ('1L', '1')):
+            with self.subTest(left=left, right=right):
+                self.assert_strict_but_canonical_equal(record(left), record(right))
+
+    def test_longs_above_2_53_keep_every_bit(self):
+        self.assert_strict_but_canonical_equal(record('9007199254740993'),
+                                               record('9007199254740992'))
+
+    def test_signed_zero_float_and_double(self):
+        self.assert_strict_but_canonical_equal(record('-0.0f'), record('0.0f'))
+        self.assert_strict_but_canonical_equal(record('-0.0d'), record('0.0d'))
+
+    def test_leading_zero_integer_is_not_a_number(self):
+        self.assert_strict_but_canonical_equal(record('"001"'), record('1'))
+
+    def test_boolean_and_integer_results_are_distinct(self):
+        vanilla = {'cmd': '/x', 'messages': [], 'results': [[False, 0]]}
+        rust = {'cmd': '/x', 'messages': [], 'results': [[0, 0]]}
+        self.assert_strict_but_canonical_equal(vanilla, rust)
+
+    def test_int_and_float_results_are_distinct(self):
+        vanilla = {'cmd': '/x', 'messages': [], 'results': [[True, 1]]}
+        rust = {'cmd': '/x', 'messages': [], 'results': [[True, 1.0]]}
+        self.assert_strict_but_canonical_equal(vanilla, rust)
+
+    def test_chat_styles_are_strict(self):
+        self.assert_strict_but_canonical_equal(record('Health: 1', style=None),
+                                               record('Health: 1', style=16755200))
+
+    def test_equal_records_pass(self):
+        left = record('1b')
+        right = json.loads(json.dumps(left))
+        self.assertEqual(driver.strict_mismatches([left], [right], [{}]), [])
 
     def test_diff_is_one_line_per_field(self):
         vanilla = {'results': [[True, 1]], 'messages': []}
@@ -36,8 +78,79 @@ class CanonicalDiffTests(unittest.TestCase):
         self.assertEqual(len(lines), 2)  # results[0][0] and results[0][1]
         self.assertTrue(all(': vanilla=' in line and ' rust=' in line for line in lines))
 
+    def test_recorded_kinds_mirror_the_command_runner(self):
+        runner = driver.runner_module()
+        source = Path(runner.__file__).read_text(encoding='utf-8')
+        match = re.search(r"recorded_ops = \[op for op in script if op\['op'\] in \((.*?)\)",
+                          source, re.S)
+        self.assertIsNotNone(match, 'the command runner recorded-op set moved')
+        kinds = frozenset(re.findall(r"'([a-z_]+)'", match.group(1)))
+        self.assertEqual(driver.RECORDED_KINDS, kinds)
+
+    def test_every_recorded_kind_gets_a_label_and_position(self):
+        cluster = {'id': 'c', 'plot': 0, 'ops': [
+            {'op': 'cmd', 'cmd': '/x', 'label': 'unrecorded', 'record': False},
+            {'op': 'chunk_ready', 'label': 'ready'},
+            {'op': 'tick', 'n': 1, 'record': True},
+        ]}
+        self.assertEqual([op['op'] for op in driver._recorded_ops(cluster)],
+                         ['chunk_ready', 'tick'])
+        self.assertEqual(driver._label_map(cluster), ['ready', '#tick'])
+
+
+class RunVerdictTests(unittest.TestCase):
+    def test_a_typed_mismatch_fails_the_run_and_emits_a_verified_repro(self):
+        cluster = {'id': 'entity:Typed', 'plot': 0, 'ops': [
+            {'op': 'cmd', 'cmd': '/data get a', 'label': 'typed-a'},
+            {'op': 'cmd', 'cmd': '/data get b', 'label': 'typed-b'},
+        ]}
+        preamble_ops = [op for op in driver.preamble([0]) if driver._recorded(op)]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            work = tmp / 'work'
+            binary = tmp / 'sunrise-client'
+            binary.write_text('binary')
+            report = {'schema': 1, 'commands': len(preamble_ops) + 2, 'mismatches': 1,
+                      'groups': [{'group': 'setup', 'commands': 0},
+                                 {'group': driver.PREAMBLE_GROUP, 'commands': len(preamble_ops)},
+                                 {'group': cluster['id'], 'commands': 2}]}
+            preamble_records = [record('ok') for _ in preamble_ops]
+            vanilla_records = preamble_records + [record('1b'), record('2')]
+            rust_records = preamble_records + [record('1L'), record('2')]
+
+            def fake_runner(base, groups_path, binary_path, run_dir, timeout, limit=500):
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (run_dir / 'report.json').write_text(json.dumps(report))
+                (run_dir / 'vanilla.jsonl').write_text(
+                    ''.join(json.dumps(row) + '\n' for row in vanilla_records))
+                (run_dir / 'rust.jsonl').write_text(
+                    ''.join(json.dumps(row) + '\n' for row in rust_records))
+                return mock.Mock(returncode=1), 'mismatch'
+
+            with mock.patch.object(driver, '_run_runner', side_effect=fake_runner), \
+                    mock.patch.object(driver, '_verify_repro', return_value=(1, 'fails')):
+                result = driver.run_matrix({'domain': 'test', 'clusters': [cluster]},
+                                           binary=binary, work_dir=work, isolate=True,
+                                           minimize=False, root=Path(driver.ROOT),
+                                           write_last=False, quiet=True)
+            self.assertTrue(driver.run_failed(result))
+            self.assertEqual(result['failed_clusters'], ['entity:Typed'])
+            self.assertEqual(result['results'][0]['mismatches'][0]['label'], 'typed-a')
+            self.assertEqual(result['preamble']['mismatches'], [])
+            self.assertTrue(result['results'][0]['repro_verified'])
+            self.assertTrue((work / result['results'][0]['repro']).is_file())
+
 
 class DdminTests(unittest.TestCase):
+    def cluster(self):
+        return {'id': 'entity:Test', 'plot': 0, 'ops': [
+            {'op': 'cmd', 'cmd': '/summon test', 'label': 'summon', 'record': False},
+            {'op': 'cmd', 'cmd': '/data get A', 'label': 'a'},
+            {'op': 'cmd', 'cmd': '/data get B', 'label': 'b'},
+            {'op': 'cmd', 'cmd': '/data get C', 'label': 'c'},
+            {'op': 'cmd', 'cmd': '/data get D', 'label': 'd'},
+        ]}
+
     def test_ddmin_returns_a_1_minimal_failing_subset(self):
         calls = []
 
@@ -48,51 +161,133 @@ class DdminTests(unittest.TestCase):
         self.assertEqual(driver.ddmin(list('abcdef'), fails), ['a', 'c'])
         self.assertGreater(len(calls), 1)
 
-    def test_minimize_cluster_keeps_unrecorded_prerequisites(self):
-        cluster = {'id': 'entity:Test', 'plot': 0, 'ops': [
-            {'op': 'cmd', 'cmd': '/summon test', 'label': 'summon', 'record': False},
-            {'op': 'cmd', 'cmd': '/data get A', 'label': 'a'},
-            {'op': 'cmd', 'cmd': '/data get B', 'label': 'b'},
-            {'op': 'cmd', 'cmd': '/data get C', 'label': 'c'},
-        ]}
-        seen = []
+    def test_probes_keep_original_order_and_prerequisites(self):
+        cluster = self.cluster()
+        original = [op['label'] for op in cluster['ops']]
+        signature = driver.failure_signature('messages', record('1'), record('2'))
+        probes = []
 
         def runner(probe):
-            seen.append([op['label'] for op in probe['ops']])
-            return any(op['label'] == 'b' for op in probe['ops'])
+            labels = [op['label'] for op in probe['ops']]
+            probes.append(labels)
+            self.assertEqual(labels, [op for op in original if op in labels])
+            self.assertEqual(labels[0], 'summon')
+            return frozenset({tuple(signature)}) if {'a', 'd'} <= set(labels) else frozenset()
 
-        minimized, runs = driver.minimize_cluster(cluster, runner, max_runs=12)
-        self.assertEqual([op['label'] for op in minimized], ['summon', 'b'])
+        minimized, runs, minimal, verified = driver.minimize_cluster(
+            cluster, runner, [signature], max_runs=24)
+        self.assertEqual([op['label'] for op in minimized], ['summon', 'a', 'd'])
+        self.assertTrue(minimal)
+        self.assertTrue(verified)
         self.assertGreater(runs, 0)
-        self.assertTrue(all(labels[0] == 'summon' for labels in seen))
+
+    def test_a_different_failure_signature_is_not_accepted(self):
+        cluster = self.cluster()
+        target = driver.failure_signature('messages', record('1'), record('2'))
+        other = driver.failure_signature('results', record('3'), record('4'))
+
+        def runner(probe):
+            labels = [op['label'] for op in probe['ops']]
+            return frozenset({tuple(other)}) if {'a', 'd'} <= set(labels) else frozenset()
+
+        minimized, runs, minimal, verified = driver.minimize_cluster(
+            cluster, runner, [target], max_runs=24)
+        self.assertEqual([op['label'] for op in minimized],
+                         ['summon', 'a', 'b', 'c', 'd'])
+        self.assertFalse(minimal)
+        self.assertFalse(verified)
+
+    def test_a_budget_hit_is_not_called_minimal(self):
+        cluster = self.cluster()
+        target = driver.failure_signature('messages', record('1'), record('2'))
+
+        def runner(probe):
+            return frozenset({tuple(target)})
+
+        minimized, runs, minimal, verified = driver.minimize_cluster(
+            cluster, runner, [target], max_runs=1)
+        self.assertEqual([op['label'] for op in minimized],
+                         ['summon', 'a', 'b', 'c', 'd'])
+        self.assertFalse(minimal)
+        self.assertFalse(verified)
+        self.assertEqual(runs, 1)
+
+    def test_repro_wrapper_carries_the_run_flags_and_lives_under_output(self):
+        cluster = self.cluster()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'repro' / 'repro_turbo_entity_Test.py'
+            driver.write_repro(cluster, path, args=['--no-isolate', '--no-ddmin',
+                                                    '--include-quarantined'])
+            text = path.read_text(encoding='utf-8')
+            for flag in ('--no-isolate', '--no-ddmin', '--include-quarantined'):
+                self.assertIn(flag, text)
+            self.assertIn('m.main(ARGS + sys.argv[1:])', text)
+            self.assertTrue(os.access(path, os.X_OK))
+            self.assertEqual(path.parent.name, 'repro')
 
 
-class NonNoopTests(unittest.TestCase):
-    def random_tick_cluster(self):
-        return {'id': 'random_tick:wheat', 'kind': 'random_tick', 'ops': [
-            {'op': 'random_tick'},
-            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=0]', 'label': 'wheat-outcome-0'},
-            {'op': 'cmd', 'cmd': '/execute if block 0 0 0 wheat[age=1]', 'label': 'wheat-outcome-1'},
-        ]}
+class PreambleTests(unittest.TestCase):
+    def force_commands(self, count):
+        return [(op.get('label'), op.get('cmd')) for op in driver.preamble(count)
+                if str(op.get('label', '')).endswith('-force')]
 
-    def test_initial_age_only_is_a_noop_suspect(self):
-        cluster = self.random_tick_cluster()
-        labels = ['#random_tick', 'wheat-outcome-0', 'wheat-outcome-1']
-        records = [record('ok'), record('Test passed', True), record('Test failed', False)]
-        verdict = driver.verify_non_noop(cluster, labels, records)
-        self.assertTrue(verdict['suspect'])
+    def test_each_forceload_request_stays_under_the_chunk_limit(self):
+        for plots in ([0], list(range(84)), list(range(97)), list(range(104))):
+            with self.subTest(plots=(plots[0], len(plots))):
+                requests = self.force_commands(plots)
+                self.assertEqual(len(requests), len(plots) + 1)  # + control
+                for _, command in requests:
+                    match = re.fullmatch(r'/forceload add (-?\d+) (-?\d+)', command)
+                    self.assertIsNotNone(match, command)
+                self.assertEqual(driver.plot_chunk_count(), 1)
+                self.assertLessEqual(driver.plot_chunk_count(), driver.MAX_FORCELOAD_CHUNKS)
 
-    def test_grown_age_is_observable_state_change(self):
-        cluster = self.random_tick_cluster()
-        labels = ['#random_tick', 'wheat-outcome-0', 'wheat-outcome-1']
-        records = [record('ok'), record('Test failed', False), record('Test passed', True)]
-        self.assertFalse(driver.verify_non_noop(cluster, labels, records)['suspect'])
+    def test_tickets_are_requested_before_any_fill(self):
+        ops = driver.preamble([0, 1, 2])
+        labels = [op.get('label') for op in ops]
+        last_force = max(i for i, label in enumerate(labels) if str(label).endswith('-force'))
+        first_fill = min(i for i, label in enumerate(labels) if str(label).endswith('-floor'))
+        self.assertLess(last_force, first_fill)
 
-    def test_ai_tick_equal_before_after_is_flagged(self):
-        cluster = {'id': 'ai_tick:Bee', 'kind': 'ai_tick', 'ops': [{'op': 'tick'}]}
-        labels = ['health-before', 'health-after-20']
-        verdict = driver.verify_non_noop(cluster, labels, [record('20'), record('20')])
-        self.assertTrue(verdict['suspect'])
+    def test_settle_waits_for_every_plot_and_control_chunk(self):
+        ops = driver.preamble([0, 2, 5])
+        settle = next(op for op in ops if op['op'] == 'settle')
+        self.assertEqual(sorted(settle['required_chunks']), [[-1, 0], [0, 0], [2, 0], [5, 0]])
+
+    def test_fire_spread_radius_replaces_obsolete_do_fire_tick(self):
+        commands = [op.get('cmd', '') for op in driver.preamble([0])]
+        self.assertTrue(any('fire_spread_radius_around_player 0' in c for c in commands))
+        self.assertFalse(any('doFireTick' in c for c in commands))
+
+    def test_control_plot_does_not_follow_the_highest_selected_plot(self):
+        controls = []
+        for count in (1, 4, 9):
+            ops = driver.preamble(list(range(count)))
+            controls.append([op.get('cmd') for op in ops
+                             if op.get('label') in ('control-force', 'control-floor', 'owner-position')])
+        self.assertEqual(controls[0], controls[1])
+        self.assertEqual(controls[1], controls[2])
+
+    def test_preamble_state_is_verified_on_both_engines(self):
+        recorded = [op['label'] for op in driver.preamble([0]) if driver._recorded(op)]
+        for label in ('check-advance-time', 'check-advance-weather',
+                      'check-fire-spread-radius', 'check-difficulty', 'check-time',
+                      'check-weather'):
+            self.assertIn(label, recorded)
+
+    def test_reset_ops_cover_the_isolation_contract_fields(self):
+        labels = [op.get('label') for op in driver.reset_ops()]
+        for label in ('reset-time', 'reset-weather', 'reset-difficulty', 'reset-entities'):
+            self.assertIn(label, labels)
+        self.assertTrue(any(str(label).startswith('reset-advance_time') for label in labels))
+
+    def test_random_tick_cluster_without_sync_randoms_is_refused(self):
+        cluster = {'id': 'random_tick:wheat', 'plot': 0, 'kind': 'random_tick',
+                   'ops': [{'op': 'tick', 'n': 1}]}
+        with self.assertRaises(SystemExit):
+            driver.check_isolation(cluster)
+        cluster['ops'].insert(0, {'op': 'sync_randoms', 'keys': {}})
+        driver.check_isolation(cluster)
 
 
 class QuarantineTests(unittest.TestCase):
@@ -103,39 +298,151 @@ class QuarantineTests(unittest.TestCase):
             with mock.patch.object(driver, 'QUARANTINE', path):
                 self.assertEqual(driver.quarantine_ids(), ['entity:A', 'entity:B'])
 
-    def test_structured_ids_and_reasons_are_preserved(self):
-        entries = [{'id': 'entity:Fixed', 'reason': 'r1', 'repro': 'tools/r1.py'},
-                   {'id': 'entity:Broken', 'reason': 'r2', 'repro': 'tools/r2.py'}]
+    def fake_case(self, matrix, **_):
+        cid = matrix['clusters'][0]['id']
+        if cid == 'entity:Fixed':
+            row = {'cluster': cid, 'mismatches': [],
+                   'noop': {'advances': True, 'changed': ['health'], 'suspect': False}}
+        elif cid == 'entity:Noop':
+            row = {'cluster': cid, 'mismatches': [],
+                   'noop': {'advances': True, 'changed': [], 'suspect': True}}
+        else:
+            row = {'cluster': cid, 'mismatches': [{'label': 'after'}],
+                   'noop': {'advances': True, 'changed': ['health'], 'suspect': False}}
+        failed = [cid] if row['mismatches'] else []
+        return {'failed_clusters': failed, 'results': [row], 'work_dir': ''}
+
+    def test_recheck_promotes_only_verified_cases_and_keeps_metadata(self):
+        entries = [
+            {'id': 'entity:Fixed', 'reason': 'r1', 'repro': 'tools/r1.py', 'issue': 7115},
+            {'id': 'entity:Noop', 'reason': 'r2', 'repro': 'tools/r2.py', 'issue': 6984},
+            {'id': 'entity:Broken', 'reason': 'r3', 'repro': 'tools/r3.py', 'issue': 5456},
+        ]
+        matrix_data = {'domain': 'test', 'clusters': [
+            {'id': e['id'], 'plot': i, 'ops': []} for i, e in enumerate(entries)]}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'quarantine.json'
             report_path = Path(tmp) / 'quarantine-recheck.json'
             path.write_text(json.dumps(entries))
-            matrix_data = {'domain': 'test', 'clusters': [
-                {'id': 'entity:Fixed', 'plot': 0, 'ops': []},
-                {'id': 'entity:Broken', 'plot': 1, 'ops': []},
-            ]}
-            fake = {'failed_clusters': ['entity:Broken'], 'results': [], 'work_dir': tmp}
             with mock.patch.object(driver, 'QUARANTINE', path), \
                     mock.patch.object(driver, 'RECHECK_REPORT', report_path), \
-                    mock.patch.object(driver, 'run_matrix', return_value=fake):
-                report = driver.recheck_quarantine(matrix_data, auto_unquarantine=True, quiet=True)
+                    mock.patch.object(driver, 'run_matrix', side_effect=self.fake_case):
+                report = driver.recheck_quarantine(matrix_data, auto_unquarantine=True,
+                                                   work_dir=Path(tmp) / 'work', quiet=True)
                 self.assertEqual(report['fixed'], ['entity:Fixed'])
                 self.assertEqual(report['still_failing'], ['entity:Broken'])
+                self.assertEqual(report['noop_suspects'], ['entity:Noop'])
+                self.assertFalse(report['ok'])
                 remaining = json.loads(path.read_text())
-                self.assertEqual([e['id'] for e in remaining], ['entity:Broken'])
-                self.assertEqual(remaining[0]['reason'], 'r2')
-                self.assertEqual(json.loads(report_path.read_text())['still_failing'], ['entity:Broken'])
-                # the real tools/ directory was never touched
+                self.assertEqual([e['id'] for e in remaining], ['entity:Noop', 'entity:Broken'])
+                self.assertEqual([e['issue'] for e in remaining], [6984, 5456])
+                self.assertEqual(remaining[1]['reason'], 'r3')
+                self.assertEqual(json.loads(report_path.read_text())['still_failing'],
+                                 ['entity:Broken'])
                 self.assertFalse((ROOT / 'tools' / 'quarantine-recheck.json').exists())
 
+    def test_recheck_cli_exits_non_zero_when_checks_are_incomplete(self):
+        with mock.patch.object(driver, 'recheck_quarantine', return_value={'ok': False}):
+            with self.assertRaises(SystemExit) as raised:
+                driver.main(['--recheck-quarantine', '--inline', '{"clusters": []}'])
+        self.assertEqual(raised.exception.code, 1)
 
-class PortabilityTests(unittest.TestCase):
-    def test_explicit_root_is_honoured(self):
-        root = parity_paths.resolve_root(ROOT)
-        self.assertEqual(parity_paths.resolve_root(root), root)
+    def test_missing_entries_make_the_recheck_fail(self):
+        entries = [{'id': 'entity:Missing'}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'quarantine.json'
+            path.write_text(json.dumps(entries))
+            with mock.patch.object(driver, 'QUARANTINE', path), \
+                    mock.patch.object(driver, 'RECHECK_REPORT', Path(tmp) / 'r.json'), \
+                    mock.patch.object(driver, 'run_matrix', side_effect=self.fake_case):
+                report = driver.recheck_quarantine({'domain': 'test', 'clusters': []},
+                                                   work_dir=Path(tmp) / 'work', quiet=True)
+                self.assertEqual(report['missing_from_matrices'], ['entity:Missing'])
+                self.assertFalse(report['ok'])
 
-    def test_no_absolute_build_paths_in_the_driver(self):
-        for name in ('mega_harness_driver.py',):
+
+class PathProvenanceTests(unittest.TestCase):
+    def test_binary_comes_from_the_requested_checkout_not_a_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'checkout'
+            sibling = Path(tmp) / 'target' / 'fast' / 'sunrise-client'
+            sibling.parent.mkdir(parents=True)
+            sibling.write_text('sibling')
+            own = base / 'target' / 'fast' / 'sunrise-client'
+            own.parent.mkdir(parents=True)
+            own.write_text('own')
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ('TURBO_BINARY', 'CARGO_TARGET_DIR', 'SUNRISE_ROOT')}
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(parity_paths.binary(base), own.resolve())
+
+    def test_cargo_target_dir_binds_the_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'shared-target'
+            binary = target / 'fast' / 'sunrise-client'
+            binary.parent.mkdir(parents=True)
+            binary.write_text('x')
+            env = {k: v for k, v in os.environ.items() if k not in ('TURBO_BINARY', 'SUNRISE_ROOT')}
+            env['CARGO_TARGET_DIR'] = str(target)
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(parity_paths.cargo_target(Path(tmp) / 'checkout'), target.resolve())
+                self.assertEqual(parity_paths.binary(Path(tmp) / 'checkout'), binary.resolve())
+
+    def test_provenance_records_root_head_binary_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'target' / 'fast' / 'sunrise-client'
+            binary.parent.mkdir(parents=True)
+            binary.write_text('binary')
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ('TURBO_BINARY', 'CARGO_TARGET_DIR', 'SUNRISE_ROOT')}
+            with mock.patch.dict(os.environ, env, clear=True):
+                info = parity_paths.provenance(root)
+            self.assertEqual(Path(info['root']), root.resolve())
+            self.assertEqual(Path(info['binary']), binary.resolve())
+            self.assertEqual(Path(info['cargo_target']), (root / 'target').resolve())
+            self.assertFalse(info['binary_override'])
+            self.assertTrue(info['binary_present'])
+
+    def test_unique_work_directories_are_absolute_and_distinct(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = driver._unique_dir(Path(tmp), 'run-')
+            second = driver._unique_dir(Path(tmp), 'run-')
+            self.assertNotEqual(first, second)
+            self.assertTrue(first.is_absolute() and second.is_absolute())
+            self.assertTrue(first.is_dir() and second.is_dir())
+
+    def test_child_exit_1_without_a_report_surfaces_its_own_failure(self):
+        proc = mock.Mock(returncode=1, stdout='child out', stderr='child failed: java missing')
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / 'tools').mkdir()
+            (base / 'tools' / 'test_command_exec_parity.py').write_text('')
+            with mock.patch.object(driver.subprocess, 'run', return_value=proc):
+                with self.assertRaises(SystemExit) as raised:
+                    driver._run_runner(base, base / 'groups.json', base / 'binary',
+                                       base / 'run', timeout=5)
+            message = str(raised.exception)
+            self.assertIn('java missing', message)
+            self.assertIn('exited 1', message)
+
+    def test_root_binds_the_invoked_oracle_script(self):
+        proc = mock.Mock(returncode=0, stdout='', stderr='')
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / 'tools').mkdir()
+            (base / 'tools' / 'test_command_exec_parity.py').write_text('')
+            run_dir = base / 'run'
+            run_dir.mkdir()
+            (run_dir / 'report.json').write_text('{}')
+            with mock.patch.object(driver.subprocess, 'run', return_value=proc) as run:
+                driver._run_runner(base, base / 'groups.json', base / 'binary', run_dir, timeout=5)
+            command = run.call_args.args[0]
+            self.assertEqual(command[1], str(base / 'tools' / 'test_command_exec_parity.py'))
+            self.assertEqual(run.call_args.kwargs['cwd'], str(base))
+
+    def test_no_absolute_build_paths_in_committed_files(self):
+        for name in ('mega_harness_driver.py', 'parity_paths.py'):
             text = (ROOT / 'tools' / name).read_text(encoding='utf-8')
             self.assertNotIn('/srv/build/', text, name)
 
@@ -146,7 +453,7 @@ class PortabilityTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             driver.main(['--help'])
         for flag in ('--recheck-quarantine', '--auto-unquarantine', '--verify-non-noop',
-                     '--no-ddmin', '--root'):
+                     '--no-ddmin', '--root', '--check-order-independence'):
             self.assertIn(flag, out.getvalue())
 
 
