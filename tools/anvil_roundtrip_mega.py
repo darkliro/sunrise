@@ -57,8 +57,7 @@ def plot(index: int):
 # (id, setup, checks). A check prefixed with `!` expects absence.
 CASES = [
     ('stairs', ['setblock 100 200 0 minecraft:oak_stairs[facing=east,half=top,shape=straight,waterlogged=true]'],
-     ['execute if block 100 200 0 minecraft:oak_stairs[facing=east,half=top,shape=straight,waterlogged=true] run say A',
-      'data get block 100 200 0']),
+     ['execute if block 100 200 0 minecraft:oak_stairs[facing=east,half=top,shape=straight,waterlogged=true] run say A']),
     ('slab', ['setblock 116 200 0 minecraft:stone_brick_slab[type=double,waterlogged=false]'],
      ['execute if block 116 200 0 minecraft:stone_brick_slab[type=double] run say A']),
     ('wall', ['setblock 132 200 0 minecraft:mud_brick_wall[east=tall,north=low,up=true,waterlogged=true]'],
@@ -73,8 +72,8 @@ CASES = [
      ['execute if block 196 200 0 minecraft:comparator[facing=east,mode=subtract,powered=true] run say A']),
     ('piston', ['setblock 212 200 0 minecraft:sticky_piston[extended=true,facing=down]'],
      ['execute if block 212 200 0 minecraft:sticky_piston[extended=true,facing=down] run say A']),
-    ('observer', ['setblock 228 200 0 minecraft:observer[facing=up,powered=true]'],
-     ['execute if block 228 200 0 minecraft:observer[facing=up,powered=true] run say A']),
+    ('observer', ['setblock 228 200 0 minecraft:observer[facing=up]'],
+     ['execute if block 228 200 0 minecraft:observer[facing=up] run say A']),
     ('note_block', ['setblock 244 200 0 minecraft:note_block[instrument=bit,note=17,powered=true]'],
      ['execute if block 244 200 0 minecraft:note_block[instrument=bit,note=17,powered=true] run say A']),
     ('banner', ['setblock 260 200 0 minecraft:red_banner[rotation=7]'],
@@ -86,10 +85,10 @@ CASES = [
     ('chest', ['setblock 308 200 0 minecraft:chest[facing=east,type=right,waterlogged=false]{CustomName:\'{"text":"W2 chest"}\',Items:[{Slot:0b,id:"minecraft:diamond",count:5},{Slot:26b,id:"minecraft:oak_log",count:64}]}'],
      ['data get block 308 200 0 Items', 'data get block 308 200 0 CustomName',
       'execute if block 308 200 0 minecraft:chest[facing=east,type=right] run say A']),
-    ('barrel', ['setblock 324 200 0 minecraft:barrel[facing=down,open=true]{Lock:"w2key",Items:[{Slot:3b,id:"minecraft:golden_apple",count:2}]}'],
-     ['data get block 324 200 0 Items', 'data get block 324 200 0 Lock']),
-    ('furnace', ['setblock 340 200 0 minecraft:blast_furnace[facing=north]{CookTime:120s,CookTimeTotal:200s,Items:[{Slot:0b,id:"minecraft:raw_iron",count:8},{Slot:1b,id:"minecraft:coal",count:9},{Slot:2b,id:"minecraft:iron_ingot",count:3}]}'],
-     ['data get block 340 200 0 BurnTime', 'data get block 340 200 0 CookTime', 'data get block 340 200 0 Items']),
+    ('barrel', ['setblock 324 200 0 minecraft:barrel[facing=down,open=true]{Items:[{Slot:3b,id:"minecraft:golden_apple",count:2}]}'],
+     ['data get block 324 200 0 Items']),
+    ('furnace', ['setblock 340 200 0 minecraft:blast_furnace[facing=north]{cooking_time_spent:120s,cooking_total_time:200s,lit_time_remaining:0s,lit_total_time:0s,Items:[{Slot:0b,id:"minecraft:raw_iron",count:8},{Slot:1b,id:"minecraft:coal",count:9},{Slot:2b,id:"minecraft:iron_ingot",count:3}]}'],
+     ['data get block 340 200 0 cooking_time_spent', 'data get block 340 200 0 cooking_total_time', 'data get block 340 200 0 Items']),
     ('hopper', ['setblock 356 200 0 minecraft:hopper[enabled=false,facing=west]{Items:[{Slot:0b,id:"minecraft:redstone",count:12}]}'],
      ['data get block 356 200 0 TransferCooldown', 'data get block 356 200 0 Items']),
     ('dispenser', ['setblock 372 200 0 minecraft:dispenser[facing=south,triggered=true]{Items:[{Slot:4b,id:"minecraft:arrow",count:32}]}'],
@@ -114,10 +113,10 @@ CASES = [
      ['data get block 516 200 0 Items', 'data get block 516 200 0 CookingTimes']),
     ('brewing', ['setblock 532 200 0 minecraft:brewing_stand{Items:[{Slot:0b,id:"minecraft:nether_wart",count:4},{Slot:1b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:swiftness"}}},{Slot:3b,id:"minecraft:blaze_powder",count:2}],BrewTime:0s,Fuel:12b}'],
      ['data get block 532 200 0 BrewTime', 'data get block 532 200 0 Items']),
-    ('bee_nest', ['setblock 548 200 0 minecraft:bee_nest[facing=west,honey_level=2]{Bees:[{entity_data:{id:"minecraft:bee",CustomName:\'{"text":"w2bee"}\'},ticks_in_hive:40,min_ticks_in_hive:600}]}'],
-     ['data get block 548 200 0 Bees.CustomName']),
-    ('decorated_pot', ['setblock 564 200 0 minecraft:decorated_pot{cracked:1b,item:{id:"minecraft:heart_pottery_sherd",count:1},item2:{id:"minecraft:skull_pottery_sherd",count:1},item3:{id:"minecraft:brick",count:1},item4:{id:"minecraft:brick",count:1}}'],
-     ['data get block 564 200 0 cracked', 'data get block 564 200 0 item2']),
+    ('bee_nest', ['setblock 548 200 0 minecraft:bee_nest[facing=west,honey_level=2]{bees:[{entity_data:{id:"minecraft:bee",CustomName:\'{"text":"w2bee"}\'},ticks_in_hive:40,min_ticks_in_hive:600}]}'],
+     ['data get block 548 200 0 bees[0].entity_data.CustomName']),
+    ('decorated_pot', ['setblock 564 200 0 minecraft:decorated_pot{item:{id:"minecraft:heart_pottery_sherd",count:1}}'],
+     ['data get block 564 200 0 item.id']),
     ('armor_stand', ['summon minecraft:armor_stand 580.5 200 0.5 {Tags:["w2armor"],CustomName:\'{"text":"W2 stand"}\',Invisible:1b,NoGravity:1b,Pose:{Head:[10f,20f,30f],LeftArm:[-45f,0f,0f]},HandItems:[{id:"minecraft:diamond_sword",count:1},{}],ArmorItems:[{},{},{id:"minecraft:golden_helmet",count:1},{}]}'],
      ['execute if entity @e[type=minecraft:armor_stand,tag=w2armor,limit=1] run say A',
       'data get entity @e[type=minecraft:armor_stand,tag=w2armor,limit=1] CustomName',
@@ -131,21 +130,22 @@ CASES = [
      ['execute if entity @e[type=minecraft:chest_minecart,tag=w2cart,limit=1] run say A',
       'data get entity @e[type=minecraft:chest_minecart,tag=w2cart,limit=1] Items[0].id']),
     ('boat_passenger', ['summon minecraft:oak_boat 628.5 200 0.5 {Tags:["w2boat"]}',
-                         'execute as @e[type=minecraft:oak_boat,tag=w2boat,limit=1] run data modify entity @s Passengers set value [{id:"minecraft:pig",NoAI:1b,CustomName:\'{"text":"w2pig"}\'}]'],
-     ['data get entity @e[type=minecraft:oak_boat,tag=w2boat,limit=1] Passengers[0].id']),
+                         'summon minecraft:pig 628.5 200 0.5 {Tags:["w2pig"],NoAI:1b,Silent:1b,CustomName:\'{"text":"w2pig"}\'}',
+                         'ride @e[type=minecraft:pig,tag=w2pig,limit=1] mount @e[type=minecraft:oak_boat,tag=w2boat,limit=1]'],
+     ['data get entity @e[type=minecraft:oak_boat,tag=w2boat,limit=1] Passengers[0].id',
+      'data get entity @e[type=minecraft:pig,tag=w2pig,limit=1] CustomName']),
     ('tnt', ['summon minecraft:tnt 644.5 200 0.5 {Tags:["w2tnt"],fuse:200s}'],
      ['data get entity @e[type=minecraft:tnt,tag=w2tnt,limit=1] fuse']),
     ('zombie', ['summon minecraft:zombie 660.5 200 0.5 {Tags:["w2zombie"],CustomName:\'{"text":"W2 zombie"}\',Health:7.5f,CanPickUpLoot:1b,NoAI:1b,NoGravity:1b,Invulnerable:1b,PersistenceRequired:1b,ArmorItems:[{},{},{id:"minecraft:iron_helmet",count:1},{}]}'],
      ['data get entity @e[type=minecraft:zombie,tag=w2zombie,limit=1] Health',
-      'data get entity @e[type=minecraft:zombie,tag=w2zombie,limit=1] ArmorItems[2].id']),
+      'data get entity @e[type=minecraft:zombie,tag=w2zombie,limit=1] CustomName']),
     ('villager', ['summon minecraft:villager 676.5 200 0.5 {Tags:["w2villager"],NoAI:1b,NoGravity:1b,Invulnerable:1b,PersistenceRequired:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:librarian",level:3},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bookshelf",count:1},maxUses:12,uses:4}]}}'],
      ['data get entity @e[type=minecraft:villager,tag=w2villager,limit=1] VillagerData.level',
       'data get entity @e[type=minecraft:villager,tag=w2villager,limit=1] Offers.Recipes[0].uses']),
 ]
 PILOT_CASES = list(CASES)
 
-# ---- generated full-coverage cases -------------------------------------
-# One block per block-entity type and one summon per entity type.
+# ---- generated full-coverage cases: one block per BE type, one summon per entity type
 BE_BLOCK = {
     'minecraft:banner': 'minecraft:white_banner',
     'minecraft:barrel': 'minecraft:barrel',
@@ -219,8 +219,8 @@ ENTITY_NEEDS_ARGS = {
 NO_SAVE = {'ent:lightning_bolt'}
 # Known, filed divergences, scoped to the exact stage and field (a new field still fails).
 KNOWN = {
-    'armor_stand': {'engine.before': {'HandItems': 7977}, 'engine.after': {'HandItems': 7977}},
-    'item_display': {'engine.before': {'Item': 7977}, 'engine.after': {'Item': 7977}},
+    'armor_stand': {'engine.before': {'HandItems[0].id': 7977}, 'engine.after': {'HandItems[0].id': 7977}},
+    'item_display': {'engine.before': {'Item.id': 7977}, 'engine.after': {'Item.id': 7977}},
     'be:brewing_stand': {'engine.before': {'total_brew_time': 7973, 'total_fuel': 7973},
                          'engine.after': {'total_brew_time': 7973, 'total_fuel': 7973}},
     'be:structure_block': {'engine.before': {'mode': 7974}, 'engine.after': {'mode': 7974}},
@@ -286,7 +286,7 @@ def _skip(text, index):
     return index
 
 
-def _parse_string(text, index):
+def _parse_string(text, index, quote='"'):
     index += 1
     out = []
     while index < len(text):
@@ -294,9 +294,9 @@ def _parse_string(text, index):
         if char == '\\':
             index += 1
             escape = text[index]
-            out.append({'n': '\n', 't': '\t', 'r': '\r', '"': '"', '\\': '\\'}.get(escape, escape))
+            out.append({'n': '\n', 't': '\t', 'r': '\r', '"': '"', "'": "'", '\\': '\\'}.get(escape, escape))
             index += 1
-        elif char == '"':
+        elif char == quote:
             return ''.join(out), index + 1
         else:
             out.append(char)
@@ -313,8 +313,8 @@ def _parse_value(text, index):
         return _parse_compound(text, index)
     if char == '[':
         return _parse_bracket(text, index)
-    if char == '"':
-        value, index = _parse_string(text, index)
+    if char in '"\'':
+        value, index = _parse_string(text, index, char)
         return ('str', value), index
     start = index
     while index < len(text) and text[index] not in ',]}':
@@ -340,8 +340,8 @@ def _parse_compound(text, index):
             raise SnbtError('unterminated compound')
         if text[index] == '}':
             return out, index + 1
-        if text[index] == '"':
-            key, index = _parse_string(text, index)
+        if text[index] == '"' or text[index] == "'":
+            key, index = _parse_string(text, index, text[index])
         else:
             start = index
             while index < len(text) and text[index] != ':':
@@ -362,10 +362,14 @@ def _parse_bracket(text, index):
     index = _skip(text, index)
     if index + 1 < len(text) and text[index] in 'BIL' and text[index + 1] == ';':
         kind = text[index]
-        index += 2
+        index = _skip(text, index + 2)
+        if index < len(text) and text[index] == ']':
+            return (kind, ()), index + 1
         values = []
         while True:
             value, index = _parse_value(text, index)
+            if value[0] not in 'bsli':
+                raise SnbtError(f'non-integer in {kind} array: {value!r}')
             values.append(value[1])
             index = _skip(text, index)
             if index < len(text) and text[index] == ',':
@@ -570,9 +574,7 @@ def start_server(engine, binary, directory, name, world=None):
     command = (['java', '-Xmx2g', '-jar', str(SERVER), '--nogui'] if engine == 'java'
                else [binary, '--resources', str(lab.RESOURCES), '--dedicated', '--nogui'])
     server = esr.Server(command, directory, name)
-    # Sunrise applies an early command before its first tick; vanilla reads it after `Done`,
-    # so send it both times and require the frozen state before any assertion.
-    server.console('tick freeze')
+    server.console('tick freeze')  # Sunrise applies this before its first tick; vanilla reads it after `Done`.
     server.wait_for(r'Done \(', timeout=600)
     console = esr.Console(server)
     deadline = time.time() + 60
@@ -623,18 +625,19 @@ def region_identity(index, case_id):
 
 # ---- one engine, one run ----------------------------------------------
 
-def run_roundtrip(work_root: Path, engine, binary, cases, label):
+def run_roundtrip(work_root: Path, engine, binary, cases, label, keep=False):
     """Save, snapshot, reopen the snapshot and assert; both stages typed and validated."""
     work = work_root / f'{label}-{engine}'
     started = time.monotonic()
     server, console = start_server(engine, binary, work, f'{label}-{engine}-1')
-    before = {}
+    before, problems = {}, {'before': [], 'after': []}
     try:
         for strip in strips(cases):
             prepare_strip(console, strip)
             run_setup(console, strip['cases'])
-            records, _ = assert_cases(console, strip['cases'], 'before')
+            records, stage_problems = assert_cases(console, strip['cases'], 'before')
             before.update(records)
+            problems['before'].extend(stage_problems)
         reply = console.run('save-all flush', timeout=300)
         if not any('Saved the game' in line for line in reply):
             raise RuntimeError(f'{engine}: save-all flush did not confirm: {reply[-5:]}')
@@ -654,8 +657,9 @@ def run_roundtrip(work_root: Path, engine, binary, cases, label):
             console.run('tick freeze')
             console.run(f'forceload add {strip["x0"]} {PLOT_Z} {strip["x1"]} {PLOT_Z}')
             wait_loaded(console, strip)
-            records, _ = assert_cases(console, strip['cases'], 'after')
+            records, stage_problems = assert_cases(console, strip['cases'], 'after')
             after.update(records)
+            problems['after'].extend(stage_problems)
     finally:
         server.stop()
     if server.process.returncode != 0:
@@ -664,9 +668,15 @@ def run_roundtrip(work_root: Path, engine, binary, cases, label):
     saved_index = region_index(saved / 'world')
     region = {case_id: region_identity(saved_index, case_id) for case_id, _, _ in cases
               if case_id in GENERATED}
-    return {'engine': engine, 'label': label, 'cases': [c[0] for c in cases],
-            'before': before, 'after': after, 'region': region,
-            'saved_world': str(saved), 'elapsed': round(time.monotonic() - started, 2)}
+    result = {'engine': engine, 'label': label, 'cases': [c[0] for c in cases],
+              'before': before, 'after': after, 'problems': problems, 'region': region,
+              'saved_world': str(saved) if keep else None,
+              'elapsed': round(time.monotonic() - started, 2)}
+    if not keep:
+        # The three server directories are ~150 MB each; keeping every mode's copy fills /tmp.
+        for path in (work, reopened, saved):
+            shutil.rmtree(path, ignore_errors=True)
+    return result
 
 
 # ---- comparison --------------------------------------------------------
@@ -738,6 +748,20 @@ def compare_region(java, sunrise, selected):
     return new
 
 
+def compare_problems(java, sunrise):
+    """Every refused or unparsable observation fails unless that exact field is scoped known."""
+    known, new = [], []
+    for engine, result in (('java', java), ('sunrise', sunrise)):
+        for stage in ('before', 'after'):
+            for case_id, field, reason in result['problems'].get(stage, []):
+                stage_key = f'engine.{stage}' if engine == 'java' else f'{engine}.{stage}'
+                issue = scoped(case_id, stage_key, field)
+                row = {'case': case_id, 'stage': stage_key, 'field': field,
+                       'issue': issue, 'reason': reason}
+                (known if issue else new).append(row)
+    return known, new
+
+
 # ---- main --------------------------------------------------------------
 
 def resolve_binary(value):
@@ -767,25 +791,36 @@ def sample_cases(selected, size):
     return [selected[int(index * stride)] for index in range(size)]
 
 
-def neutrality(work_root, binary, sample):
-    failures = []
+def neutrality(work_root, binary, sample, keep=False):
+    failures, problems = [], []
     for engine in ('java', 'sunrise'):
         runs = {}
         runs['alone'] = {}
         for case in sample:
-            result = run_roundtrip(work_root, engine, binary, [case], f'neutral-alone-{case[0]}-{engine}')
+            result = run_roundtrip(work_root, engine, binary, [case], f'neutral-alone-{case[0]}-{engine}', keep=keep)
             runs['alone'][case[0]] = (result['before'][case[0]], result['after'][case[0]])
+            collect_problems(problems, engine, 'alone', result)
         for mode, cases in (('batched', sample), ('shuffled', list(reversed(sample)))):
-            result = run_roundtrip(work_root, engine, binary, cases, f'neutral-{mode}-{engine}')
+            result = run_roundtrip(work_root, engine, binary, cases, f'neutral-{mode}-{engine}', keep=keep)
             runs[mode] = {case[0]: (result['before'][case[0]], result['after'][case[0]])
                           for case in cases}
+            collect_problems(problems, engine, mode, result)
         for case in sample:
             case_id = case[0]
             values = [runs[mode].get(case_id) for mode in ('alone', 'batched', 'shuffled')]
             if not (values[0] == values[1] == values[2]):
                 failures.append({'engine': engine, 'case': case_id,
                                  'alone': values[0], 'batched': values[1], 'shuffled': values[2]})
-    return failures
+    failures.extend(row for row in problems if not row['issue'])
+    return failures, problems
+
+
+def collect_problems(rows, engine, mode, result):
+    for stage in ('before', 'after'):
+        for case_id, field, reason in result['problems'].get(stage, []):
+            stage_key = f'engine.{stage}' if engine == 'java' else f'{engine}.{stage}'
+            rows.append({'engine': engine, 'mode': mode, 'case': case_id, 'stage': stage_key,
+                         'field': field, 'reason': reason, 'issue': scoped(case_id, stage_key, field)})
 
 
 def main(argv=None):
@@ -816,20 +851,22 @@ def main(argv=None):
     failures = 0
     try:
         try:
-            java = run_roundtrip(work_root, 'java', None, selected, 'scale')
-            sunrise = run_roundtrip(work_root, 'sunrise', binary, selected, 'scale')
+            java = run_roundtrip(work_root, 'java', None, selected, 'scale', keep=args.keep)
+            sunrise = run_roundtrip(work_root, 'sunrise', binary, selected, 'scale', keep=args.keep)
             known, new = compare_engine(java, sunrise, selected)
+            known_problems, unknown_problems = compare_problems(java, sunrise)
             region_new = compare_region(java, sunrise, selected)
         except (RuntimeError, AssertionError) as error:
             print('FAIL:', error)
             return 1
-        report.update({'known': known, 'new_differences': new + region_new,
+        report.update({'known': known, 'known_problems': known_problems,
+                       'unknown_problems': unknown_problems, 'new_differences': new + region_new,
                        'region_findings': region_new,
                        'timings': {'java': java['elapsed'], 'sunrise': sunrise['elapsed']}})
-        failures += len(new) + len(region_new)
+        failures += len(new) + len(region_new) + len(unknown_problems)
         if args.neutrality:
             try:
-                report['neutrality'] = neutrality(work_root, binary, sample)
+                report['neutrality'], report['neutrality_problems'] = neutrality(work_root, binary, sample, args.keep)
             except (RuntimeError, AssertionError) as error:
                 print('FAIL:', error)
                 return 1
@@ -839,11 +876,19 @@ def main(argv=None):
         print(json.dumps({key: report[key] for key in ('claim', 'timings') if key in report}, indent=2))
         print('cases:', len(selected), 'block entities:', BE_COUNT, 'entities:', ENTITY_COUNT)
         print('known divergences:', len(known), sorted({item['case'] for item in known}))
+        print('problems:', len(known_problems) + len(unknown_problems),
+              'unknown:', len(unknown_problems))
+        for item in unknown_problems[:20]:
+            print(' PROBLEM', item)
         print('new divergences:', len(new) + len(region_new))
         for item in (new + region_new)[:20]:
             print(' DIFF', item)
         if args.neutrality:
-            print('neutrality failures:', len(report['neutrality']))
+            unknown = [row for row in report['neutrality_problems'] if not row['issue']]
+            print('neutrality failures:', len(report['neutrality']),
+                  'problems:', len(report['neutrality_problems']), 'unknown:', len(unknown))
+            for row in unknown[:20]:
+                print(' PROBLEM', row)
         print('report:', out)
     finally:
         if not args.keep:

@@ -38,8 +38,8 @@ def main(case_id: str, argv=None):
     work = Path(tempfile.mkdtemp(prefix='anvil-repro-', dir=str(lab.LOCAL / 'wave2' / 'anvil')))
     try:
         try:
-            java = mega.run_roundtrip(work, 'java', None, [case], 'java')
-            sunrise = mega.run_roundtrip(work, 'sunrise', binary, [case], 'sunrise')
+            java = mega.run_roundtrip(work, 'java', None, [case], 'java', keep=args.keep)
+            sunrise = mega.run_roundtrip(work, 'sunrise', binary, [case], 'sunrise', keep=args.keep)
         except (RuntimeError, AssertionError) as error:
             print(f'run failed: {error}', file=sys.stderr)
             return 2

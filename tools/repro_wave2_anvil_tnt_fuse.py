@@ -32,7 +32,7 @@ def main(argv=None):
     work = Path(tempfile.mkdtemp(prefix='anvil-tnt-', dir=str(lab.LOCAL / 'wave2' / 'anvil')))
     try:
         try:
-            result = mega.run_roundtrip(work, 'sunrise', binary, [case], 'tnt')
+            result = mega.run_roundtrip(work, 'sunrise', binary, [case], 'tnt', keep=args.keep)
         except (RuntimeError, AssertionError) as error:
             print(f'run failed: {error}', file=sys.stderr)
             return 2
