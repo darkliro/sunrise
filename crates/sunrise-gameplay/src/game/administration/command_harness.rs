@@ -1333,7 +1333,7 @@ impl ServerGame<'_> {
                     out.push('\n');
                 }
                 "place_player" => {
-                    // A real server teleport, acked here; the bumped challenge makes the client's late ack stale.
+                    // A real server teleport; the counter bump and clear below make a late client ack stale, which prevents the kick.
                     let pos = std::array::from_fn(|i| op["pos"][i].as_f64().unwrap_or(0.0));
                     let yaw = op["yaw"].as_f64().unwrap_or(0.0) as f32;
                     let pitch = op["pitch"].as_f64().unwrap_or(0.0) as f32;
