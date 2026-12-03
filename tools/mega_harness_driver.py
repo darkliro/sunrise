@@ -27,9 +27,10 @@ for every plot chunk and the control chunk to be entity-ticking on both engines.
 Isolated-fixture contract (also in every turbo-report.json):
 
     shared      world seed, gametime base, scoreboard, random sequences
-    reset       gamerules, /time set 1000, weather, difficulty, entities are
-                reset before every cluster (unrecorded commands)
-    per plot    terrain, wall volume, owner position, forceload ticket
+    reset       gamerules, /time set 1000, weather, difficulty, owner gamemode
+                and position, entities are reset before every cluster
+                (unrecorded commands)
+    per plot    terrain, wall volume, forceload ticket
     rng         shared: a cluster that draws random ticks must carry its own
                 `sync_randoms` op, which the driver enforces
 
@@ -111,8 +112,9 @@ PREAMBLE_CHECKS = (
 
 ISOLATION_CONTRACT = {
     'shared': ['world_seed', 'gametime_base', 'scoreboard', 'random_sequences'],
-    'reset_before_each_cluster': ['gamerules', 'time', 'weather', 'difficulty', 'entities'],
-    'per_plot': ['terrain', 'walls', 'owner_position', 'forceload_ticket'],
+    'reset_before_each_cluster': ['gamerules', 'time', 'weather', 'difficulty',
+                                  'owner_gamemode', 'owner_position', 'entities'],
+    'per_plot': ['terrain', 'walls', 'forceload_ticket'],
     'rng': 'shared; a random-tick cluster carries its own sync_randoms op',
 }
 
@@ -489,14 +491,17 @@ def minimize_cluster(cluster, runner, signature, max_runs=24):
         reduced = ddmin(recorded, test)
     except _DdminBudget:
         return original, calls, False, False
-    minimized = _probe_ops(cluster, reduced)
+    reduced = _probe_ops(cluster, reduced)
     if calls >= max_runs:
-        return minimized, calls, False, False
+        # The budget ended before the emitted order could be verified; report
+        # the original script rather than an unverified reduction.
+        return original, calls, False, False
+    minimized = reduced
     calls += 1
     probe = dict(cluster)
     probe['ops'] = minimized
     verified = target <= runner(probe)
-    minimal = verified and len(reduced) < len(recorded)
+    minimal = verified and len(_recorded_ops({'ops': minimized})) < len(recorded)
     return minimized, calls, minimal, verified
 
 

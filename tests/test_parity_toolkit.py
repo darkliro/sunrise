@@ -232,6 +232,26 @@ class DdminTests(unittest.TestCase):
         self.assertFalse(verified)
         self.assertEqual(runs, 1)
 
+    def test_exact_budget_boundary_returns_the_original_script(self):
+        cluster = self.cluster()
+        signature = driver.failure_signature('messages', record('1'), record('2'))
+
+        def runner(probe):
+            return frozenset({tuple(signature)})
+
+        _, calls, minimal, verified = driver.minimize_cluster(
+            cluster, runner, [signature], max_runs=99)
+        self.assertTrue(minimal)
+        self.assertTrue(verified)
+        ddmin_calls = calls - 1  # the last call verified the emitted order
+        minimized, boundary_calls, minimal, verified = driver.minimize_cluster(
+            cluster, runner, [signature], max_runs=ddmin_calls)
+        self.assertEqual(boundary_calls, ddmin_calls)
+        self.assertEqual([op['label'] for op in minimized],
+                         ['summon', 'a', 'b', 'c', 'd'])
+        self.assertFalse(minimal)
+        self.assertFalse(verified)
+
     def test_repro_wrapper_carries_the_run_flags_and_lives_under_output(self):
         cluster = self.cluster()
         with tempfile.TemporaryDirectory() as tmp:
@@ -312,6 +332,15 @@ class PreambleTests(unittest.TestCase):
         self.assertTrue(any(str(label).startswith('reset-advance_time') for label in labels))
         position = next(op['cmd'] for op in ops if op.get('label') == 'reset-owner-position')
         self.assertTrue(position.startswith('/tp @s -8.5 201 8.5 '), position)
+
+    def test_isolation_contract_matches_reset_ops(self):
+        contract = driver.ISOLATION_CONTRACT
+        self.assertIn('owner_gamemode', contract['reset_before_each_cluster'])
+        self.assertIn('owner_position', contract['reset_before_each_cluster'])
+        self.assertNotIn('owner_position', contract['per_plot'])
+        labels = [op.get('label') for op in driver.reset_ops()]
+        self.assertIn('reset-gamemode', labels)
+        self.assertIn('reset-owner-position', labels)
 
     def test_random_tick_cluster_without_sync_randoms_is_refused(self):
         cluster = {'id': 'random_tick:wheat', 'plot': 0, 'kind': 'random_tick',
