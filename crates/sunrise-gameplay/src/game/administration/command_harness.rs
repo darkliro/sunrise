@@ -83,9 +83,8 @@ impl ServerGame<'_> {
         result
     }
 
-    /// The connected owner's authoritative block/crafting menu, without
-    /// client prediction. Only its own slots are counted (not the inventory).
-    fn harness_owner_menu(&mut self) -> Result<(u32, usize, i32)> {
+    /// The connected owner's authoritative block/crafting menu (conn, own slots, window, state id), without client prediction.
+    fn harness_owner_menu(&mut self) -> Result<(u32, usize, i32, i32)> {
         let owner = self
             .server
             .serving
@@ -101,19 +100,24 @@ impl ServerGame<'_> {
                 .find(|p| p.uuid == owner && p.placed)
                 .ok_or("menu state: owner is not connected")?;
             if let Some(menu) = &guest.menu {
-                return Ok((guest.conn, menu.size, menu.window));
+                return Ok((guest.conn, menu.size, menu.window, guest.menu_state));
             }
-            if let Some((window, _, menu, _)) = host
+            if let Some((window, state, menu, _)) = host
                 .menus
                 .get(&guest.conn)
                 .and_then(|p| p.crafting.table.as_ref())
             {
-                return Ok((guest.conn, menu.slot_count() - 36, *window));
+                return Ok((guest.conn, menu.slot_count() - 36, *window, *state));
             }
             if let Some(station) = host.menus.get(&guest.conn).and_then(|p| p.station.as_ref()) {
-                return Ok((guest.conn, station.menu.slot_count() - 36, station.window));
+                return Ok((
+                    guest.conn,
+                    station.menu.slot_count() - 36,
+                    station.window,
+                    station.state,
+                ));
             }
-            Ok((guest.conn, 0, 0))
+            Ok((guest.conn, 0, 0, guest.menu_state))
         })
     }
 
@@ -1317,14 +1321,70 @@ impl ServerGame<'_> {
                     }
                 }
                 "menu_state" => {
-                    let (_, own_slots, _) = self.harness_owner_menu()?;
+                    let (_, own_slots, window, state) = self.harness_owner_menu()?;
                     let record = json!({"cmd": format!("#menu_state {}", op["label"].as_str().unwrap_or("")),
-                        "messages": [], "results": [], "state": {"own_slots": own_slots}});
+                        "messages": [], "results": [], "state": {"own_slots": own_slots, "window": window,
+                        "state_id": state}});
                     out.push_str(&record.to_string());
                     out.push('\n');
                 }
+                "place_player" => {
+                    // A setup-only placement: no teleport packet, so the probe never waits for a client ack.
+                    let pos = std::array::from_fn(|i| op["pos"][i].as_f64().unwrap_or(0.0));
+                    let yaw = op["yaw"].as_f64().unwrap_or(0.0) as f32;
+                    let pitch = op["pitch"].as_f64().unwrap_or(0.0) as f32;
+                    let owner = self
+                        .server
+                        .serving
+                        .as_ref()
+                        .ok_or("command harness: no server")?
+                        .owner;
+                    self.in_owner_level(|g| -> Result<()> {
+                        let index = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|h| {
+                                h.hub
+                                    .guests
+                                    .iter()
+                                    .position(|guest| guest.uuid == owner && guest.placed)
+                            })
+                            .ok_or("place player: owner is not connected")?;
+                        if let Some(host) = g.server.lan.as_mut() {
+                            host.hub.guests.update(index, |guest| {
+                                guest.position = pos;
+                                guest.previous_position = pos;
+                                guest.first_good = pos;
+                                guest.last_reported = (pos, [yaw, pitch]);
+                                guest.awaiting_teleport = None;
+                                guest.position_this_tick = false;
+                                guest.moves.clear();
+                            });
+                        }
+                        if let Some(player) = g.player.as_mut() {
+                            player.position =
+                                sunrise_core::geometry::Vec3::new(pos[0], pos[1], pos[2]);
+                            player.yaw = yaw;
+                            player.pitch = pitch;
+                        }
+                        Ok(())
+                    })?;
+                }
+                "clear_teleport" => {
+                    // The real client confirms its own teleport; only the oracle's fake client needs the explicit ack.
+                }
+                "lock_state" => {
+                    let record = json!({"cmd": "#lock_state", "messages": [], "results": [],
+                        "state": {"locked": self.common.level.difficulty_locked}});
+                    out.push_str(&record.to_string());
+                    out.push('\n');
+                }
+                "lock" => {
+                    self.common.level.difficulty_locked = op["locked"].as_bool().unwrap_or(false);
+                }
                 "close_menu" => {
-                    let (conn, _, window) = self.harness_owner_menu()?;
+                    let (conn, _, window, _) = self.harness_owner_menu()?;
                     self.in_owner_level(|g| -> Result<()> {
                         g.lan_guest_packet(
                             conn,
@@ -1388,24 +1448,11 @@ impl ServerGame<'_> {
                     })?;
                 }
                 "packet_inject" => {
-                    // A fixed protocol payload decoded by the shared Serverbound
-                    // codec, then delivered through the connected owner's normal
-                    // LAN packet route. Probes after the op compare the state.
-                    let name = op["name"]
-                        .as_str()
-                        .ok_or("packet_inject: no name")?;
-                    let hex = op["payload_hex"].as_str().unwrap_or("");
-                    if hex.len() % 2 != 0 {
-                        return Err("packet_inject: odd payload_hex".into());
-                    }
-                    let payload: Vec<u8> = (0..hex.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-                        .collect::<std::result::Result<_, _>>()
-                        .map_err(|_| "packet_inject: bad payload_hex")?;
+                    // A fixed payload decoded with the connection's contextual reader and delivered through the LAN hub's real ingress.
+                    let name = op["name"].as_str().ok_or("packet_inject: no name")?;
+                    let mut payload = packet_payload(op["payload_hex"].as_str().unwrap_or(""))?;
                     use sunrise_protocol::ids::play::serverbound as ids;
-                    // The full inbound matrix passes the protocol id directly;
-                    // the eight named Wave-2 cases keep their names for old scripts.
+                    // The full inbound matrix passes the protocol id directly; the eight named Wave-2 cases keep their names.
                     let id = if let Some(id) = op["id"].as_i64() {
                         i32::try_from(id).map_err(|_| "packet_inject: id out of range")?
                     } else {
@@ -1418,15 +1465,23 @@ impl ServerGame<'_> {
                             "pick_item_from_block" => ids::PICK_ITEM_FROM_BLOCK,
                             "change_difficulty" => ids::CHANGE_DIFFICULTY,
                             "use_item_on" => ids::USE_ITEM_ON,
-                            other => return Err(format!("packet_inject: unknown name {other}").into()),
+                            other => {
+                                return Err(format!("packet_inject: unknown name {other}").into());
+                            }
                         }
                     };
                     let owner_id_prefix = op["owner_id_prefix"].as_bool().unwrap_or(false);
-                    // The Java oracle's player is op (permission level 4, creative).
-                    // `perm_level` runs the injection as that permission instead,
-                    // so a level-0 case is a survival player with no instabuild.
-                    // The owner is restored right after the handler returns, so
-                    // the probes that follow still run at the oracle's level.
+                    let target_uuid = op["entity_uuid"].as_array().and_then(|words| {
+                        let mut out = [0i32; 4];
+                        for (slot, word) in out.iter_mut().zip(words) {
+                            *slot = word.as_i64()? as i32;
+                        }
+                        Some(out)
+                    });
+                    let menu = op["window"].as_str() == Some("open");
+                    let state = op["state_id"].as_str() == Some("current");
+                    let teleport = op["teleport_id"].as_str() == Some("current");
+                    // The Java oracle is an op (permission 4, creative). `perm_level` demotes the owner for this one injection.
                     let perm_level = op["perm_level"]
                         .as_u64()
                         .map(|level| u8::try_from(level.min(4)).unwrap_or(4));
@@ -1436,8 +1491,9 @@ impl ServerGame<'_> {
                         .as_ref()
                         .ok_or("command harness: no server")?
                         .owner;
-                    let ok = self.in_owner_level(|g| -> Result<bool> {
-                        let (conn, entity_id, prior) = g
+                    let record = op["record"].as_bool() != Some(false);
+                    let outcome = self.in_owner_level(|g| -> Result<Value> {
+                        let (conn, owner_id, prior) = g
                             .server
                             .lan
                             .as_mut()
@@ -1447,12 +1503,6 @@ impl ServerGame<'_> {
                                     .guests
                                     .iter()
                                     .position(|guest| guest.uuid == owner && guest.placed)?;
-                                // The Java oracle's player is op; the LAN owner
-                                // must be at the same level so the
-                                // permission-gated handlers are reachable. A
-                                // `perm_level` case demotes it for this one
-                                // injection (level 0 => survival, no instabuild)
-                                // and restores what it was afterwards.
                                 let before = h.hub.guests.iter().nth(index)?;
                                 let prior = (before.permission, before.abilities.instabuild);
                                 h.hub.guests.update(index, |guest| {
@@ -1464,39 +1514,132 @@ impl ServerGame<'_> {
                                 Some((guest.conn, guest.entity_id, prior))
                             })
                             .ok_or("command harness: owner is not connected")?;
-                        let body = if owner_id_prefix {
+                        let restore = |g: &mut Self| {
+                            if let Some(host) = g.server.lan.as_mut() {
+                                host.hub.guests.update_connection(conn, |guest| {
+                                    guest.permission = prior.0;
+                                    guest.abilities.instabuild = prior.1;
+                                });
+                            }
+                        };
+                        let (window, state_id) = g.harness_owner_menu().map_or((0, 0), |m| (m.2, m.3));
+                        let target_id: u32 = match target_uuid {
+                            Some(words) => {
+                                let uuid = (u128::from(words[0] as u32) << 96)
+                                    | (u128::from(words[1] as u32) << 64)
+                                    | (u128::from(words[2] as u32) << 32)
+                                    | u128::from(words[3] as u32);
+                                match g.target_by_uuid(uuid).and_then(super::commands::target_id) {
+                                    Some(id) => id,
+                                    None => {
+                                        restore(g);
+                                        return Ok(json!({"decode": "error", "error": "packet_inject: target entity is not loaded"}));
+                                    }
+                                }
+                            }
+                            None => u32::try_from(owner_id)
+                                .map_err(|_| "packet_inject: owner id out of range")?,
+                        };
+                        if menu {
+                            packet_replace_varint(&mut payload, 0, window)?;
+                        }
+                        if state {
+                            packet_replace_varint(&mut payload, 1, state_id)?;
+                        }
+                        if teleport {
+                            let counter = g
+                                .server
+                                .lan
+                                .as_ref()
+                                .and_then(|host| host.hub.guest(conn))
+                                .map_or(0, |guest| guest.teleport_counter);
+                            packet_replace_varint(&mut payload, 0, counter)?;
+                        }
+                        let body = if owner_id_prefix || target_uuid.is_some() {
                             let mut w = sunrise_core::vanilla_bytes::Writer::new();
-                            w.varint(entity_id);
+                            w.varint(target_id as i32);
                             w.bytes(&payload);
                             w.data
                         } else {
                             payload.clone()
                         };
-                        let ok = match sunrise_protocol::packets::play::Serverbound::decode(id, &body)
-                        {
-                            Ok(packet) => {
-                                g.lan_guest_packet(conn, packet);
-                                true
-                            }
-                            Err(_) => false,
+                        let decoded = {
+                            let host = g.server.lan.as_ref().ok_or("command harness: no hub")?;
+                            let guest = host.hub.guest(conn).ok_or("command harness: owner is not connected")?;
+                            sunrise_protocol::packets::play::Serverbound::decode_reader(
+                                id,
+                                sunrise_protocol::buf::Reader::with_payload_codecs(
+                                    &body,
+                                    &guest.sender.payload_transport().local.codecs,
+                                )
+                                .with_names(&host.hub.sync.dynamic),
+                            )
                         };
-                        if perm_level.is_some()
-                            && let Some(host) = g.server.lan.as_mut()
-                            && let Some(index) =
-                                host.hub.guests.iter().position(|guest| guest.conn == conn)
-                        {
-                            host.hub.guests.update(index, |guest| {
-                                guest.permission = prior.0;
-                                guest.abilities.instabuild = prior.1;
-                            });
+                        let packet = match decoded {
+                            Ok(packet) => packet,
+                            Err(error) => {
+                                restore(g);
+                                return Ok(json!({"decode": "error", "error": error.to_string()}));
+                            }
+                        };
+                        if op["decode_only"].as_bool() == Some(true) {
+                            restore(g);
+                            return Ok(json!({"decode": "ok", "delivered": "decoder-only"}));
                         }
-                        Ok(ok)
+                        // The connection thread drops a negative block-change sequence before any handler runs.
+                        if let sunrise_protocol::packets::play::Serverbound::UseItem(p) = &packet
+                            && p.sequence < 0
+                        {
+                            restore(g);
+                            return Ok(json!({"decode": "ok", "skipped": "negative sequence"}));
+                        }
+                        if let sunrise_protocol::packets::play::Serverbound::UseItemOn(p) = &packet
+                            && p.sequence < 0
+                        {
+                            restore(g);
+                            return Ok(json!({"decode": "ok", "skipped": "negative sequence"}));
+                        }
+                        let queued = g.server.lan.as_mut().is_some_and(|host| {
+                            host.hub
+                                .guests
+                                .inbox_mut(
+                                    host.hub
+                                        .guests
+                                        .iter()
+                                        .position(|guest| guest.conn == conn)
+                                        .unwrap_or(usize::MAX),
+                                )
+                                .is_some_and(|inbox| {
+                                    inbox.push_back(sunrise_sim::lan::guest::InboxItem::Packet(packet, None));
+                                    true
+                                })
+                        });
+                        if !queued {
+                            restore(g);
+                            return Ok(json!({"decode": "ok", "delivered": "none", "error": "owner inbox is gone"}));
+                        }
+                        // One real LAN pass: poll, the hub's move/input/flight/settings/chunk-ack/ping handling, then the game handlers.
+                        g.server.level_pass.packets_drained = false;
+                        g.tick_lan_packets();
+                        let (kicked, left) = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|host| host.hub.guest(conn))
+                            .map_or((true, "left".to_owned()), |guest| {
+                                (!guest.play_connection_open(), guest.left_reason.clone())
+                            });
+                        restore(g);
+                        Ok(json!({"decode": "ok", "delivered": "hub", "kicked": kicked, "left": left}))
                     })?;
-                    out.push_str(
-                        &json!({"cmd":format!("#packet_inject {name}"),"messages":[],"results":[[ok,0]]})
-                            .to_string(),
-                    );
-                    out.push('\n');
+                    if record {
+                        let ok = outcome["decode"] == "ok";
+                        out.push_str(
+                            &json!({"cmd":format!("#packet_inject {name}"),"messages":[],"results":[[ok,0]],"packet":outcome})
+                                .to_string(),
+                        );
+                        out.push('\n');
+                    }
                 }
                 "crafter_tick" => {
                     let [x, y, z] =
@@ -1644,3 +1787,48 @@ use sunrise_gameplay_common::game::GameGameExt1 as _;
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
 
 use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
+
+/// ASCII byte pairs; odd length, non-ASCII or a non-hex pair is an error, never a panic.
+fn packet_payload(hex: &str) -> Result<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return Err("packet_inject: odd payload_hex".into());
+    }
+    let mut payload = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        if !pair.iter().all(u8::is_ascii_hexdigit) {
+            return Err("packet_inject: bad payload_hex".into());
+        }
+        let pair = std::str::from_utf8(pair).map_err(|_| "packet_inject: bad payload_hex")?;
+        payload.push(u8::from_str_radix(pair, 16).map_err(|_| "packet_inject: bad payload_hex")?);
+    }
+    Ok(payload)
+}
+
+/// Replace the nth VarInt in a payload, keeping the bytes around it.
+fn packet_replace_varint(payload: &mut Vec<u8>, nth: usize, value: i32) -> Result<()> {
+    let mut offset = 0;
+    for index in 0..=nth {
+        let start = offset;
+        let mut shift = 0;
+        loop {
+            let byte = *payload
+                .get(offset)
+                .ok_or("packet_inject: payload has no varint to replace")?;
+            offset += 1;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            if shift > 28 {
+                return Err("packet_inject: malformed varint".into());
+            }
+        }
+        if index == nth {
+            let mut w = sunrise_core::vanilla_bytes::Writer::new();
+            w.varint(value);
+            payload.splice(start..offset, w.data);
+            return Ok(());
+        }
+    }
+    Err("packet_inject: payload has no varint to replace".into())
+}
