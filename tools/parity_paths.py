@@ -32,6 +32,7 @@ def _git_toplevel(start: Path):
 
 
 def resolve_root(explicit=None, start=None) -> Path:
+    """Explicit root, then ``SUNRISE_ROOT``, then the git top-level, then the working directory."""
     if explicit:
         return Path(explicit).expanduser().resolve()
     env = os.environ.get("SUNRISE_ROOT")
@@ -83,12 +84,20 @@ def cargo_target(root=None) -> Path:
     return resolve_root(root) / "target"
 
 
-def binary(root=None) -> Path:
+def _env_binary():
     env = os.environ.get("TURBO_BINARY")
+    return Path(env).expanduser().resolve() if env else None
+
+
+def binary(root=None) -> Path:
+    env = _env_binary()
     if env:
-        return Path(env).expanduser().resolve()
-    target = cargo_target(root)
-    return lab.binary(target / "fast", "sunrise-client").resolve()
+        return env
+    return _default_binary(root)
+
+
+def _default_binary(root=None) -> Path:
+    return lab.binary(cargo_target(root) / "fast", "sunrise-client").resolve()
 
 
 def git_head(root=None):
@@ -119,10 +128,12 @@ def cached_digest(path) -> str:
     return _DIGESTS[key]
 
 
-def provenance(root=None) -> dict:
+def provenance(root=None, binary=None) -> dict:
     """Bind source checkout, prepared resources and binary to one root."""
     base = resolve_root(root)
-    candidate = binary(base)
+    default = _default_binary(base)
+    explicit = Path(binary).expanduser().resolve() if binary is not None else _env_binary()
+    candidate = explicit or default
     return {
         "root": str(base),
         "git_head": git_head(base),
@@ -131,5 +142,5 @@ def provenance(root=None) -> dict:
         "binary": str(candidate),
         "binary_present": candidate.is_file(),
         "binary_sha256": cached_digest(candidate) if candidate.is_file() else None,
-        "binary_override": bool(os.environ.get("TURBO_BINARY")),
+        "binary_override": candidate != default,
     }

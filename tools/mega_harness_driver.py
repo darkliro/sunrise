@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Spatial mega-harness driver: many parity clusters in one JVM and Sunrise boot, each on its own plot."""
+"""Spatial mega-harness driver: many parity clusters in one JVM and Sunrise boot, each on its own plot; root precedence is --root, SUNRISE_ROOT, git top-level, cwd, and every run is one data-backed case under one process-tree supervisor and one parity- scratch directory."""
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import json
 import os
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+import random
 import re
 import shutil
 import sys
@@ -15,14 +19,20 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools import parity_paths, process_tree  # noqa: E402
+from tools import file_lock, parity_case_executor, parity_paths, process_tree  # noqa: E402
 
+SCHEMA = 3
 SPACING = 16
 PLOT_Y = 200
 PLOT_SIZE = 16
 MAX_FORCELOAD_CHUNKS = 256
+MAX_BATCH_TICKS = 20
+MAX_BATCH_TICK_TOTAL = 40
 CONTROL_PLOT = -1
 PREAMBLE_GROUP = '__preamble__'
+BATCHABLE = 'batchable'
+UNRESTRICTED = 'unrestricted'
+ISOLATION_CLASSES = (BATCHABLE, UNRESTRICTED)
 QUARANTINE = ROOT / 'tools' / 'quarantine.json'
 RECHECK_REPORT = ROOT / '.local' / 'turbo' / 'quarantine-recheck.json'
 LAST_RUN = ROOT / '.local' / 'turbo' / 'turbo-last.json'
@@ -50,6 +60,13 @@ RANDOM_DRAW_OPS = frozenset({'random_tick', 'tick'})
 
 RESERVED_GROUP_IDS = frozenset({'setup', '__preamble__'})
 
+# Commands that write global state and therefore keep a fixture out of a shared batch.
+GLOBAL_WRITE = re.compile(
+    r'^/(?:gamerule|time|weather|difficulty|worldborder|forceload|tick|kill|gamemode|'
+    r'scoreboard|defaultgamemode|setworldspawn|spawnpoint)\b')
+WRITE_COMMAND = re.compile(r'^/(?:fill|setblock|clone|place|summon|tp|teleport)\b')
+COORDINATE = re.compile(r'^[-+]?(?:\d+(?:\.\d*)?|\.\d+)$')
+
 PREAMBLE_CHECKS = (
     # (command, label, expected result or None) recorded after the unrecorded setting.
     ('/gamerule spawn_mobs', 'check-spawn_mobs', 0),
@@ -59,8 +76,8 @@ PREAMBLE_CHECKS = (
     ('/gamerule advance_weather', 'check-advance-weather', 0),
     ('/gamerule spawn_wandering_traders', 'check-spawn_wandering_traders', 0),
     ('/gamerule spawn_patrols', 'check-spawn-patrols', 0),
-    ('/gamerule spawn_phantoms', 'check-spawn-phantoms', 0),
-    ('/gamerule spawn_wardens', 'check-spawn-wardens', 0),
+    ('/gamerule spawn_phantoms', 'check-spawn_phantoms', 0),
+    ('/gamerule spawn_wardens', 'check-spawn_wardens', 0),
     ('/gamerule show_advancement_messages', 'check-show-advancement-messages', 0),
     ('/gamerule random_tick_speed', 'check-random_tick_speed', 0),
     ('/gamerule fire_spread_radius_around_player', 'check-fire-spread-radius', 0),
@@ -71,12 +88,15 @@ PREAMBLE_CHECKS = (
 )
 
 ISOLATION_CONTRACT = {
+    'batchable': ['plot-relative writes inside the 16x16 plot', 'no global writes',
+                  'its own sync_randoms before any draw', 'bounded tick effects',
+                  'declared postconditions present at use'],
     'shared': ['world_seed', 'gametime_base', 'random_sequences'],
     'reset_before_each_cluster': ['gamerules', 'time', 'weather', 'difficulty',
                                   'scoreboard', 'worldborder', 'tick_state',
                                   'owner_gamemode', 'owner_position', 'entities'],
     'per_plot': ['terrain', 'walls', 'forceload_ticket'],
-    'rng': 'shared; random_tick is not admitted until the runner and oracles execute it',
+    'rng': 'batchable cases seed their own randoms; unrestricted cases get a fresh world',
 }
 
 RUNNERS = {}
@@ -148,6 +168,12 @@ def quarantine_ids(path=None):
 
 def plot_origin(index: int):
     return index * SPACING, PLOT_Y, 0
+
+
+def plot_bounds(index: int):
+    """Absolute box a batchable case may write inside: floor through air, one 16x16 chunk."""
+    x, y, z = plot_origin(index)
+    return (x, y - 1, z, x + PLOT_SIZE - 1, y + 4, z + PLOT_SIZE - 1)
 
 
 def cmd_ops(text, label, record=True, expect_result=None):
@@ -295,16 +321,311 @@ def _slug(text):
     return re.sub(r'[^a-zA-Z0-9_.-]+', '_', text).strip('_')[:120]
 
 
-def _label_map(cluster):
-    out = []
-    for op in cluster['ops']:
-        if not _recorded(op):
+def _label(op):
+    if op['op'] in ('tick', 'random_tick'):
+        return f'#{op["op"]}'
+    return op.get('label') or op.get('cmd') or f'#{op["op"]}'
+
+
+def _label_map(case):
+    return [_label(op) for op in case['ops'] if _recorded(op)]
+
+
+def assign_op_ids(case_id, ops):
+    """Stable `<case>/<label>` ids, with `#n` only when a label repeats in the full case."""
+    counts = {}
+    ids = []
+    for op in ops:
+        base = str(_label(op))
+        seen = counts.get(base, 0) + 1
+        counts[base] = seen
+        ids.append(f'{case_id}/{base}' if seen == 1 else f'{case_id}/{base}#{seen}')
+    return ids
+
+
+def _wire_op(op):
+    return {key: value for key, value in op.items() if not key.startswith('__')}
+
+
+def wire_ops(ops):
+    return [_wire_op(op) for op in ops]
+
+
+def wire_groups(groups):
+    return [[name, wire_ops(ops)] for name, ops in groups]
+
+
+def public_case(case):
+    """A case as data: ops without internal ids plus the explicit stable id list."""
+    return {'id': case['id'], 'label': case.get('label'), 'kind': case.get('kind'),
+            'plot': case['plot'], 'isolation': case['isolation'],
+            'postconditions': list(case.get('postconditions') or ()),
+            'ops': wire_ops(case['ops']), 'op_ids': list(case['op_ids'])}
+
+
+def prepare_case(cluster):
+    """Attach one stable id per recorded op and classify the case's isolation."""
+    cid = cluster.get('id')
+    if not isinstance(cid, str) or not cid:
+        raise SystemExit(f'mega-harness: cluster without a string id: {cluster!r}')
+    ops = [dict(op) for op in cluster.get('ops') or ()]
+    positions = [index for index, op in enumerate(ops) if _recorded(op)]
+    provided = cluster.get('op_ids')
+    if provided is not None:
+        if not isinstance(provided, list) or len(provided) != len(positions):
+            raise SystemExit(f'mega-harness: {cid} carries {len(provided) if isinstance(provided, list) else 0} '
+                             f'op ids for {len(positions)} recorded ops')
+        ids = [str(value) for value in provided]
+    else:
+        ids = assign_op_ids(cid, [ops[index] for index in positions])
+    for position, op_id in zip(positions, ids):
+        ops[position]['__id'] = op_id
+    case = dict(cluster)
+    case['ops'] = ops
+    case['op_ids'] = ids
+    case['isolation'] = classify_case(case)
+    return case
+
+
+def _recorded_ops(case):
+    return [op for op in case['ops'] if _recorded(op)]
+
+
+def subgroup(case, subset):
+    """A case with only `subset`'s recorded ops kept; ids stay attached to their own op."""
+    kept = {id(op) for op in subset}
+    ops = [op for op in case['ops'] if not _recorded(op) or id(op) in kept]
+    reduced = dict(case)
+    reduced['ops'] = ops
+    reduced['op_ids'] = [op['__id'] for op in ops if _recorded(op)]
+    return reduced
+
+
+def _command_coordinates(command):
+    """Absolute coordinate triples a write command names, as (x, y, z) tuples."""
+    tokens = command.split()
+    if not tokens:
+        return []
+    name = tokens[0].lstrip('/')
+    triples = []
+    if name in ('fill', 'setblock', 'clone'):
+        count = {'fill': 2, 'setblock': 1, 'clone': 3}[name]
+        for start in range(1, 1 + count * 3, 3):
+            if len(tokens) > start + 2:
+                triples.append(tuple(tokens[start:start + 3]))
+    elif name in ('place',):
+        start = 3 if len(tokens) > 3 and tokens[1] == 'block' else 1
+        if len(tokens) > start + 2:
+            triples.append(tuple(tokens[start:start + 3]))
+    elif name in ('tp', 'teleport'):
+        start = 2
+        if len(tokens) > start + 2:
+            triples.append(tuple(tokens[start:start + 3]))
+    elif name == 'summon':
+        start = 2
+        if len(tokens) > start + 2:
+            triples.append(tuple(tokens[start:start + 3]))
+    elif name == 'execute':
+        if 'block' in tokens:
+            start = tokens.index('block') + 1
+            if len(tokens) > start + 2:
+                triples.append(tuple(tokens[start:start + 3]))
+    return triples
+
+
+def _coordinate_problem(command, bounds):
+    left, bottom, back, right, top, front = bounds
+    for triple in _command_coordinates(command):
+        for axis, value in zip(('x', 'y', 'z'), triple):
+            if not COORDINATE.fullmatch(value):
+                return f'{axis} coordinate {value!r} is relative or malformed'
+        x, y, z = (float(value) for value in triple)
+        if not (left <= x <= right and bottom <= y <= top and back <= z <= front):
+            return f'write ({triple[0]}, {triple[1]}, {triple[2]}) leaves the plot {bounds}'
+    return None
+
+
+def check_isolation(case):
+    """Reject random_tick and a seed placed after a draw; the runner executes neither yet."""
+    cid = case.get('id')
+    ops = case.get('ops') or []
+    if case.get('kind') == 'random_tick' or any(op.get('op') == 'random_tick' for op in ops):
+        raise SystemExit(f'mega-harness: {cid} uses random_tick, which the standalone runner '
+                         'and oracles do not execute yet')
+    seeds = [index for index, op in enumerate(ops) if op.get('op') == 'sync_randoms']
+    if seeds:
+        for index, op in enumerate(ops[:seeds[0]]):
+            if op.get('op') in RANDOM_DRAW_OPS:
+                raise SystemExit(f'mega-harness: {cid} seeds randoms at op {seeds[0]} after a '
+                                 f'{op["op"]} draw at op {index}; the draw stays unseeded')
+
+
+def batchable_problems(case):
+    """Reasons a case cannot share a batch; an empty list means it is plot-relative and bounded."""
+    problems = []
+    cid = case.get('id')
+    ops = case.get('ops') or []
+    try:
+        check_isolation(case)
+    except SystemExit as error:
+        problems.append(str(error))
+    ticks = 0
+    seeded = False
+    for index, op in enumerate(ops):
+        if op.get('op') == 'sync_randoms':
+            seeded = True
+        if op.get('op') in RANDOM_DRAW_OPS and not seeded:
+            problems.append(f'{cid} draws randoms at op {index} before its own sync_randoms')
+        if op.get('op') == 'tick':
+            count = int(op.get('n', 1))
+            ticks += count
+            if count > MAX_BATCH_TICKS:
+                problems.append(f'{cid} ticks {count} > {MAX_BATCH_TICKS} in one op')
+        if op.get('op') != 'cmd':
             continue
-        if op['op'] in ('tick', 'random_tick'):
-            out.append(f'#{op["op"]}')
+        command = str(op.get('cmd', ''))
+        if GLOBAL_WRITE.match(command):
+            problems.append(f'{cid} writes global state: {command}')
+            continue
+        if WRITE_COMMAND.match(command):
+            problem = _coordinate_problem(command, plot_bounds(case.get('plot', 0)))
+            if problem:
+                problems.append(f'{cid}: {problem}: {command}')
+    if ticks > MAX_BATCH_TICK_TOTAL:
+        problems.append(f'{cid} ticks {ticks} > {MAX_BATCH_TICK_TOTAL} in total')
+    postconditions = case.get('postconditions') or ()
+    if postconditions:
+        recorded = {str(_label(op)): op for op in ops if _recorded(op)}
+        for item in postconditions:
+            label = item.get('label') if isinstance(item, dict) else item
+            op = recorded.get(str(label))
+            if op is None:
+                problems.append(f'{cid} declares missing postcondition {label!r}')
+            elif not any(key in op for key in ('expect_result', 'expect_values', 'expect_state')):
+                problems.append(f'{cid} postcondition {label!r} has no expected value')
+    return problems
+
+
+def classify_case(case):
+    """`batchable` only when validated; a case claiming it and failing is refused."""
+    claimed = case.get('isolation')
+    if claimed is not None and claimed not in ISOLATION_CLASSES:
+        raise SystemExit(f'mega-harness: {case.get("id")} has unknown isolation class {claimed!r}')
+    if claimed == UNRESTRICTED:
+        return UNRESTRICTED
+    problems = batchable_problems(case)
+    if problems:
+        if claimed == BATCHABLE:
+            raise SystemExit(f'mega-harness: {case.get("id")} claims batchable but fails '
+                             f'validation: {problems[0]}')
+        return UNRESTRICTED
+    return BATCHABLE
+
+
+def validate_matrix(clusters):
+    """Every selected case is uniquely named, carries a recorded witness and has a valid class."""
+    seen_plots, seen_ids, prepared = {}, set(), []
+    for cluster in clusters:
+        case = prepare_case(cluster)
+        cid = case['id']
+        if cid in RESERVED_GROUP_IDS:
+            raise SystemExit(f'mega-harness: group id {cid!r} is reserved by the driver')
+        if cid in seen_ids:
+            raise SystemExit(f'mega-harness: duplicate group id {cid!r}')
+        seen_ids.add(cid)
+        if not isinstance(case.get('plot'), int) or case['plot'] < 0:
+            raise SystemExit(f'mega-harness: {cid} has no non-negative integer plot')
+        if case['isolation'] == BATCHABLE:
+            if case['plot'] in seen_plots:
+                raise SystemExit(f'mega-harness: plots collide: {seen_plots[case["plot"]]} and '
+                                 f'{cid} both use plot {case["plot"]}')
+            seen_plots[case['plot']] = cid
+        if not _recorded_ops(case):
+            raise SystemExit(f'mega-harness: {cid} has no recorded op; an empty case cannot '
+                             'witness a verdict')
+        prepared.append(case)
+    return prepared
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# One comparator projection and one failure predicate, shared by every phase.
+# ---------------------------------------------------------------------------------------------------------------------
+
+PROJECTION_FIELDS = ('cmd', 'messages', 'components', 'results', 'state')
+
+
+def comparator_projection(record):
+    """The fields every phase compares: command, feedback, components, results and state."""
+    return {field: record.get(field) for field in PROJECTION_FIELDS}
+
+
+def _json_exact(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def compare_projection(vanilla, rust, op=None, module=None):
+    """The one comparator: a mismatch kind or None, typed where the runner is not."""
+    module = module or runner_module()
+    left, right = comparator_projection(vanilla), comparator_projection(rust)
+    comparison = (op or {}).get('comparison')
+    kind = module.compare(left, right, comparison)
+    if kind is None and comparison is None:
+        # The runner's /debug stop exemption only covers results; components and state stay exact.
+        ignore = ('results',) if str(left.get('cmd', '')).startswith('/debug stop') else ()
+        for field in ('components', 'results', 'state'):
+            if field not in ignore and _json_exact(left.get(field)) != _json_exact(right.get(field)):
+                return field
+    return kind
+
+
+def failure_signature(kind, vanilla, rust, module=None, op_id=None):
+    """The same-failure key: stable op id, kind, command and both engines' strict feedback."""
+    module = module or runner_module()
+    extras = json.dumps([vanilla.get('components'), vanilla.get('results'), vanilla.get('state')],
+                        sort_keys=True)
+    other = json.dumps([rust.get('components'), rust.get('results'), rust.get('state')],
+                       sort_keys=True)
+    return [str(op_id or ''), kind, str(vanilla.get('cmd', '')), module.masked(vanilla),
+            module.masked(rust), extras, other]
+
+
+def strict_mismatches(vanilla, rust, ops, module=None):
+    """Every position where the runner's strict contract differs, with a stable signature."""
+    if len(vanilla) != len(rust):
+        raise ValueError(f'record count differs: vanilla {len(vanilla)} rust {len(rust)}')
+    module = module or runner_module()
+    rows = []
+    for position, (left, right) in enumerate(zip(vanilla, rust)):
+        op = ops[position] if position < len(ops) else {}
+        if left.get('cmd') != right.get('cmd'):
+            kind = 'command'
         else:
-            out.append(op.get('label') or op.get('cmd') or f'#{op["op"]}')
-    return out
+            kind = compare_projection(left, right, op, module)
+        if kind:
+            op_id = (op or {}).get('__id')
+            rows.append({
+                'position': position,
+                'op_id': op_id,
+                'kind': kind,
+                'signature': failure_signature(kind, left, right, module, op_id),
+                'vanilla': left,
+                'rust': right,
+            })
+    return rows
+
+
+def diff_fields(vanilla, rust, limit=60):
+    """Concise one-line-per-field diagnostic diff (canonical view)."""
+    left = dict(_flatten(canonical(vanilla)))
+    right = dict(_flatten(canonical(rust)))
+    rows = []
+    for path in sorted(set(left) | set(right)):
+        if left.get(path) != right.get(path):
+            rows.append(f'{path}: vanilla={_short(left.get(path))} rust={_short(right.get(path))}')
+            if len(rows) >= limit:
+                rows.append(f'... {len(set(left) | set(right)) - limit} more differing field(s)')
+                break
+    return rows
 
 
 _TYPED_NUMBER = re.compile(r'^(-?(?:\d+(?:\.\d*)?|\.\d+))(?:[bBsSlLfFdD])$')
@@ -368,164 +689,80 @@ def _short(value, limit=100):
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
-def diff_fields(vanilla, rust, limit=60):
-    """Concise one-line-per-field diagnostic diff (canonical view)."""
-    left = dict(_flatten(canonical(vanilla)))
-    right = dict(_flatten(canonical(rust)))
-    rows = []
-    for path in sorted(set(left) | set(right)):
-        if left.get(path) != right.get(path):
-            rows.append(f'{path}: vanilla={_short(left.get(path))} rust={_short(right.get(path))}')
-            if len(rows) >= limit:
-                rows.append(f'... {len(set(left) | set(right)) - limit} more differing field(s)')
-                break
-    return rows
+# ---------------------------------------------------------------------------------------------------------------------
+# One typed result, consumed by baseline, ddmin, final verification and quarantine recheck.
+# ---------------------------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Observation:
+    op_id: str
+    vanilla: dict
+    rust: dict
+    kind: str | None = None
 
 
-def _recorded_ops(cluster):
-    return [op for op in cluster['ops'] if _recorded(op)]
+@dataclass
+class CaseResult:
+    case: str
+    isolation: str
+    op_ids: tuple[str, ...]
+    observations: tuple[Observation, ...]
+    mismatches: tuple[dict, ...]
+    setup_mismatches: tuple[dict, ...]
+    setup_clean: bool
+    witness: dict = field(default_factory=dict)
+    exit_code: int | None = None
+    error: str | None = None
+
+    @property
+    def signatures(self):
+        return frozenset(tuple(row['signature']) for row in self.mismatches)
+
+    def as_dict(self, case=None):
+        labels = {}
+        if case is not None:
+            labels = {op['__id']: _label(op) for op in _recorded_ops(case)}
+        return {
+            'cluster': self.case,
+            'isolation': self.isolation,
+            'op_ids': list(self.op_ids),
+            'observations': [{'op_id': item.op_id, 'label': labels.get(item.op_id),
+                              'kind': item.kind, 'vanilla': item.vanilla, 'rust': item.rust}
+                             for item in self.observations],
+            'records': len(self.observations),
+            'mismatches': [{'label': labels.get(row.get('op_id')), 'op_id': row.get('op_id'),
+                            'kind': row['kind'], 'signature': row['signature'],
+                            'vanilla': row['vanilla'], 'rust': row['rust'],
+                            'diff': diff_fields(row['vanilla'], row['rust'])}
+                           for row in self.mismatches],
+            'signatures': [list(signature) for signature in sorted(self.signatures)],
+            'setup_clean': self.setup_clean,
+            'setup_mismatches': len(self.setup_mismatches),
+            'witness': self.witness,
+            'exit': self.exit_code,
+            'error': self.error,
+        }
 
 
-def failure_signature(kind, vanilla, rust, module=None):
-    """The same-failure key: kind, command and both engines' strict-visible feedback."""
-    module = module or runner_module()
-    extras = json.dumps([vanilla.get('components'), vanilla.get('results'), vanilla.get('state')],
-                        sort_keys=True)
-    other = json.dumps([rust.get('components'), rust.get('results'), rust.get('state')],
-                       sort_keys=True)
-    return [kind, str(vanilla.get('cmd', '')), module.masked(vanilla), module.masked(rust),
-            extras, other]
+def case_failed(result):
+    """The one failure predicate: an error, a case mismatch or an unclean shared setup."""
+    return bool(result.error or result.mismatches or result.setup_mismatches or not result.setup_clean)
 
 
-def _json_exact(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+def build_case_result(case, observations, mismatches, setup_mismatches, setup_clean, exit_code):
+    labels = _label_map(case)
+    witness = verify_non_noop(case, labels, [item.vanilla for item in observations])
+    return CaseResult(
+        case=case['id'], isolation=case['isolation'], op_ids=tuple(case['op_ids']),
+        observations=tuple(observations), mismatches=tuple(mismatches),
+        setup_mismatches=tuple(setup_mismatches), setup_clean=setup_clean,
+        witness=witness, exit_code=exit_code)
 
 
-def typed_mismatch(vanilla, rust, ignore=()):
-    """Type-exact JSON fields: ``false``/``0`` and ``1``/``1.0`` are different."""
-    for field in ('components', 'results', 'state'):
-        if field not in ignore and _json_exact(vanilla.get(field)) != _json_exact(rust.get(field)):
-            return field
-    return None
-
-
-def strict_mismatches(vanilla, rust, recorded_ops, module=None):
-    """Every position where the runner's strict contract differs, with signature."""
-    if len(vanilla) != len(rust):
-        raise ValueError(f'record count differs: vanilla {len(vanilla)} rust {len(rust)}')
-    module = module or runner_module()
-    rows = []
-    for position, (left, right) in enumerate(zip(vanilla, rust)):
-        if left.get('cmd') != right.get('cmd'):
-            kind = 'command'
-        else:
-            comparison = (recorded_ops[position] or {}).get('comparison')
-            kind = module.compare(left, right, comparison)
-            if kind is None and comparison is None:
-                # The runner's /debug stop exemption only covers results; components and state stay exact.
-                ignore = ('results',) if str(left.get('cmd', '')).startswith('/debug stop') else ()
-                kind = typed_mismatch(left, right, ignore)
-        if kind:
-            rows.append({
-                'position': position,
-                'kind': kind,
-                'signature': failure_signature(kind, left, right, module),
-                'vanilla': left,
-                'rust': right,
-            })
-    return rows
-
-
-class _DdminBudget(Exception):
-    pass
-
-
-def ddmin(items, test):
-    """Zeller's delta debugger: return a 1-minimal subsequence that still fails `test`."""
-    items = list(items)
-    if not items:
-        return items
-    n = 2
-    while len(items) >= 2:
-        chunks = [items[i::n] for i in range(n) if items[i::n]]
-        reduced = False
-        for chunk in chunks:
-            if len(chunk) < len(items) and test(chunk):
-                items = chunk
-                n = max(2, n - 1)
-                reduced = True
-                break
-        if not reduced:
-            if n >= len(items):
-                break
-            n = min(len(items), n * 2)
-    changed = True
-    while changed and len(items) > 1:
-        changed = False
-        for index in range(len(items)):
-            candidate = items[:index] + items[index + 1:]
-            if test(candidate):
-                items = candidate
-                changed = True
-                break
-    return items
-
-
-def _probe_ops(cluster, subset):
-    """Original-order subsequence: unrecorded dependencies stay where they are."""
-    original = cluster['ops']
-    kept = {id(op) for op in subset}
-    return [op for op in original if not _recorded(op) or id(op) in kept]
-
-
-def minimize_cluster(cluster, runner, signature, max_runs=24):
-    """Shrink to a verified original-order subsequence that reproduces `signature`; never a budget hit."""
-    original = list(cluster['ops'])
-    recorded = _recorded_ops(cluster)
-    if len(recorded) < 2 or not signature:
-        return original, 0, False, False
-    target = frozenset(tuple(item) for item in signature)
-    calls = 0
-
-    def reproduces(ops):
-        nonlocal calls
-        if calls >= max_runs:
-            raise _DdminBudget
-        calls += 1
-        probe = dict(cluster)
-        probe['ops'] = original if ops is None else ops
-        try:
-            return target <= runner(probe)
-        except SystemExit:
-            return False
-
-    # The full case must reproduce standalone first; otherwise no reduction is evidence.
-    try:
-        if not reproduces(None):
-            return original, calls, False, False
-    except _DdminBudget:
-        return original, calls, False, False
-
-    def test(subset):
-        return reproduces(_probe_ops(cluster, subset))
-
-    try:
-        reduced = ddmin(recorded, test)
-    except _DdminBudget:
-        return original, calls, False, False
-    minimized = _probe_ops(cluster, reduced)
-    try:
-        verified = reproduces(minimized)
-    except _DdminBudget:
-        return original, calls, False, False
-    minimal = verified and len(_recorded_ops({'ops': minimized})) < len(recorded)
-    return minimized, calls, minimal, verified
-
-
-def verify_non_noop(cluster, labels, records):
+def verify_non_noop(case, labels, records):
     """Flag a tick plot whose records show no observable state movement."""
-    ops = cluster.get('ops') or []
-    kind = cluster.get('kind')
+    ops = case.get('ops') or []
+    kind = case.get('kind')
     advances = kind in ('random_tick', 'ai_tick') or any(op['op'] == 'tick' for op in ops)
     if not advances:
         return {'suspect': False, 'changed': [], 'advances': False,
@@ -570,82 +807,9 @@ def verify_non_noop(cluster, labels, records):
             'reason': 'ticking plot has no before/after assertions'}
 
 
-def check_isolation(cluster):
-    """Reject unsupported random_tick and a seed placed after a random draw."""
-    cid = cluster.get('id')
-    ops = cluster.get('ops') or []
-    if cluster.get('kind') == 'random_tick' or any(op.get('op') == 'random_tick' for op in ops):
-        raise SystemExit(f'mega-harness: {cid} uses random_tick, which the standalone runner '
-                         'and oracles do not execute yet')
-    seeds = [index for index, op in enumerate(ops) if op.get('op') == 'sync_randoms']
-    if seeds:
-        for index, op in enumerate(ops[:seeds[0]]):
-            if op.get('op') in RANDOM_DRAW_OPS:
-                raise SystemExit(f'mega-harness: {cid} seeds randoms at op {seeds[0]} after a '
-                                 f'{op["op"]} draw at op {index}; the draw stays unseeded')
-
-
-def validate_matrix(clusters):
-    """Every selected case is uniquely named and carries a recorded witness of its own."""
-    seen_plots, seen_ids = {}, set()
-    for cluster in clusters:
-        cid = cluster.get('id')
-        if not isinstance(cid, str) or not cid:
-            raise SystemExit(f'mega-harness: cluster without a string id: {cluster!r}')
-        if cid in RESERVED_GROUP_IDS:
-            raise SystemExit(f'mega-harness: group id {cid!r} is reserved by the driver')
-        if cid in seen_ids:
-            raise SystemExit(f'mega-harness: duplicate group id {cid!r}')
-        seen_ids.add(cid)
-        if not isinstance(cluster.get('plot'), int) or cluster['plot'] < 0:
-            raise SystemExit(f'mega-harness: {cid} has no non-negative integer plot')
-        if cluster['plot'] in seen_plots:
-            raise SystemExit(f'mega-harness: plots collide: {seen_plots[cluster["plot"]]} and '
-                             f'{cid} both use plot {cluster["plot"]}')
-        seen_plots[cluster['plot']] = cid
-        if not _recorded_ops(cluster):
-            raise SystemExit(f'mega-harness: {cid} has no recorded op; an empty case cannot witness a verdict')
-        check_isolation(cluster)
-
-
-def write_repro(cluster, path, root=None, args=()):
-    """Write a standalone wrapper carrying the flags the failing run used."""
-    root = Path(root or ROOT)
-    payload = {'domain': cluster.get('domain', 'turbo'), 'clusters': [dict(cluster)]}
-    argv = ['--inline', json.dumps(payload, ensure_ascii=False), *args]
-    text = f'''#!/usr/bin/env python3
-"""Auto-isolated minimal repro generated by mega_harness_driver.py."""
-import sys
-from pathlib import Path
-ROOT = {str(root)!r}
-sys.path.insert(0, ROOT)
-from tools import mega_harness_driver as m
-ARGS = {argv!r}
-if __name__ == '__main__':
-    m.main(ARGS + sys.argv[1:])
-'''
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding='utf-8')
-    path.chmod(0o755)
-
-
-def _unique_dir(base: Path, prefix: str) -> Path:
-    base.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix=prefix, dir=base)).resolve()
-
-
-def _prepare_work(base: Path, work_dir, domain: str) -> Path:
-    if work_dir is None:
-        return _unique_dir(base / '.local' / 'turbo', f'{domain}-')
-    work = Path(work_dir).expanduser().resolve()
-    if work.exists():
-        if any(work.iterdir()):
-            raise SystemExit(f'mega-harness: work directory is not empty: {work} '
-                             '(pass a fresh path so same-second runs cannot collide)')
-    else:
-        work.mkdir(parents=True)
-    return work
-
+# ---------------------------------------------------------------------------------------------------------------------
+# One executor and one supervisor: every run is data-backed and goes through parity_case_executor.py.
+# ---------------------------------------------------------------------------------------------------------------------
 
 def _atomic_write(path, text):
     """Replace a live file in one step so a reader never sees a truncated rewrite."""
@@ -689,35 +853,105 @@ def _run_process(command, cwd, env, timeout):
                                timed_out=timed_out)
 
 
-def _run_runner(base: Path, groups_path: Path, binary: Path, run_dir: Path, timeout, limit=500):
-    run_dir.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, str(base / 'tools' / 'test_command_exec_parity.py'),
-               '--groups-file', str(groups_path), '--binary', str(binary),
-               '--work-dir', str(run_dir), '--limit', str(limit)]
-    env = dict(os.environ)
-    env['CARGO_TARGET_DIR'] = str(parity_paths.cargo_target(base))
-    proc = _run_process(command, str(base), env, timeout)
-    log = proc.stdout + '\n---stderr---\n' + proc.stderr
-    _atomic_write(run_dir / 'driver.log', log)
-    if proc.timed_out:
-        raise SystemExit(f'mega-harness: command runner timed out after {timeout}s; see '
-                         f'{run_dir / "driver.log"}\n{_tail(log)}')
-    report_path = run_dir / 'report.json'
-    if not report_path.is_file():
-        raise SystemExit(f'mega-harness: command runner exited {proc.returncode} before writing '
-                         f'{report_path}:\n{_tail(log)}')
-    if proc.returncode not in (0, 1):
-        raise SystemExit(f'mega-harness: command runner failed ({proc.returncode}); see '
-                         f'{run_dir / "driver.log"}\n{_tail(log)}')
-    return proc, log
+def _read_jsonl(path):
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()
+            if line.strip()]
 
 
 def _tail(text, lines=15):
     return '\n'.join(text.strip().splitlines()[-lines:])
 
 
-def _read_jsonl(path):
-    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+@dataclass
+class Execution:
+    returncode: int
+    log: str
+    run_dir: Path
+    report: dict
+    vanilla: list
+    rust: list
+
+
+class Session:
+    """One supervisor for every run: one private scratch directory and one process group per run."""
+
+    def __init__(self, root, binary, timeout=3600, env=None):
+        self.root = Path(root).resolve()
+        self.binary = Path(binary).expanduser().resolve()
+        self.timeout = timeout
+        self.env = dict(env or os.environ)
+        self.env['CARGO_TARGET_DIR'] = str(parity_paths.cargo_target(self.root))
+        # Never a raw domain name: one private scratch directory for the whole session.
+        self.scratch = Path(tempfile.mkdtemp(prefix='parity-'))
+        self.runs = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        shutil.rmtree(self.scratch, ignore_errors=True)
+
+    def _sequence(self):
+        self.runs += 1
+        return self.runs
+
+    def execute(self, groups, case=None, args=None, provenance=None, timeout=None):
+        """Write one case document and run it through the checked-in executor."""
+        number = self._sequence()
+        path = self.scratch / f'case-{number:04d}.json'
+        payload = {'schema': parity_case_executor.SCHEMA, 'groups': wire_groups(groups),
+                   'case': public_case(case) if case is not None else None,
+                   'args': dict(args or {}), 'provenance': dict(provenance or {})}
+        _atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
+        return self.execute_data(path, timeout=timeout)
+
+    def execute_data(self, path, timeout=None):
+        """Run one existing data document through the checked-in executor."""
+        path = Path(path).resolve()
+        number = self._sequence()
+        run_dir = self.scratch / f'run-{number:04d}'
+        run_dir.mkdir(parents=True, exist_ok=True)
+        command = [sys.executable, str(self.root / 'tools' / 'parity_case_executor.py'),
+                   str(path), '--binary', str(self.binary), '--work-dir', str(run_dir)]
+        proc = _run_process(command, str(self.root), self.env, timeout or self.timeout)
+        log = proc.stdout + '\n---stderr---\n' + proc.stderr
+        _atomic_write(run_dir / 'driver.log', log)
+        if proc.timed_out:
+            raise SystemExit(f'mega-harness: executor timed out after {timeout or self.timeout}s; '
+                             f'see {run_dir / "driver.log"}\n{_tail(log)}')
+        report_path = run_dir / 'report.json'
+        if not report_path.is_file():
+            raise SystemExit(f'mega-harness: executor exited {proc.returncode} before writing '
+                             f'{report_path}:\n{_tail(log)}')
+        if proc.returncode not in (0, 1):
+            raise SystemExit(f'mega-harness: executor failed ({proc.returncode}); see '
+                             f'{run_dir / "driver.log"}\n{_tail(log)}')
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        return Execution(returncode=proc.returncode, log=log, run_dir=run_dir, report=report,
+                         vanilla=_read_jsonl(run_dir / 'vanilla.jsonl'),
+                         rust=_read_jsonl(run_dir / 'rust.jsonl'))
+
+
+def batch_groups(cases):
+    """The shared preamble plus one group per case; unrecorded reset ops stay before each case."""
+    objectives = _scoreboard_objectives(cases)
+    groups = [[PREAMBLE_GROUP, preamble([case['plot'] for case in cases])]]
+    for case in cases:
+        groups.append([case['id'], reset_ops(objectives) + case['ops']])
+    return groups
+
+
+def case_batches(cases):
+    """One shared batch for validated batchable cases; a fresh world per unrestricted case."""
+    batches = []
+    batchable = [case for case in cases if case['isolation'] == BATCHABLE]
+    if batchable:
+        batches.append(batchable)
+    batches.extend([case] for case in cases if case['isolation'] == UNRESTRICTED)
+    return batches
 
 
 def _group_spans(report):
@@ -729,15 +963,293 @@ def _group_spans(report):
     return spans, offset
 
 
-def _signature_set(result):
-    row = result['results'][0]
-    return frozenset(tuple(item) for item in row.get('signatures', ()))
+def build_case_results(execution, groups, cases, module=None):
+    """Project one execution's records into the shared typed results."""
+    spans, spanned = _group_spans(execution.report)
+    if spanned != len(execution.vanilla):
+        raise SystemExit(f'mega-harness: report groups cover {spanned} records, transcripts have '
+                         f'{len(execution.vanilla)}; refusing to attribute mismatches by guess')
+    if len(execution.rust) != len(execution.vanilla):
+        raise SystemExit('mega-harness: vanilla and rust transcripts have different lengths')
+    group_ops = {name: ops for name, ops in groups}
+    by_case = {case['id']: case for case in cases}
+    recorded_ops = [None] * spanned
+    for name, lo, hi in spans:
+        if name in by_case:
+            recorded = _recorded_ops(by_case[name])
+        elif name in group_ops:
+            recorded = [op for op in group_ops[name] if _recorded(op)]
+        else:
+            continue
+        if len(recorded) != hi - lo:
+            raise SystemExit(f'mega-harness: group {name!r} records {len(recorded)} ops but '
+                             f'the runner recorded {hi - lo}; refusing to attribute by guess')
+        for offset, op in enumerate(recorded):
+            recorded_ops[lo + offset] = op
+    if any(op is None for op in recorded_ops):
+        raise SystemExit('mega-harness: a recorded position has no attributed op')
+    comparator = module or runner_module(_root())
+    mismatches = strict_mismatches(execution.vanilla, execution.rust, recorded_ops, comparator)
+    if len(mismatches) < execution.report.get('mismatches', 0):
+        raise SystemExit(f'mega-harness: strict recount found {len(mismatches)} mismatches but '
+                         f'the command runner reported {execution.report.get("mismatches")}; '
+                         'verdicts disagree')
+    per_case = {case['id']: [] for case in cases}
+    setup_mismatches, unattributed = [], []
+    for mismatch in mismatches:
+        position = mismatch['position']
+        target = next(((name, lo, hi) for name, lo, hi in spans if lo <= position < hi), None)
+        if target is None:
+            unattributed.append({'position': position, 'kind': mismatch['kind']})
+            continue
+        name = target[0]
+        if name == PREAMBLE_GROUP:
+            setup_mismatches.append(mismatch)
+        elif name in per_case:
+            per_case[name].append(mismatch)
+        else:
+            unattributed.append({'position': position, 'group': name, 'kind': mismatch['kind']})
+    if unattributed:
+        raise SystemExit(f'mega-harness: {len(unattributed)} record(s) have no case; '
+                         'refusing to attribute by guess')
+    setup_clean = not setup_mismatches
+    results = []
+    for case in cases:
+        span = next(((lo, hi) for name, lo, hi in spans if name == case['id']), None)
+        if span is None:
+            raise SystemExit(f'mega-harness: the runner reported no records for {case["id"]}')
+        rows = per_case[case['id']]
+        kind_by_id = {row['op_id']: row['kind'] for row in rows}
+        observations = []
+        for offset, op in enumerate(_recorded_ops(case)):
+            position = span[0] + offset
+            observations.append(Observation(op['__id'], execution.vanilla[position],
+                                            execution.rust[position], kind_by_id.get(op['__id'])))
+        results.append(build_case_result(case, observations, rows, setup_mismatches,
+                                         setup_clean, execution.returncode))
+    return results
+
+
+def run_cases(cases, session, provenance=None, timeout=None, args=None):
+    """Execute batches and return one typed result per case, in the caller's order."""
+    by_id = {}
+    batches = case_batches(cases)
+    module = runner_module(session.root)
+    for batch in batches:
+        groups = batch_groups(batch)
+        execution = session.execute(groups, args=args, provenance=provenance, timeout=timeout)
+        for result in build_case_results(execution, groups, batch, module):
+            by_id[result.case] = result
+    return [by_id[case['id']] for case in cases]
+
+
+def execute_case(session, case, provenance=None, timeout=None):
+    """One case in a fresh world through the same executor and result model."""
+    groups = batch_groups([case])
+    execution = session.execute(groups, case=case, provenance=provenance, timeout=timeout)
+    return build_case_results(execution, groups, [case], runner_module(session.root))[0]
+
+
+def execute_case_data(session, path, timeout=None):
+    """Run a stored data repro through the executor and project its one case."""
+    data = parity_case_executor.load(path)
+    case = prepare_case(data.get('case') or {})
+    execution = session.execute_data(path, timeout=timeout)
+    return build_case_results(execution, data['groups'], [case],
+                              runner_module(session.root))[0]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Minimisation and data-backed repros.
+# ---------------------------------------------------------------------------------------------------------------------
+
+class _DdminBudget(Exception):
+    pass
+
+
+def ddmin(items, test):
+    """Zeller's delta debugger: return a 1-minimal subsequence that still fails `test`."""
+    items = list(items)
+    if not items:
+        return items
+    n = 2
+    while len(items) >= 2:
+        chunks = [items[i::n] for i in range(n) if items[i::n]]
+        reduced = False
+        for chunk in chunks:
+            if len(chunk) < len(items) and test(chunk):
+                items = chunk
+                n = max(2, n - 1)
+                reduced = True
+                break
+        if not reduced:
+            if n >= len(items):
+                break
+            n = min(len(items), n * 2)
+    changed = True
+    while changed and len(items) > 1:
+        changed = False
+        for index in range(len(items)):
+            candidate = items[:index] + items[index + 1:]
+            if test(candidate):
+                items = candidate
+                changed = True
+                break
+    return items
+
+
+def minimize_case(case, run_subset, target, max_runs=24):
+    """Shrink to a verified original-order subsequence keeping the same stable signatures."""
+    original = list(case['ops'])
+    recorded = _recorded_ops(case)
+    if len(recorded) < 2 or not target:
+        return case, {'runs': 0, 'minimal': False, 'verified': False}
+    wanted = frozenset(tuple(item) for item in target)
+    calls = 0
+
+    def reproduces(subset):
+        nonlocal calls
+        if calls >= max_runs:
+            raise _DdminBudget
+        calls += 1
+        probe = subgroup(case, subset) if subset is not None else case
+        try:
+            result = run_subset(probe)
+        except SystemExit:
+            return False
+        if result is None or not case_failed(result):
+            return False
+        return wanted <= result.signatures
+
+    try:
+        if not reproduces(None):
+            return case, {'runs': calls, 'minimal': False, 'verified': False}
+    except _DdminBudget:
+        return case, {'runs': calls, 'minimal': False, 'verified': False}
+
+    def test(subset):
+        return reproduces(subset)
+
+    try:
+        reduced = ddmin(recorded, test)
+    except _DdminBudget:
+        return case, {'runs': calls, 'minimal': False, 'verified': False}
+    minimized = subgroup(case, reduced)
+    try:
+        verified = reproduces(reduced)
+    except _DdminBudget:
+        return case, {'runs': calls, 'minimal': False, 'verified': False}
+    minimal = verified and len(_recorded_ops(minimized)) < len(recorded)
+    return minimized, {'runs': calls, 'minimal': minimal, 'verified': verified}
+
+
+def repro_payload(case, provenance=None, args=None):
+    """A repro is data: the case, its groups, the runner args and where it came from."""
+    return {'schema': parity_case_executor.SCHEMA, 'case': public_case(case),
+            'groups': wire_groups(batch_groups([case])), 'args': dict(args or {'limit': 500}),
+            'provenance': dict(provenance or {})}
+
+
+def _unique_path(directory, stem, payload):
+    """A collision-free `.json` path; identical payloads may share, distinct ones never do."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
+    digest = hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]
+    base = f'{stem}-{digest}'
+    candidate = directory / f'{base}.json'
+    number = 2
+    while candidate.exists() and candidate.read_text(encoding='utf-8') != text:
+        candidate = directory / f'{base}-{number}.json'
+        number += 1
+    return candidate, text
+
+
+def write_repro(case, path, provenance=None, args=None):
+    """Write a data-backed repro (never a Python wrapper) and return its path."""
+    path = Path(path)
+    if path.suffix != '.json':
+        raise ValueError('a repro is JSON data, not an executable script')
+    payload = repro_payload(case, provenance, args)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
+    return path
+
+
+def _materialise_repro(session, case, work, target, provenance):
+    """Write, run and keep a repro only when its own run reproduces the target."""
+    path, text = _unique_path(Path(work) / 'repro', f'repro-{_slug(case["id"])}',
+                              repro_payload(case, provenance))
+    _atomic_write(path, text)
+    try:
+        result = execute_case_data(session, path)
+    except SystemExit:
+        result = None
+    if result is not None and target and target <= result.signatures and case_failed(result):
+        return path, result
+    path.unlink(missing_ok=True)
+    return None, result
+
+
+def choose_repro(session, case, target, work, provenance, minimize=True, max_runs=24,
+                 probe_timeout=None):
+    """Minimize when it verifies; otherwise keep the last verified repro from the full case."""
+    full = execute_case(session, case, provenance=provenance, timeout=probe_timeout)
+    full_ok = bool(target) and target <= full.signatures and case_failed(full)
+    if not full_ok:
+        return {'repro': None, 'verified': False, 'reduced': False,
+                'runs': 0, 'minimal': False, 'full_result': full}
+    chosen = case
+    stats = {'runs': 0, 'minimal': False, 'verified': True}
+    if minimize:
+        def probe(probe_case):
+            return execute_case(session, probe_case, provenance=provenance,
+                                timeout=probe_timeout)
+        chosen, stats = minimize_case(case, probe, target, max_runs=max_runs)
+        if not stats['verified']:
+            chosen = case
+    path, result = _materialise_repro(session, chosen, work, target, provenance)
+    reduced = chosen is not case and path is not None
+    if path is None and chosen is not case:
+        # The reduced artifact did not verify: preserve the full original case instead.
+        path, result = _materialise_repro(session, case, work, target, provenance)
+        reduced = False
+    return {'repro': str(path) if path is not None else None,
+            'verified': path is not None, 'reduced': reduced,
+            'runs': stats['runs'], 'minimal': bool(stats['minimal']),
+            'commands': len(_recorded_ops(chosen if reduced else case)),
+            'full_result': full}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The batch run.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _prepare_work(base: Path, work_dir):
+    if work_dir is None:
+        directory = base / '.local' / 'turbo'
+        directory.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix='parity-', dir=directory)).resolve()
+    work = Path(work_dir).expanduser().resolve()
+    if work.exists():
+        if any(work.iterdir()):
+            raise SystemExit(f'mega-harness: work directory is not empty: {work} '
+                             '(pass a fresh path so same-second runs cannot collide)')
+    else:
+        work.mkdir(parents=True)
+    return work
+
+
+def _binary_path(base, binary):
+    if binary is not None:
+        return Path(binary).expanduser().resolve()
+    return parity_paths.binary(base)
 
 
 def run_matrix(matrix, binary=None, work_dir=None, only=None, include_quarantined=False,
-               isolate=True, keep_work=False, timeout=3600, quiet=False, minimize=True,
+               keep_work=False, timeout=3600, quiet=False, minimize=True,
                ddmin_max_runs=24, ddmin_timeout=None, verify_noop=False, write_last=True,
-               root=None, capture_raw=False, shuffle_seed=None):
+               root=None, shuffle_seed=None):
     clusters = list(matrix['clusters'])
     if only:
         wanted = set(only)
@@ -752,255 +1264,122 @@ def run_matrix(matrix, binary=None, work_dir=None, only=None, include_quarantine
         clusters = [c for c in clusters if c['id'] not in quarantined]
     if not clusters:
         raise SystemExit('mega-harness: no clusters selected')
-    validate_matrix(clusters)
+    prepared = validate_matrix(clusters)
     if shuffle_seed is not None:
-        import random
-        random.Random(shuffle_seed).shuffle(clusters)
+        random.Random(shuffle_seed).shuffle(prepared)
 
     base = _root(root)
     domain = matrix.get('domain', 'turbo')
     stamp = time.strftime('%Y%m%d-%H%M%S')
-    work = _prepare_work(base, work_dir, domain)
-    groups_path = work / 'groups.json'
-    plots = [c['plot'] for c in clusters]
-    objectives = _scoreboard_objectives(clusters)
-    preamble_ops = preamble(plots)
-    group_ops = {PREAMBLE_GROUP: preamble_ops}
-    groups = [[PREAMBLE_GROUP, preamble_ops]]
-    for cluster in clusters:
-        ops = reset_ops(objectives) + cluster['ops']
-        group_ops[cluster['id']] = ops
-        groups.append([cluster['id'], ops])
-    groups_path.write_text(json.dumps(groups, ensure_ascii=False), encoding='utf-8')
-
-    binary = Path(binary or parity_paths.binary(base))
+    work = _prepare_work(base, work_dir)
+    binary = _binary_path(base, binary)
     if not binary.is_file():
         raise SystemExit(f'mega-harness: Sunrise binary not found: {binary} '
                          '(pass --binary or set TURBO_BINARY)')
-    provenance = parity_paths.provenance(base)
-    binary = binary.resolve()
-    provenance['binary_override'] = (provenance['binary_override']
-                                     or binary != Path(provenance['binary']))
-    provenance['binary'] = str(binary)
-    provenance['binary_sha256'] = parity_paths.cached_digest(binary)
+    provenance = parity_paths.provenance(base, binary)
     started = time.time()
     if not quiet:
-        print(f'mega-harness: {len(clusters)} clusters, work={work}', flush=True)
-    run_dir = work / 'run'
-    proc, log = _run_runner(base, groups_path, binary, run_dir, timeout)
-    elapsed = time.time() - started
-    report = json.loads((run_dir / 'report.json').read_text(encoding='utf-8'))
-    vanilla = _read_jsonl(run_dir / 'vanilla.jsonl')
-    native = _read_jsonl(run_dir / 'rust.jsonl')
-    spans, spanned = _group_spans(report)
-    if spanned != len(vanilla):
-        raise SystemExit(f'mega-harness: report groups cover {spanned} records, transcripts have '
-                         f'{len(vanilla)}; refusing to attribute mismatches by guess')
-    by_id = {cluster['id']: cluster for cluster in clusters}
-    by_cluster = {c['id']: {'cluster': c['id'], 'label': c.get('label'), 'kind': c.get('kind'),
-                            'plot': c['plot'], 'records': 0, 'mismatches': [], 'signatures': [],
-                            'raw': []} for c in clusters}
-    recorded_ops = [None] * len(vanilla)
-    preamble_row = {'group': PREAMBLE_GROUP, 'records': 0, 'mismatches': []}
-    unattributed = []
-    for span_name, lo, hi in spans:
-        if span_name in by_id:
-            by_cluster[span_name]['records'] = hi - lo
-        elif span_name == PREAMBLE_GROUP:
-            preamble_row['records'] = hi - lo
-        else:
-            continue
-        recorded = [op for op in group_ops.get(span_name, ()) if _recorded(op)]
-        if len(recorded) != hi - lo:
-            raise SystemExit(f'mega-harness: group {span_name!r} records {len(recorded)} ops but '
-                             f'the runner recorded {hi - lo}; refusing to attribute by guess')
-        for offset, op in enumerate(recorded):
-            recorded_ops[lo + offset] = op
-    comparator = runner_module(base)
-    mismatches = strict_mismatches(vanilla, native, recorded_ops, comparator)
-    if len(mismatches) < report.get('mismatches'):
-        raise SystemExit(f'mega-harness: strict recount found {len(mismatches)} mismatches but the '
-                         f'command runner reported {report.get("mismatches")}; verdicts disagree')
-    for mismatch in mismatches:
-        position = mismatch['position']
-        target = next(((name, lo, hi) for name, lo, hi in spans if lo <= position < hi), None)
-        if target is None:
-            unattributed.append({'position': position, 'cmd': mismatch['vanilla'].get('cmd'),
-                                 'kind': mismatch['kind']})
-            continue
-        name, lo, hi = target
-        if name == PREAMBLE_GROUP:
-            preamble_row['mismatches'].append({
-                'label': f'preamble[{position - lo}]', 'kind': mismatch['kind'],
-                'vanilla': mismatch['vanilla'], 'rust': mismatch['rust'],
-                'diff': diff_fields(mismatch['vanilla'], mismatch['rust'])})
-            continue
-        cluster = by_id.get(name)
-        if cluster is None:
-            unattributed.append({'position': position, 'group': name, 'kind': mismatch['kind']})
-            continue
-        labels = _label_map(cluster)
-        index = position - lo
-        row = by_cluster[name]
-        row['signatures'].append(mismatch['signature'])
-        row['mismatches'].append({
-            'label': labels[index] if 0 <= index < len(labels) else f'record-{index}',
-            'kind': mismatch['kind'],
-            'vanilla': mismatch['vanilla'],
-            'rust': mismatch['rust'],
-            'diff': diff_fields(mismatch['vanilla'], mismatch['rust']),
-        })
-    if capture_raw:
-        for span_name, lo, hi in spans:
-            row = by_cluster.get(span_name)
-            if row is not None:
-                row['raw'] = {'labels': _label_map(by_id[span_name]),
-                              'vanilla': vanilla[lo:hi], 'rust': native[lo:hi]}
-    if verify_noop:
-        for span_name, lo, hi in spans:
-            cluster = by_id.get(span_name)
-            if cluster is None:
-                continue
-            by_cluster[span_name]['noop'] = verify_non_noop(
-                cluster, _label_map(cluster), vanilla[lo:hi])
-    failed = [row for row in by_cluster.values() if row['mismatches']]
-    noop_suspects = [row['cluster'] for row in by_cluster.values()
-                     if (row.get('noop') or {}).get('suspect')]
-    repros, repro_unverified = [], []
-
-    def ddmin_runner(probe):
-        scratch = _unique_dir(work / 'ddmin', 'probe-')
-        try:
-            probe_result = run_matrix(
-                {'domain': 'ddmin', 'clusters': [probe]}, binary=binary, work_dir=scratch,
-                include_quarantined=True, isolate=False, keep_work=False,
-                timeout=ddmin_timeout or timeout, quiet=True, minimize=False,
-                verify_noop=False, write_last=False, root=base)
-            return _signature_set(probe_result)
-        except SystemExit as error:
-            # A broken probe is not a reproduction; keep the batch's other failures reporting.
-            with (work / 'ddmin-errors.log').open('a', encoding='utf-8') as log:
-                log.write(f'{probe.get("id")}: {error}\n')
-            return frozenset()
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
-
-    if failed and isolate:
-        for row in failed:
-            cluster = by_id[row['cluster']]
-            if minimize:
-                minimized, runs, minimal, verified = minimize_cluster(
-                    cluster, ddmin_runner, row['signatures'], ddmin_max_runs)
+        print(f'mega-harness: {len(prepared)} clusters, work={work}', flush=True)
+    with Session(base, binary, timeout=timeout) as session:
+        results = run_cases(prepared, session, provenance=provenance)
+        elapsed = time.time() - started
+        by_id = {case['id']: case for case in prepared}
+        rows = []
+        repros, repro_unverified = [], []
+        for result in results:
+            row = result.as_dict(by_id[result.case])
+            rows.append(row)
+        failed = [result for result in results if case_failed(result)]
+        noop_suspects = [result.case for result in results
+                         if result.witness.get('suspect') and verify_noop]
+        for result in failed:
+            case = by_id[result.case]
+            target = result.signatures
+            outcome = choose_repro(session, case, target, work, provenance,
+                                   minimize=minimize, max_runs=ddmin_max_runs,
+                                   probe_timeout=ddmin_timeout)
+            row = next(row for row in rows if row['cluster'] == result.case)
+            row['original_commands'] = len(_recorded_ops(case))
+            row['minimized_commands'] = outcome['commands']
+            row['ddmin_runs'] = outcome['runs']
+            row['minimal'] = outcome['minimal']
+            row['repro_verified'] = outcome['verified']
+            row['repro_reduced'] = outcome['reduced']
+            if outcome['repro']:
+                try:
+                    row['repro'] = str(Path(outcome['repro']).relative_to(work))
+                except ValueError:
+                    row['repro'] = outcome['repro']
+                repros.append(row['repro'])
             else:
-                minimized, runs, minimal, verified = list(cluster['ops']), 0, False, False
-            row['original_commands'] = len(_recorded_ops(cluster))
-            row['minimized_commands'] = len(_recorded_ops({'ops': minimized}))
-            row['ddmin_runs'] = runs
-            row['minimal'] = minimal
-            reduced = dict(cluster)
-            reduced['ops'] = minimized
-            path = work / 'repro' / f'repro_turbo_{_slug(row["cluster"])}.py'
-            flags = ['--no-isolate', '--no-ddmin']
-            if include_quarantined:
-                flags.append('--include-quarantined')
-            write_repro(reduced, path, root=base, args=flags)
-            attempted = str(path.relative_to(work))
-            code, repro_log, same_signature = _verify_repro(
-                path, binary, base, work, timeout, row['signatures'])
-            row['repro_verified'] = code == 1 and same_signature
-            row['repro_exit'] = code
-            row['repro_signature_matches'] = same_signature
-            if row['repro_verified']:
-                row['repro'] = attempted
-                repros.append(attempted)
-            else:
-                # A wrapper that does not reproduce its own failing case is not emitted.
-                path.unlink(missing_ok=True)
                 row['repro'] = None
-                repro_unverified.append({'cluster': row['cluster'], 'repro': attempted,
-                                         'exit': code, 'signature_matches': same_signature,
-                                         'log': _tail(repro_log)})
-    result = {
-        'schema': 2, 'domain': domain, 'generated': stamp, 'binary': str(binary),
+                repro_unverified.append({'cluster': result.case,
+                                         'error': 'the full case did not reproduce standalone'})
+        setup_rows = []
+        seen = set()
+        for result in results:
+            for row in result.setup_mismatches:
+                key = tuple(row['signature'])
+                if key not in seen:
+                    seen.add(key)
+                    setup_rows.append({'label': f'preamble[{row["position"]}]',
+                                       'kind': row['kind'], 'vanilla': row['vanilla'],
+                                       'rust': row['rust'],
+                                       'diff': diff_fields(row['vanilla'], row['rust'])})
+    total_mismatches = sum(len(result.mismatches) for result in results)
+    report_commands = sum(len(result.observations) for result in results)
+    out = {
+        'schema': SCHEMA, 'domain': domain, 'generated': stamp, 'binary': str(binary),
         'provenance': provenance, 'isolation_contract': ISOLATION_CONTRACT,
-        'wall_seconds': round(elapsed, 2), 'clusters': len(clusters),
-        'seconds_per_cluster': round(elapsed / len(clusters), 3),
-        'records': report.get('commands', 0),
-        'passed': report.get('commands', 0) - len(mismatches),
-        'failed_clusters': [row['cluster'] for row in failed],
-        'preamble': preamble_row,
-        'unattributed': unattributed,
+        'wall_seconds': round(elapsed, 2), 'clusters': len(prepared),
+        'seconds_per_cluster': round(elapsed / len(prepared), 3),
+        'records': report_commands,
+        'passed': max(0, report_commands - total_mismatches),
+        'failed_clusters': [result.case for result in failed],
+        'preamble': {'group': PREAMBLE_GROUP, 'records': 0, 'mismatches': setup_rows},
+        'unattributed': [],
         'quarantined_skipped': skipped,
         'verify_non_noop': bool(verify_noop),
         'noop_suspects': noop_suspects,
-        'results': list(by_cluster.values()),
+        'isolation': {result.case: result.isolation for result in results},
+        'results': rows,
         'repros': repros,
         'repro_unverified': repro_unverified,
         'work_dir': str(work),
-        'report': str(run_dir / 'report.json'),
-        'runner_exit': proc.returncode,
+        'runner_exit': 0 if not failed else 1,
     }
-    text = json.dumps(result, indent=2) + '\n'
+    text = json.dumps(out, indent=2) + '\n'
     _atomic_write(work / 'turbo-report.json', text)
     if write_last:
         last = (base / '.local' / 'turbo' / 'turbo-last.json') if root else LAST_RUN
         _atomic_write(last, text)
     if not quiet:
-        print(f'mega-harness: {result["passed"]}/{result["records"]} records match; '
-              f'{len(failed)}/{len(clusters)} clusters diverge; '
-              f'{result["wall_seconds"]}s ({result["seconds_per_cluster"]}s/cluster)', flush=True)
-        shown = 0
-        for row in failed:
-            print(f'  FAIL {row["cluster"]}: {len(row["mismatches"])} record(s) '
-                  f'[{row.get("original_commands", "?")} -> {row.get("minimized_commands", "?")} cmds, '
-                  f'{row.get("ddmin_runs", 0)} ddmin runs, minimal={row.get("minimal")}, '
-                  f'verified={row.get("repro_verified")}] -> {row.get("repro")}', flush=True)
-            for mismatch in row['mismatches']:
-                for line in mismatch.get('diff', [])[:20]:
-                    print(f'    {row["cluster"]}:{mismatch["label"]} | {line}', flush=True)
-                shown += 1
-                if shown >= 40:
-                    break
-        for mismatch in preamble_row['mismatches']:
+        print(f'mega-harness: {out["passed"]}/{out["records"]} records match; '
+              f'{len(failed)}/{len(prepared)} clusters diverge; '
+              f'{out["wall_seconds"]}s ({out["seconds_per_cluster"]}s/cluster)', flush=True)
+        for row in rows:
+            if row['mismatches']:
+                print(f'  FAIL {row["cluster"]} [{row["isolation"]}]: '
+                      f'{len(row["mismatches"])} record(s) [{row.get("original_commands", "?")} -> '
+                      f'{row.get("minimized_commands", "?")} cmds, {row.get("ddmin_runs", 0)} ddmin '
+                      f'runs, minimal={row.get("minimal")}, '
+                      f'verified={row.get("repro_verified")}] -> {row.get("repro")}', flush=True)
+                for mismatch in row['mismatches']:
+                    for line in mismatch.get('diff', [])[:20]:
+                        print(f'    {row["cluster"]}:{mismatch["label"]} | {line}', flush=True)
+        for mismatch in setup_rows:
             print(f'  PREAMBLE FAIL {mismatch["label"]} [{mismatch["kind"]}]', flush=True)
             for line in mismatch.get('diff', [])[:10]:
                 print(f'    {line}', flush=True)
         if noop_suspects:
             print(f'  NOOP_SUSPECT {len(noop_suspects)}: ' + ', '.join(noop_suspects), flush=True)
         for row in repro_unverified:
-            print(f'  REPRO NOT VERIFIED {row["cluster"]}: exit {row["exit"]}', flush=True)
+            print(f'  REPRO NOT VERIFIED {row["cluster"]}', flush=True)
     if not keep_work:
-        shutil.rmtree(work / 'run' / 'vanilla', ignore_errors=True)
-        shutil.rmtree(work / 'run' / 'rust', ignore_errors=True)
-    return result
-
-
-def _verify_repro(path, binary, base, work, timeout, signature):
-    """Run the emitted wrapper and require only its own signatures, with a clean preamble."""
-    run_dir = _unique_dir(work / 'repro-runs', 'verify-')
-    env = dict(os.environ)
-    env['CARGO_TARGET_DIR'] = str(parity_paths.cargo_target(base))
-    proc = _run_process([sys.executable, str(path), '--binary', str(binary),
-                         '--work-dir', str(run_dir)], str(base), env, timeout)
-    log = proc.stdout + '\n---stderr---\n' + proc.stderr
-    if proc.timed_out:
-        return 124, log + f'\n---timeout after {timeout}s---', False
-    expected = [list(item) for item in signature]
-    verified = False
-    report_path = run_dir / 'turbo-report.json'
-    if report_path.is_file():
-        try:
-            report = json.loads(report_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            report = None
-        if isinstance(report, dict):
-            rows = report.get('results') or []
-            produced = [row.get('signatures') or [] for row in rows]
-            preamble = report.get('preamble') or {}
-            verified = (len(produced) == 1 and produced[0] == expected
-                        and not preamble.get('mismatches')
-                        and not report.get('unattributed'))
-    return proc.returncode, log, verified
+        for directory in work.iterdir():
+            if directory.is_dir() and directory.name.startswith('run-'):
+                shutil.rmtree(directory, ignore_errors=True)
+    return out
 
 
 def case_run_failed(result):
@@ -1012,37 +1391,29 @@ def run_failed(result):
     return case_run_failed(result) or bool(result.get('noop_suspects'))
 
 
-def order_differences(left_raw, right_raw, cluster, module):
-    """Compare one cluster's raw records across two runs with the strict comparator."""
+def order_differences(forward, reverse, case, module):
+    """Compare one case's raw records across two runs by stable op id."""
     differences = []
-    labels = left_raw.get('labels') or []
-    recorded_ops = _recorded_ops(cluster)
-    for side in ('vanilla', 'rust'):
-        left = left_raw.get(side) or []
-        right = right_raw.get(side) or []
-        if len(left) != len(right):
-            differences.append({'cluster': cluster['id'], 'engine': side,
-                                'reason': f'record count {len(left)} != {len(right)}'})
+    left = {item.op_id: item for item in forward.observations}
+    right = {item.op_id: item for item in reverse.observations}
+    ops = {op['__id']: op for op in _recorded_ops(case)}
+    for op_id in sorted(set(left) | set(right)):
+        if op_id not in left or op_id not in right:
+            differences.append({'cluster': case['id'], 'op_id': op_id,
+                                'reason': 'missing in one run'})
             continue
-        for row in strict_mismatches(left, right, recorded_ops, module):
-            position = row['position']
-            differences.append({'cluster': cluster['id'], 'engine': side,
-                                'label': labels[position] if position < len(labels)
-                                else f'record-{position}', 'kind': row['kind']})
+        for side in ('vanilla', 'rust'):
+            rows = strict_mismatches([getattr(left[op_id], side)],
+                                     [getattr(right[op_id], side)],
+                                     [ops.get(op_id, {})], module)
+            if rows:
+                differences.append({'cluster': case['id'], 'op_id': op_id, 'engine': side,
+                                    'kind': rows[0]['kind']})
     return differences
-
-
-def _run_verdict(result):
-    return {'failed_clusters': result['failed_clusters'],
-            'preamble_mismatches': len(result['preamble']['mismatches']),
-            'unattributed': len(result['unattributed']),
-            'repro_unverified': len(result['repro_unverified']),
-            'records': result['records']}
 
 
 def _changed_shuffle_seed(ids, seed):
     """A seed whose shuffle changes the order; a reversed run must not silently replay forward."""
-    import random
     if len(ids) <= 1:
         return seed
     start = 0 if seed is None else seed
@@ -1054,52 +1425,56 @@ def _changed_shuffle_seed(ids, seed):
     raise SystemExit('mega-harness: no shuffle seed changes the case order')
 
 
+def _run_verdict(result):
+    return {'failed_clusters': result['failed_clusters'],
+            'preamble_mismatches': len(result['preamble']['mismatches']),
+            'unattributed': len(result['unattributed']),
+            'repro_unverified': len(result['repro_unverified']),
+            'records': result['records']}
+
+
 def check_order_independence(matrix, binary=None, root=None, work_dir=None, timeout=3600,
                              quiet=False, shuffle_seed=None):
-    """Run a batch forward and reversed; both runs must pass and every raw record must match strictly."""
+    """Run forward and in a seeded permutation; compare every record by its stable op id."""
     base = _root(root)
-    work = _prepare_work(base, work_dir, 'order')
+    work = _prepare_work(base, work_dir)
     ids = [cluster['id'] for cluster in matrix['clusters']]
     seed = _changed_shuffle_seed(ids, shuffle_seed)
     forwards = run_matrix(matrix, binary=binary, root=base, work_dir=work / 'forward',
-                          include_quarantined=True, isolate=False, keep_work=True,
-                          timeout=timeout, quiet=True, minimize=False, verify_noop=False,
-                          write_last=False, capture_raw=True)
+                          include_quarantined=True, keep_work=True, timeout=timeout,
+                          quiet=True, minimize=False, verify_noop=False, write_last=False)
     backwards = run_matrix(matrix, binary=binary, root=base, work_dir=work / 'reverse',
-                           include_quarantined=True, isolate=False, keep_work=True,
-                           timeout=timeout, quiet=True, minimize=False, verify_noop=False,
-                           write_last=False, capture_raw=True, shuffle_seed=seed)
+                           include_quarantined=True, keep_work=True, timeout=timeout,
+                           quiet=True, minimize=False, verify_noop=False, write_last=False,
+                           shuffle_seed=seed)
     module = runner_module(base)
-    by_id = {cluster['id']: cluster for cluster in matrix['clusters']}
-    differences, clusters, records, missing = [], 0, 0, []
+    prepared = {case['id']: case for case in validate_matrix(matrix['clusters'])}
+    forward_rows = {row['cluster']: row for row in forwards['results']}
     reverse_rows = {row['cluster']: row for row in backwards['results']}
     forward_order = [row['cluster'] for row in forwards['results']]
     reverse_order = [row['cluster'] for row in backwards['results']]
-    missing_cases = [cid for cid in ids if cid not in forward_order or cid not in reverse_order]
-    for row in forwards['results']:
-        other = reverse_rows.get(row['cluster'])
-        clusters += 1
-        if other is None:
-            differences.append({'cluster': row['cluster'], 'reason': 'missing in reversed run'})
+    differences, clusters, records, missing, missing_cases = [], 0, 0, [], []
+    for cid in ids:
+        if cid not in forward_order or cid not in reverse_order:
+            missing_cases.append(cid)
             continue
-        labels = row.get('raw', {}).get('labels') or []
-        other_labels = other.get('raw', {}).get('labels') or []
-        if not labels or not other_labels:
-            missing.append(row['cluster'])
-        records += len(labels)
-        differences.extend(order_differences(row.get('raw', {}) or {},
-                                             other.get('raw', {}) or {},
-                                             by_id[row['cluster']], module))
+        clusters += 1
+        differences.extend(order_differences(
+            _observation_view(forward_rows[cid]), _observation_view(reverse_rows[cid]),
+            prepared[cid], module))
+        records += len(forward_rows[cid].get('observations') or ())
+        if not forward_rows[cid].get('op_ids') or not reverse_rows[cid].get('op_ids'):
+            missing.append(cid)
     permutation_changed = len(ids) <= 1 or reverse_order != forward_order
     forward_ok = not case_run_failed(forwards)
     reverse_ok = not case_run_failed(backwards)
-    report = {'schema': 2, 'work_dir': str(work), 'clusters': clusters, 'records': records,
+    report = {'schema': SCHEMA, 'work_dir': str(work), 'clusters': clusters, 'records': records,
               'identical': not differences, 'differences': differences,
               'missing_records': missing, 'missing_cases': missing_cases,
               'permutation_changed': permutation_changed,
               'shuffle_seed': seed, 'forward_ok': forward_ok, 'reverse_ok': reverse_ok,
               'forward': _run_verdict(forwards), 'reverse': _run_verdict(backwards),
-              'comparison': 'strict typed per-record comparison; raw records kept under work dir'}
+              'comparison': 'strict typed per-record comparison by stable op id'}
     report['ok'] = (report['identical'] and forward_ok and reverse_ok
                     and permutation_changed and not missing and not missing_cases)
     _atomic_write(work / 'order-independence.json', json.dumps(report, indent=2) + '\n')
@@ -1111,6 +1486,17 @@ def check_order_independence(matrix, binary=None, root=None, work_dir=None, time
             print(f'  DIFF {row}')
     return report
 
+
+def _observation_view(row):
+    return SimpleNamespace(observations=tuple(
+        Observation(item['op_id'], item.get('vanilla') or {}, item.get('rust') or {},
+                    item.get('kind'))
+        for item in row.get('observations') or ()))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Quarantine: expected ids, clean setup, strict parity, a state witness, a lock and an atomic replace.
+# ---------------------------------------------------------------------------------------------------------------------
 
 def load_quarantine_matrix(root=None):
     """Union every generated matrix so a quarantine id is found wherever it lives."""
@@ -1132,153 +1518,202 @@ def _entry_repro(entry, base):
     if not raw:
         return None
     path = Path(raw).expanduser()
+    if path.suffix != '.json':
+        raise SystemExit(f'mega-harness: {entry.get("id")} repro is not JSON data: {path}')
     return (path if path.is_absolute() else (base / path)).resolve()
 
 
-def _run_repro_witness(path, binary, base, work, timeout):
-    """Run a named repro; return its exit, per-op signatures, log and report validity."""
-    binary = Path(binary) if binary else parity_paths.binary(base)
-    if not binary.is_file():
-        raise SystemExit(f'mega-harness: Sunrise binary not found: {binary} '
-                         '(pass --binary or set TURBO_BINARY)')
-    run_dir = _unique_dir(work, 'repro-')
-    env = dict(os.environ)
-    env['CARGO_TARGET_DIR'] = str(parity_paths.cargo_target(base))
-    proc = _run_process([sys.executable, str(path), '--binary', str(binary),
-                         '--work-dir', str(run_dir)], str(base), env, timeout)
-    log = proc.stdout + '\n---stderr---\n' + proc.stderr
-    if proc.timed_out:
-        return 124, [], log + f'\n---timeout after {timeout}s---', False, False
-    signatures, report_valid, failed = [], False, False
-    report_path = run_dir / 'turbo-report.json'
-    if report_path.is_file():
-        try:
-            report = json.loads(report_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            report = None
-        if isinstance(report, dict) and isinstance(report.get('results'), list):
-            rows = report['results']
-            signatures = [list(signature) for row in rows
-                          for signature in row.get('signatures', ())]
-            preamble = report.get('preamble') or {}
-            report_valid = (bool(rows) and not preamble.get('mismatches')
-                            and not report.get('unattributed'))
-            failed = bool(report.get('failed_clusters'))
-    return proc.returncode, signatures, log, report_valid, failed
-
-
 def _entry_witness(entry):
-    raw = entry.get('signature') or entry.get('witness')
+    raw = entry.get('witness') or entry.get('signature')
     if not raw:
         return set()
     if not isinstance(raw, list):
         raise SystemExit(f'mega-harness: malformed witness for {entry.get("id")}: {raw!r}')
     witness = set()
     for item in raw:
-        if (not isinstance(item, list) or len(item) < 2
+        if (not isinstance(item, list) or len(item) < 3
                 or not all(isinstance(field, str) for field in item[:2]) or not item[1]):
             raise SystemExit(f'mega-harness: malformed witness for {entry.get("id")}: {item!r}')
         witness.add(tuple(item))
     return witness
 
 
+def _entry_observations(entry):
+    raw = entry.get('observations') or entry.get('op_ids')
+    if not raw:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
+        raise SystemExit(f'mega-harness: malformed observations for {entry.get("id")}: {raw!r}')
+    return set(raw)
+
+
+def _entry_digest(entry):
+    return hashlib.sha256(json.dumps(entry, sort_keys=True, ensure_ascii=False)
+                          .encode('utf-8')).hexdigest()
+
+
+@contextlib.contextmanager
+def _quarantine_lock(path):
+    lock_path = Path(path).with_name(Path(path).name + '.lock')
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, 'a+b') as handle:
+        file_lock.lock(handle)
+        yield
+
+
+def _promote_locked(path, entry_id, expected_digest):
+    """Re-read under the file lock, reject a stale entry, then replace atomically."""
+    with _quarantine_lock(path):
+        raw = _raw_quarantine(path)
+        entries = quarantine_entries(path)
+        current = next((entry for entry in entries if entry['id'] == entry_id), None)
+        if current is None or _entry_digest(current) != expected_digest:
+            return False
+        remaining = [item for item in raw
+                     if (item.get('id') if isinstance(item, dict) else item) != entry_id]
+        try:
+            _atomic_write(path, json.dumps(remaining, indent=2) + '\n')
+        except OSError:
+            return False
+        return True
+
+
 def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=False,
-                       work_dir=None, timeout=3600, quiet=False, **kwargs):
-    """Re-run each quarantined case alone; promote only a case with a structured witness that no longer reproduces."""
+                       work_dir=None, timeout=3600, quiet=False):
+    """Re-run each quarantined case alone; promote only the four documented requirements."""
     path = _quarantine_file(root) if root else QUARANTINE
-    raw = _raw_quarantine(path)
-    entries = quarantine_entries(path)
+    with _quarantine_lock(path):
+        entries = quarantine_entries(path)
+    snapshots = {entry['id']: _entry_digest(entry) for entry in entries}
     source = matrix or load_quarantine_matrix(root)
     by_id = {cluster['id']: cluster for cluster in source['clusters']}
-    missing = [entry['id'] for entry in entries
-               if not entry.get('repro') and entry['id'] not in by_id]
-    missing_repros, missing_witness, incomplete_reports = [], [], []
-    checked, fixed, still, noop = 0, [], [], []
+    missing, missing_repros, missing_witness, missing_ids = [], [], [], []
+    id_mismatch, incomplete_reports, invalid_repros = [], [], []
+    checked, fixed, still, noop, stale = 0, [], [], [], []
     results = []
     base = _root(root)
-    for entry in entries:
-        work_base = Path(work_dir).expanduser().resolve() if work_dir else base / '.local' / 'turbo'
-        repro = _entry_repro(entry, base)
-        if repro is not None:
+    chosen_binary = _binary_path(base, binary)
+    if not chosen_binary.is_file():
+        raise SystemExit(f'mega-harness: Sunrise binary not found: {chosen_binary} '
+                         '(pass --binary or set TURBO_BINARY)')
+    provenance = parity_paths.provenance(base, chosen_binary)
+    with Session(base, chosen_binary, timeout=timeout) as session:
+        for entry in entries:
+            repro = _entry_repro(entry, base)
+            if repro is not None:
+                if not repro.is_file():
+                    missing_repros.append(entry['id'])
+                    continue
+                try:
+                    data = parity_case_executor.load(repro)
+                except SystemExit as error:
+                    invalid_repros.append(entry['id'])
+                    results.append({'cluster': entry['id'], 'repro': str(repro),
+                                    'error': str(error)})
+                    continue
+                case = prepare_case(data.get('case') or {})
+                if case.get('id') != entry['id']:
+                    id_mismatch.append(entry['id'])
+                    continue
+            else:
+                cluster = by_id.get(entry['id'])
+                if cluster is None:
+                    missing.append(entry['id'])
+                    continue
+                case = prepare_case(cluster)
             checked += 1
-            if not repro.is_file():
-                missing_repros.append(entry['id'])
+            try:
+                if repro is not None:
+                    result = execute_case_data(session, repro, timeout=timeout)
+                else:
+                    result = execute_case(session, case, provenance=provenance,
+                                          timeout=timeout)
+            except SystemExit as error:
+                incomplete_reports.append(entry['id'])
+                results.append({'cluster': entry['id'], 'error': str(error)})
                 continue
-            code, signatures, log, report_valid, failed = _run_repro_witness(
-                repro, binary, base, work_base, timeout)
+            expected_case = entry.get('case') or entry['id']
+            if expected_case != result.case:
+                id_mismatch.append(entry['id'])
+            expected_ids = _entry_observations(entry)
+            if expected_ids is None:
+                missing_ids.append(entry['id'])
+            elif expected_ids != set(result.op_ids):
+                id_mismatch.append(entry['id'])
             witness = _entry_witness(entry)
-            produced = {tuple(signature) for signature in signatures}
-            matched = bool(witness) and witness <= produced
-            results.append({'cluster': entry['id'], 'repro': str(repro), 'exit': code,
-                            'signatures': signatures, 'report_valid': report_valid,
-                            'failed': failed, 'witness_matched': matched, 'log': _tail(log)})
             if not witness:
                 missing_witness.append(entry['id'])
-            elif not report_valid:
-                incomplete_reports.append(entry['id'])
-            elif matched or code != 0 or failed:
+            produced = result.signatures
+            matched = bool(witness) and witness <= produced
+            reproduces = case_failed(result) or matched
+            observation = result.witness
+            state_ok = bool(observation.get('changed'))
+            row = result.as_dict(case) | {'repro': str(repro) if repro else None,
+                                          'witness_matched': matched}
+            results.append(row)
+            if reproduces or not result.setup_clean:
                 still.append(entry['id'])
-            else:
+            elif expected_ids is None or expected_case != result.case:
+                continue
+            elif expected_ids != set(result.op_ids) or not witness:
+                continue
+            elif observation.get('suspect') or (observation.get('advances') and not state_ok):
+                noop.append(entry['id'])
+            elif state_ok:
                 fixed.append(entry['id'])
-            continue
-        cluster = by_id.get(entry['id'])
-        if cluster is None:
-            continue
-        checked += 1
-        case_work = _unique_dir(work_base, f'recheck-{_slug(entry["id"])}-')
-        case = run_matrix({'domain': 'quarantine', 'clusters': [cluster]}, binary=binary,
-                          work_dir=case_work, include_quarantined=True, isolate=False,
-                          keep_work=True, timeout=timeout, quiet=True, minimize=False,
-                          verify_noop=True, write_last=False, root=base)
-        row = case['results'][0]
-        results.append(row)
-        observation = row.get('noop') or {}
-        reproduces = bool(row['mismatches'])
-        transition = (not observation.get('advances')) or bool(observation.get('changed'))
-        if reproduces or case_run_failed(case):
-            still.append(entry['id'])
-        elif observation.get('suspect') or not transition:
-            noop.append(entry['id'])
-        else:
-            fixed.append(entry['id'])
-    report = {'schema': 3, 'checked': checked, 'fixed': fixed, 'still_failing': still,
+            else:
+                noop.append(entry['id'])
+    if auto_unquarantine and fixed:
+        promoted = []
+        for entry_id in fixed:
+            if _promote_locked(path, entry_id, snapshots.get(entry_id, '')):
+                promoted.append(entry_id)
+            else:
+                stale.append(entry_id)
+        fixed = promoted
+    report = {'schema': 4, 'checked': checked, 'fixed': fixed, 'still_failing': still,
               'noop_suspects': noop, 'missing_from_matrices': missing,
-              'missing_repros': missing_repros, 'missing_witness': missing_witness,
-              'incomplete_reports': incomplete_reports, 'results': results,
+              'missing_repros': missing_repros, 'invalid_repros': invalid_repros,
+              'missing_witness': missing_witness, 'missing_observations': missing_ids,
+              'id_mismatch': id_mismatch, 'incomplete_reports': incomplete_reports,
+              'stale_entries': stale, 'results': results,
               'work_dir': str(Path(work_dir).expanduser().resolve()) if work_dir else None}
-    report['ok'] = not (still or noop or missing or missing_repros
-                        or missing_witness or incomplete_reports)
+    report['ok'] = not (still or noop or missing or missing_repros or invalid_repros
+                        or missing_witness or missing_ids or id_mismatch
+                        or incomplete_reports or stale)
     report_path = RECHECK_REPORT if root is None else (
         _root(root) / '.local' / 'turbo' / 'quarantine-recheck.json')
     _atomic_write(report_path, json.dumps(report, indent=2) + '\n')
-    if auto_unquarantine and fixed:
-        promoted = set(fixed)
-        remaining = [item for item in raw
-                     if (item.get('id') if isinstance(item, dict) else item) not in promoted]
-        _atomic_write(path, json.dumps(remaining, indent=2) + '\n')
     if not quiet:
         print(f'quarantine recheck: {len(still)} still fail, {len(noop)} no-op suspects, '
               f'{len(fixed)} verified fixed'
               + (f', {len(missing)} not in a matrix' if missing else '')
               + (f', {len(missing_repros)} repro missing' if missing_repros else '')
               + (f', {len(missing_witness)} witness missing' if missing_witness else '')
-              + (f', {len(incomplete_reports)} report incomplete' if incomplete_reports else ''))
-        for qid in fixed:
-            print(f'  VERIFIED / READY TO PROMOTE {qid}')
-        for qid in still:
-            print(f'  still failing {qid}')
-        for qid in noop:
-            print(f'  no-op suspect {qid}')
-        for qid in missing:
-            print(f'  no matrix case {qid}')
-        for qid in missing_repros:
-            print(f'  repro file missing {qid}')
-        for qid in missing_witness:
-            print(f'  witness missing {qid}')
-        for qid in incomplete_reports:
-            print(f'  report incomplete {qid}')
-        if auto_unquarantine and fixed:
-            print(f'auto-unquarantined {len(fixed)} verified case(s)')
+              + (f', {len(missing_ids)} observation ids missing' if missing_ids else '')
+              + (f', {len(id_mismatch)} id mismatch' if id_mismatch else '')
+              + (f', {len(incomplete_reports)} report incomplete' if incomplete_reports else '')
+              + (f', {len(stale)} stale' if stale else ''))
+        for entry_id in fixed:
+            print(f'  VERIFIED / READY TO PROMOTE {entry_id}')
+        for entry_id in still:
+            print(f'  still failing {entry_id}')
+        for entry_id in noop:
+            print(f'  no-op suspect {entry_id}')
+        for entry_id in missing:
+            print(f'  no matrix case {entry_id}')
+        for entry_id in missing_repros:
+            print(f'  repro file missing {entry_id}')
+        for entry_id in missing_witness:
+            print(f'  witness missing {entry_id}')
+        for entry_id in missing_ids:
+            print(f'  observation ids missing {entry_id}')
+        for entry_id in id_mismatch:
+            print(f'  id mismatch {entry_id}')
+        for entry_id in incomplete_reports:
+            print(f'  report incomplete {entry_id}')
+        for entry_id in stale:
+            print(f'  stale entry {entry_id}')
     return report
 
 
@@ -1286,28 +1721,35 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--matrix', type=Path, help='matrix JSON from gen_parity_matrix.py')
-    parser.add_argument('--inline', help='inline matrix JSON (used by generated repros)')
-    parser.add_argument('--root', help='Sunrise checkout root (default: SUNRISE_ROOT, git root, or cwd)')
-    parser.add_argument('--binary', type=Path)
+    parser.add_argument('--inline', help='inline matrix JSON (used by data-backed repros)')
+    parser.add_argument('--root',
+                        help='Sunrise checkout root; precedence --root, SUNRISE_ROOT, git root, cwd')
+    parser.add_argument('--binary', type=Path,
+                        help='Sunrise binary; default TURBO_BINARY, then the checkout CARGO_TARGET_DIR')
     parser.add_argument('--work-dir', type=Path)
     parser.add_argument('--only')
     parser.add_argument('--include-quarantined', action='store_true')
-    parser.add_argument('--no-isolate', action='store_true')
     parser.add_argument('--keep-work', action='store_true')
     parser.add_argument('--timeout', type=int, default=3600)
-    parser.add_argument('--no-ddmin', action='store_true', help='do not shrink failing clusters')
+    shrink = parser.add_mutually_exclusive_group()
+    shrink.add_argument('--minimize', dest='minimize', action='store_true',
+                        help='shrink a failing case to a verified stable-id subsequence (default)')
+    shrink.add_argument('--no-minimize', '--no-ddmin', dest='minimize', action='store_false',
+                        help='keep the full failing case instead of shrinking it')
+    parser.set_defaults(minimize=True)
     parser.add_argument('--ddmin-max-runs', type=int, default=24,
                         help='cap the re-runs used to minimize one failing plot')
-    parser.add_argument('--ddmin-timeout', type=int, help='per-probe timeout during ddmin')
+    parser.add_argument('--ddmin-timeout', type=int, help='per-probe timeout during minimization')
     parser.add_argument('--verify-non-noop', action='store_true',
                         help='flag tick plots whose output never changes state')
     parser.add_argument('--check-order-independence', action='store_true',
-                        help='run the batch forward and reversed and compare raw records')
-    parser.add_argument('--order-seed', type=int, help='permutation seed for the reversed run')
+                        help='run forward and in a seeded permutation; compare stable-id records')
+    parser.add_argument('--order-seed', type=int,
+                        help='seed for the seeded permutation used by the reversed run')
     parser.add_argument('--recheck-quarantine', action='store_true',
                         help='re-run every case in tools/quarantine.json')
     parser.add_argument('--auto-unquarantine', action='store_true',
-                        help='remove verified fixed cases from tools/quarantine.json')
+                        help='remove verified fixed cases from tools/quarantine.json under the lock')
     args = parser.parse_args(argv)
     matrix = None
     if args.inline:
@@ -1329,10 +1771,10 @@ def main(argv=None):
     only = [s for s in (args.only or '').split(',') if s]
     result = run_matrix(matrix, binary=args.binary, work_dir=args.work_dir, only=only,
                         include_quarantined=args.include_quarantined,
-                        isolate=not args.no_isolate, keep_work=args.keep_work,
-                        timeout=args.timeout, minimize=not args.no_ddmin,
-                        ddmin_max_runs=args.ddmin_max_runs, ddmin_timeout=args.ddmin_timeout,
-                        verify_noop=args.verify_non_noop, root=args.root)
+                        keep_work=args.keep_work, timeout=args.timeout,
+                        minimize=args.minimize, ddmin_max_runs=args.ddmin_max_runs,
+                        ddmin_timeout=args.ddmin_timeout, verify_noop=args.verify_non_noop,
+                        root=args.root)
     raise SystemExit(1 if run_failed(result) else 0)
 
 
