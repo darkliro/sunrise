@@ -1,26 +1,17 @@
 #!/usr/bin/env python3
-"""Portable path resolution for the parity-turbo tooling.
-
-One checkout owns everything a run uses: the data root carries
-``.local/port-ledger/ledger.json`` (the same convention as parity-gap-finder),
-``.local/sunrise-client/<version>`` holds the prepared resources, ``tools/``
-holds the oracle scripts and the Cargo target directory holds the binary.
-Resolution order for the root: ``--root``, ``SUNRISE_ROOT``, git toplevel,
-cwd/parents, then a prepared sibling directory.  No absolute build-machine
-path is compiled in.
-
-The binary is never taken from a sibling checkout's build: it comes from this
-root's Cargo target (``CARGO_TARGET_DIR`` when set, ``<root>/target``
-otherwise) unless ``TURBO_BINARY`` names one explicitly.  ``provenance``
-records the root, its git head and the binary's digest, so a report can name
-the exact source/binary pair it ran.
-"""
+"""Portable path resolution for the parity-turbo tooling: one checkout owns its sources, resources and binary."""
 from __future__ import annotations
 
 import hashlib
 import os
 import subprocess
+import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools import lab  # noqa: E402
 
 LEDGER_REL = Path(".local/port-ledger/ledger.json")
 
@@ -66,7 +57,7 @@ def resolve_root(explicit=None, start=None) -> Path:
 
 
 def prepared(root=None) -> Path:
-    return resolve_root(root) / ".local" / "sunrise-client" / "26.3"
+    return resolve_root(root) / lab.RESOURCES.relative_to(lab.ROOT)
 
 
 def ledger(root=None) -> Path:
@@ -97,7 +88,7 @@ def binary(root=None) -> Path:
     if env:
         return Path(env).expanduser().resolve()
     target = cargo_target(root)
-    return (target / "fast" / "sunrise-client").resolve()
+    return lab.binary(target / "fast", "sunrise-client").resolve()
 
 
 def git_head(root=None):
