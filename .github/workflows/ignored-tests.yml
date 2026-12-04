@@ -169,47 +169,40 @@ jobs:
         run: |
           python3 tools/ci/with_xvfb.py python3 tools/test_glint_parity.py --record-only
           echo "SUNRISE_ITEM_GLINT_WITNESS=$PWD/.local/witness/26.3/glint/witness.json" >> "$GITHUB_ENV"
-      # The NeoForge parity test reads 26.3's generated tags from SUNRISE_NEOFORGE_ROOT and only fetches
-      # them via ureq (which lacks proxy support on Dyna runners, daily 46289663950) when unset.
-      # Seed the pinned tarball in DYNA_CI_KEEP and expose SUNRISE_NEOFORGE_ROOT.
+      # Seed the pinned NeoForge tarball in cache and expose SUNRISE_NEOFORGE_ROOT for sunrise-world's tag test.
       - name: Prepare NeoForge's generated convention tags
         if: matrix.shard == 'sunrise-world'
         env:
           NEOFORGE_COMMIT: bfed31772c6bc92db201d36421b1a90e428227af
           NEOFORGE_SHA256: d1717a220ed3c4c897a6f37d85a749945c8e0733f1b3b7ac36259e8bb248cb0c
         run: |
-          [ -n "${DYNA_CI_KEEP:-}" ] || exit 0   # GitHub-hosted: keep existing test-time fetch
-          root="$DYNA_CI_KEEP/neoforge/$NEOFORGE_COMMIT"
-          data="$root/src/generated/resources/data"
-          if [ ! -d "$data" ]; then
+          cache_dir="${DYNA_CI_KEEP:-$RUNNER_TEMP}/neoforge"
+          archive="$cache_dir/$NEOFORGE_COMMIT.tar.gz"
+          if ! [ -f "$archive" ] || ! echo "$NEOFORGE_SHA256  $archive" | sha256sum -c --quiet; then
             # One publisher per revision; flock is released on exit or SIGKILL, so a stale file never blocks.
-            mkdir -p "$DYNA_CI_KEEP/neoforge"
-            exec 9>"$DYNA_CI_KEEP/neoforge/$NEOFORGE_COMMIT.publish.lock"
+            mkdir -p "$cache_dir"
+            exec 9>"$cache_dir/$NEOFORGE_COMMIT.publish.lock"
             if ! flock -w 600 9; then
-              if ! [ -d "$data" ]; then
+              if ! [ -f "$archive" ] || ! echo "$NEOFORGE_SHA256  $archive" | sha256sum -c --quiet; then
                 echo "::error::timed out waiting for another job to publish NeoForge $NEOFORGE_COMMIT"
                 exit 1
               fi
             fi
-            # Re-check under the lock: the winner may have published while this job waited.
-            if [ ! -d "$data" ]; then
-              archive="$DYNA_CI_KEEP/neoforge/$NEOFORGE_COMMIT.tar.gz"
-              if [ ! -f "$archive" ]; then
-                tmp_archive="$archive.new.$$"
-                curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
-                  -o "$tmp_archive" "https://github.com/neoforged/NeoForge/archive/$NEOFORGE_COMMIT.tar.gz" 9>&-
-                echo "$NEOFORGE_SHA256  $tmp_archive" | sha256sum -c --quiet
-                mv -f "$tmp_archive" "$archive"
-              fi
-              stage="$root.new.$$"
-              rm -rf "$stage" && mkdir -p "$stage"
-              tar -xzf "$archive" -C "$stage" --strip-components=1 9>&-
-              # One rename publishes a complete stage; a tree that passed the check is never removed.
-              rm -rf "$root"
-              mv -T "$stage" "$root"
+            # Re-check under the lock: replace a missing or corrupt cached archive.
+            if ! [ -f "$archive" ] || ! echo "$NEOFORGE_SHA256  $archive" | sha256sum -c --quiet; then
+              tmp_archive="$archive.new.$$"
+              curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+                -o "$tmp_archive" "https://github.com/neoforged/NeoForge/archive/$NEOFORGE_COMMIT.tar.gz" 9>&-
+              echo "$NEOFORGE_SHA256  $tmp_archive" | sha256sum -c --quiet
+              mv -f "$tmp_archive" "$archive"
             fi
             exec 9>&-
           fi
+          echo "$NEOFORGE_SHA256  $archive" | sha256sum -c --quiet \
+            || { echo "::error::NeoForge archive failed SHA-256 verification: $archive"; exit 1; }
+          root="$RUNNER_TEMP/neoforge-$NEOFORGE_COMMIT"
+          rm -rf "$root" && mkdir -p "$root"
+          tar -xzf "$archive" -C "$root" --strip-components=1
           echo "SUNRISE_NEOFORGE_ROOT=$root" >> "$GITHUB_ENV"
       - name: Run the ignored tests that need prepared data
         env:
