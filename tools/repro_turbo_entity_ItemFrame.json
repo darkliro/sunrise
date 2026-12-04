@@ -1,0 +1,526 @@
+{
+  "schema": 1,
+  "case": {
+    "id": "entity:ItemFrame",
+    "label": "ItemFrame mob-only tags drift",
+    "kind": "repro",
+    "plot": 0,
+    "isolation": "batchable",
+    "postconditions": [],
+    "ops": [
+      {
+        "op": "sync_randoms",
+        "uniquifier": 79530,
+        "entity_id": 7953000,
+        "level_seed": 7953
+      },
+      {
+        "op": "cmd",
+        "cmd": "/summon minecraft:item_frame 7.5 201 7.5 {Tags:[\"repro\"],Item:{id:\"minecraft:oak_planks\",count:1},Rotation:3}",
+        "label": "summon",
+        "record": false
+      },
+      {
+        "op": "cmd",
+        "cmd": "/execute if entity @e[type=minecraft:item_frame,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1]",
+        "label": "identity-summon",
+        "expect_result": 1
+      },
+      {
+        "op": "cmd",
+        "cmd": "/data get entity @e[type=minecraft:item_frame,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] NoAI",
+        "label": "witness-NoAI"
+      }
+    ],
+    "op_ids": [
+      "entity:ItemFrame/identity-summon",
+      "entity:ItemFrame/witness-NoAI"
+    ]
+  },
+  "groups": [
+    [
+      "__preamble__",
+      [
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_mobs false",
+          "label": "rule-spawn_mobs",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule mob_drops false",
+          "label": "rule-mob_drops",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule entity_drops false",
+          "label": "rule-entity_drops",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule advance_time false",
+          "label": "rule-advance_time",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule advance_weather false",
+          "label": "rule-advance_weather",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_wandering_traders false",
+          "label": "rule-spawn_wandering_traders",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_patrols false",
+          "label": "rule-spawn_patrols",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_phantoms false",
+          "label": "rule-spawn_phantoms",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_wardens false",
+          "label": "rule-spawn_wardens",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule show_advancement_messages false",
+          "label": "rule-show_advancement_messages",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule random_tick_speed 0",
+          "label": "rule-random_tick_speed",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule fire_spread_radius_around_player 0",
+          "label": "rule-fire_spread_radius_around_player",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/difficulty normal",
+          "label": "difficulty",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/time set 1000",
+          "label": "time",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamemode creative @s",
+          "label": "owner-mode",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/kill @e[type=!player]",
+          "label": "kill-leftovers",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_mobs",
+          "label": "check-spawn_mobs",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule mob_drops",
+          "label": "check-mob_drops",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule entity_drops",
+          "label": "check-entity_drops",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule advance_time",
+          "label": "check-advance-time",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule advance_weather",
+          "label": "check-advance-weather",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_wandering_traders",
+          "label": "check-spawn_wandering_traders",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_patrols",
+          "label": "check-spawn-patrols",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_phantoms",
+          "label": "check-spawn_phantoms",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_wardens",
+          "label": "check-spawn_wardens",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule show_advancement_messages",
+          "label": "check-show-advancement-messages",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule random_tick_speed",
+          "label": "check-random_tick_speed",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule fire_spread_radius_around_player",
+          "label": "check-fire-spread-radius",
+          "expect_result": 0
+        },
+        {
+          "op": "cmd",
+          "cmd": "/difficulty",
+          "label": "check-difficulty",
+          "expect_result": 2
+        },
+        {
+          "op": "cmd",
+          "cmd": "/time query time",
+          "label": "check-time",
+          "expect_result": 1000
+        },
+        {
+          "op": "cmd",
+          "cmd": "/weather clear 1t",
+          "label": "check-weather",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/forceload add -16 0",
+          "label": "control-force",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/forceload add 0 0",
+          "label": "plot-0-force",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/fill -16 199 0 -1 199 15 stone",
+          "label": "control-floor"
+        },
+        {
+          "op": "cmd",
+          "cmd": "/fill -16 200 0 -1 204 15 air",
+          "label": "control-air"
+        },
+        {
+          "op": "cmd",
+          "cmd": "/execute if block -8 199 8 stone",
+          "label": "control-floor-check",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/execute if block -8 202 8 air",
+          "label": "control-air-check",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/fill 0 199 0 15 199 15 stone",
+          "label": "plot-0-floor"
+        },
+        {
+          "op": "cmd",
+          "cmd": "/fill 0 200 0 15 204 15 air",
+          "label": "plot-0-air"
+        },
+        {
+          "op": "cmd",
+          "cmd": "/execute if block 8 199 8 stone",
+          "label": "plot-0-floor-check",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/execute if block 8 202 8 air",
+          "label": "plot-0-air-check",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/fill 0 200 0 15 202 0 barrier",
+          "label": "plot-0-wall-s"
+        },
+        {
+          "op": "cmd",
+          "cmd": "/fill 0 200 15 15 202 15 barrier",
+          "label": "plot-0-wall-n"
+        },
+        {
+          "op": "cmd",
+          "cmd": "/fill 0 200 0 0 202 15 barrier",
+          "label": "plot-0-wall-w"
+        },
+        {
+          "op": "cmd",
+          "cmd": "/fill 15 200 0 15 202 15 barrier",
+          "label": "plot-0-wall-e"
+        },
+        {
+          "op": "cmd",
+          "cmd": "/execute if block 8 200 0 barrier",
+          "label": "plot-0-wall-s-check",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/execute if block 8 200 15 barrier",
+          "label": "plot-0-wall-n-check",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/execute if block 0 200 8 barrier",
+          "label": "plot-0-wall-w-check",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/execute if block 15 200 8 barrier",
+          "label": "plot-0-wall-e-check",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/tp @s -8.5 201 8.5 0 0",
+          "label": "owner-position",
+          "record": false
+        },
+        {
+          "op": "settle",
+          "required_chunks": [
+            [
+              0,
+              0
+            ],
+            [
+              -1,
+              0
+            ]
+          ]
+        },
+        {
+          "op": "tick",
+          "n": 2
+        },
+        {
+          "op": "cmd",
+          "cmd": "/kill @e[type=!player]",
+          "label": "kill-after-settle",
+          "record": false
+        }
+      ]
+    ],
+    [
+      "entity:ItemFrame",
+      [
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_mobs false",
+          "label": "reset-spawn_mobs",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule mob_drops false",
+          "label": "reset-mob_drops",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule entity_drops false",
+          "label": "reset-entity_drops",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule advance_time false",
+          "label": "reset-advance_time",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule advance_weather false",
+          "label": "reset-advance_weather",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_wandering_traders false",
+          "label": "reset-spawn_wandering_traders",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_patrols false",
+          "label": "reset-spawn_patrols",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_phantoms false",
+          "label": "reset-spawn_phantoms",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule spawn_wardens false",
+          "label": "reset-spawn_wardens",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule show_advancement_messages false",
+          "label": "reset-show_advancement_messages",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule random_tick_speed 0",
+          "label": "reset-random_tick_speed",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamerule fire_spread_radius_around_player 0",
+          "label": "reset-fire_spread_radius_around_player",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/difficulty normal",
+          "label": "reset-difficulty",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/time set 1000",
+          "label": "reset-time",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/weather clear 1t",
+          "label": "reset-weather",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/tick unfreeze",
+          "label": "reset-tick-state",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/worldborder center 0 0",
+          "label": "reset-worldborder-center",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/worldborder set 29999984",
+          "label": "reset-worldborder-size",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/gamemode creative @s",
+          "label": "reset-gamemode",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/tp @s -8.5 201 8.5 0 0",
+          "label": "reset-owner-position",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/kill @e[type=!player]",
+          "label": "reset-entities",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/scoreboard players reset *",
+          "label": "reset-scoreboard-players",
+          "record": false
+        },
+        {
+          "op": "sync_randoms",
+          "uniquifier": 79530,
+          "entity_id": 7953000,
+          "level_seed": 7953
+        },
+        {
+          "op": "cmd",
+          "cmd": "/summon minecraft:item_frame 7.5 201 7.5 {Tags:[\"repro\"],Item:{id:\"minecraft:oak_planks\",count:1},Rotation:3}",
+          "label": "summon",
+          "record": false
+        },
+        {
+          "op": "cmd",
+          "cmd": "/execute if entity @e[type=minecraft:item_frame,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1]",
+          "label": "identity-summon",
+          "expect_result": 1
+        },
+        {
+          "op": "cmd",
+          "cmd": "/data get entity @e[type=minecraft:item_frame,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] NoAI",
+          "label": "witness-NoAI"
+        }
+      ]
+    ]
+  ],
+  "args": {
+    "limit": 500
+  },
+  "provenance": {}
+}

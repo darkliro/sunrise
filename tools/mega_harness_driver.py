@@ -710,6 +710,7 @@ class CaseResult:
     mismatches: tuple[dict, ...]
     setup_mismatches: tuple[dict, ...]
     setup_clean: bool
+    prerequisites: tuple[dict, ...] = field(default_factory=tuple)
     witness: dict = field(default_factory=dict)
     exit_code: int | None = None
     error: str | None = None
@@ -738,6 +739,7 @@ class CaseResult:
             'signatures': [list(signature) for signature in sorted(self.signatures)],
             'setup_clean': self.setup_clean,
             'setup_mismatches': len(self.setup_mismatches),
+            'prerequisites': list(self.prerequisites),
             'witness': self.witness,
             'exit': self.exit_code,
             'error': self.error,
@@ -745,8 +747,39 @@ class CaseResult:
 
 
 def case_failed(result):
-    """The one failure predicate: an error, a case mismatch or an unclean shared setup."""
-    return bool(result.error or result.mismatches or result.setup_mismatches or not result.setup_clean)
+    """The one failure predicate: an error, a case/prerequisite mismatch or an unclean setup."""
+    return bool(result.error or result.mismatches or result.prerequisites
+                or result.setup_mismatches or not result.setup_clean)
+
+
+def prerequisite_failures(case, observations):
+    """Positive observations the fixture promised in vanilla: expect_result, light and require_any."""
+    failures = []
+    observed = {}
+    for op, item in zip(_recorded_ops(case), observations):
+        record = item.vanilla if isinstance(item, Observation) else item
+        label = _label(op)
+        results = record.get('results') or []
+        value = results[0][0] if results and isinstance(results[0], list) and results[0] else None
+        observed[label] = value
+        expected = op.get('expect_result')
+        if expected is not None and value is not bool(expected):
+            failures.append({'label': label, 'reason': f'expected result {expected}',
+                             'observed': value})
+        light = op.get('expect_light')
+        if light is not None:
+            levels = [row[1] for row in record.get('results') or ()
+                      if isinstance(row, list) and len(row) == 2]
+            if (len(levels) != len(light)
+                    or any(want is not None and got != want
+                           for want, got in zip(light, levels))):
+                failures.append({'label': label, 'reason': f'expected light {light}',
+                                 'observed': record.get('results')})
+    required = case.get('require_any') or ()
+    if required and not any(observed.get(label) is True for label in required):
+        failures.append({'label': ', '.join(required),
+                         'reason': 'missing intended vanilla transition', 'observed': False})
+    return failures
 
 
 def build_case_result(case, observations, mismatches, setup_mismatches, setup_clean, exit_code):
@@ -756,6 +789,7 @@ def build_case_result(case, observations, mismatches, setup_mismatches, setup_cl
         case=case['id'], isolation=case['isolation'], op_ids=tuple(case['op_ids']),
         observations=tuple(observations), mismatches=tuple(mismatches),
         setup_mismatches=tuple(setup_mismatches), setup_clean=setup_clean,
+        prerequisites=tuple(prerequisite_failures(case, observations)),
         witness=witness, exit_code=exit_code)
 
 
@@ -767,6 +801,7 @@ def verify_non_noop(case, labels, records):
     if not advances:
         return {'suspect': False, 'changed': [], 'advances': False,
                 'reason': 'not a tick/state plot'}
+    commands = {_label(op): op.get('cmd') for op in ops if _recorded(op)}
     pairs = {}
     for label, record in zip(labels, records):
         if label.startswith('before') or label.endswith('-before') or label.endswith('_before'):
@@ -782,15 +817,24 @@ def verify_non_noop(case, labels, records):
         key = re.sub(r'[-_](?:before|after)(?:-\d+)?$', '', key)
         key = re.sub(r'-\d+$', '', key)
         # Typed equality: int-vs-float and -0.0-vs-0.0 are different states.
-        pairs.setdefault(key, {})[side] = _json_exact(
+        pairs.setdefault(key, {})[side] = (
             [record.get('messages'), record.get('results'),
-             record.get('components'), record.get('state')])
+             record.get('components'), record.get('state')],
+            commands.get(label))
+
+    def moved(sides):
+        (left, left_cmd), (right, right_cmd) = sides['before'], sides['after']
+        if _json_exact(left) != _json_exact(right):
+            return True
+        # Two exclusive state predicates that both pass prove the state changed.
+        return bool(left_cmd and right_cmd and left_cmd != right_cmd
+                    and left[1] == right[1] == [[True, 1]])
     changed = sorted(key for key, sides in pairs.items()
                      if sides.get('before') is not None and sides.get('after') is not None
-                     and sides['before'] != sides['after'])
+                     and moved(sides))
     if kind == 'random_tick':
         # Compare real state: an outcome is movement unless it is a declared no-change baseline.
-        baseline = set(cluster.get('baseline') or ())
+        baseline = set(case.get('baseline') or ())
         for label, record in zip(labels, records):
             if not re.search(r'outcome-\d+$', label) or label in baseline:
                 continue
@@ -1106,6 +1150,10 @@ def minimize_case(case, run_subset, target, max_runs=24):
     if len(recorded) < 2 or not target:
         return case, {'runs': 0, 'minimal': False, 'verified': False}
     wanted = frozenset(tuple(item) for item in target)
+    required_labels = set(case.get('require_any') or ()) | set(case.get('baseline') or ())
+    required = [op for op in recorded if _label(op) in required_labels]
+    required_ids = {id(op) for op in required}
+    optional = [op for op in recorded if id(op) not in required_ids]
     calls = 0
 
     def reproduces(subset):
@@ -1129,15 +1177,15 @@ def minimize_case(case, run_subset, target, max_runs=24):
         return case, {'runs': calls, 'minimal': False, 'verified': False}
 
     def test(subset):
-        return reproduces(subset)
+        return reproduces([*subset, *required])
 
     try:
-        reduced = ddmin(recorded, test)
+        reduced = ddmin(optional, test)
     except _DdminBudget:
         return case, {'runs': calls, 'minimal': False, 'verified': False}
-    minimized = subgroup(case, reduced)
+    minimized = subgroup(case, [*reduced, *required])
     try:
-        verified = reproduces(reduced)
+        verified = reproduces([*reduced, *required])
     except _DdminBudget:
         return case, {'runs': calls, 'minimal': False, 'verified': False}
     minimal = verified and len(_recorded_ops(minimized)) < len(recorded)
@@ -1266,6 +1314,18 @@ def run_matrix(matrix, binary=None, work_dir=None, only=None, include_quarantine
     if not clusters:
         raise SystemExit('mega-harness: no clusters selected')
     prepared = validate_matrix(clusters)
+    try:
+        from tools import gen_parity_matrix as gen
+    except ImportError:
+        gen = None
+    if gen is not None:
+        problems = gen.validate_matrix({'clusters': clusters})
+        if problems:
+            raise SystemExit('mega-harness: invalid matrix: ' + '; '.join(problems[:8]))
+    for case in prepared:
+        if case.get('kind') == 'random_tick' or any(
+                op.get('op') == 'random_tick' for op in case['ops']):
+            check_isolation(case)
     if shuffle_seed is not None:
         random.Random(shuffle_seed).shuffle(prepared)
 
@@ -1337,6 +1397,8 @@ def run_matrix(matrix, binary=None, work_dir=None, only=None, include_quarantine
         'records': report_commands,
         'passed': max(0, report_commands - total_mismatches),
         'failed_clusters': [result.case for result in failed],
+        'prerequisite_failures': [{'cluster': result.case, **failure}
+                                  for result in results for failure in result.prerequisites],
         'preamble': {'group': PREAMBLE_GROUP, 'records': 0, 'mismatches': setup_rows},
         'unattributed': [],
         'quarantined_skipped': skipped,
@@ -1368,6 +1430,10 @@ def run_matrix(matrix, binary=None, work_dir=None, only=None, include_quarantine
                 for mismatch in row['mismatches']:
                     for line in mismatch.get('diff', [])[:20]:
                         print(f'    {row["cluster"]}:{mismatch["label"]} | {line}', flush=True)
+        for result in results:
+            for failure in result.prerequisites:
+                print(f'  PREREQUISITE {result.case}: {failure["reason"]}: '
+                      f'{failure["label"]}', flush=True)
         for mismatch in setup_rows:
             print(f'  PREAMBLE FAIL {mismatch["label"]} [{mismatch["kind"]}]', flush=True)
             for line in mismatch.get('diff', [])[:10]:
@@ -1593,7 +1659,7 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
     by_id = {cluster['id']: cluster for cluster in source['clusters']}
     missing, missing_repros, missing_witness, missing_ids = [], [], [], []
     id_mismatch, incomplete_reports, invalid_repros = [], [], []
-    checked, fixed, still, noop, stale = 0, [], [], [], []
+    checked, fixed, still, mismatched, noop, stale = 0, [], [], [], [], []
     results = []
     base = _root(root)
     chosen_binary = _binary_path(base, binary)
@@ -1649,14 +1715,17 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
                 missing_witness.append(entry['id'])
             produced = result.signatures
             matched = bool(witness) and witness <= produced
-            reproduces = case_failed(result) or matched
             observation = result.witness
             state_ok = bool(observation.get('changed'))
             row = result.as_dict(case) | {'repro': str(repro) if repro else None,
                                           'witness_matched': matched}
             results.append(row)
-            if reproduces or not result.setup_clean:
+            if result.setup_mismatches or not result.setup_clean:
                 still.append(entry['id'])
+            elif matched:
+                still.append(entry['id'])
+            elif case_failed(result):
+                mismatched.append(entry['id'])
             elif expected_ids is None or expected_case != result.case:
                 continue
             elif expected_ids != set(result.op_ids) or not witness:
@@ -1675,15 +1744,16 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
             else:
                 stale.append(entry_id)
         fixed = promoted
-    report = {'schema': 4, 'checked': checked, 'fixed': fixed, 'still_failing': still,
-              'noop_suspects': noop, 'missing_from_matrices': missing,
-              'missing_repros': missing_repros, 'invalid_repros': invalid_repros,
-              'missing_witness': missing_witness, 'missing_observations': missing_ids,
-              'id_mismatch': id_mismatch, 'incomplete_reports': incomplete_reports,
-              'stale_entries': stale, 'results': results,
+    report = {'schema': 5, 'checked': checked, 'fixed': fixed, 'still_failing': still,
+              'mismatched_failures': mismatched, 'noop_suspects': noop,
+              'missing_from_matrices': missing, 'missing_repros': missing_repros,
+              'invalid_repros': invalid_repros, 'missing_witness': missing_witness,
+              'missing_observations': missing_ids, 'id_mismatch': id_mismatch,
+              'incomplete_reports': incomplete_reports, 'stale_entries': stale,
+              'results': results,
               'work_dir': str(Path(work_dir).expanduser().resolve()) if work_dir else None}
-    report['ok'] = not (still or noop or missing or missing_repros or invalid_repros
-                        or missing_witness or missing_ids or id_mismatch
+    report['ok'] = not (still or mismatched or noop or missing or missing_repros
+                        or invalid_repros or missing_witness or missing_ids or id_mismatch
                         or incomplete_reports or stale)
     report_path = RECHECK_REPORT if root is None else (
         _root(root) / '.local' / 'turbo' / 'quarantine-recheck.json')
@@ -1691,6 +1761,7 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
     if not quiet:
         print(f'quarantine recheck: {len(still)} still fail, {len(noop)} no-op suspects, '
               f'{len(fixed)} verified fixed'
+              + (f', {len(mismatched)} different failure' if mismatched else '')
               + (f', {len(missing)} not in a matrix' if missing else '')
               + (f', {len(missing_repros)} repro missing' if missing_repros else '')
               + (f', {len(missing_witness)} witness missing' if missing_witness else '')
@@ -1702,6 +1773,8 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
             print(f'  VERIFIED / READY TO PROMOTE {entry_id}')
         for entry_id in still:
             print(f'  still failing {entry_id}')
+        for entry_id in mismatched:
+            print(f'  different failure {entry_id}')
         for entry_id in noop:
             print(f'  no-op suspect {entry_id}')
         for entry_id in missing:

@@ -454,6 +454,23 @@ class DdminTests(unittest.TestCase):
         self.assertTrue(stats['verified'])
         self.assertGreater(stats['runs'], 0)
 
+    def test_required_labels_survive_reduction(self):
+        case = self.case()
+        case['require_any'] = ['b']
+        case['baseline'] = ['c']
+        target = make_result(case, {'entity:Test/a'}).signatures
+
+        def runner(probe):
+            ids = {op['__id'] for op in driver._recorded_ops(probe)}
+            return make_result(probe, {'entity:Test/a'} if
+                               {'entity:Test/a', 'entity:Test/d'} <= ids else ())
+        minimized, stats = driver.minimize_case(case, runner, target, max_runs=24)
+        ids = {op['__id'] for op in driver._recorded_ops(minimized)}
+        self.assertTrue(stats['verified'])
+        self.assertIn('entity:Test/b', ids)
+        self.assertIn('entity:Test/c', ids)
+        self.assertIn('entity:Test/d', ids)
+
     def test_a_different_failure_is_not_accepted(self):
         case = self.case()
         target = {tuple(driver.failure_signature('messages', record('1'), record('2'),
@@ -571,6 +588,15 @@ class PreambleTests(unittest.TestCase):
 
 
 class QuarantineTests(unittest.TestCase):
+    def test_every_entry_pins_a_typed_witness_and_observations(self):
+        entries = json.loads((ROOT / 'tools/quarantine.json').read_text())
+        self.assertEqual(len(entries), 14)
+        for entry in entries:
+            witness = driver._entry_witness(entry)
+            self.assertTrue(witness, entry['id'])
+            self.assertTrue(all(len(item) == 7 and item[1] for item in witness), entry['id'])
+            self.assertTrue(driver._entry_observations(entry), entry['id'])
+
     def case(self, cid='entity:Fixed'):
         return driver.prepare_case({'id': cid, 'plot': 0, 'ops': [
             {'op': 'cmd', 'cmd': '/data get A', 'label': 'a'}]})
@@ -635,10 +661,22 @@ class QuarantineTests(unittest.TestCase):
             self.assertEqual(report['fixed'], [])
             failing = make_result(case, {'entity:Fixed/a'}, changed=['health'])
             report, _, _ = self.run_recheck(tmp, [base], failing)
-            self.assertEqual(report['still_failing'], [case['id']])
+            self.assertEqual(report['mismatched_failures'], [case['id']])
+            self.assertEqual(report['still_failing'], [])
             report, _, _ = self.run_recheck(tmp, [base], make_result(case))
             self.assertEqual(report['noop_suspects'], [case['id']])
             self.assertEqual(report['fixed'], [])
+
+    def test_a_matching_failure_stays_still_failing(self):
+        case = self.case()
+        result = make_result(case, {'entity:Fixed/a'}, changed=['health'])
+        entry = self.entry(case)
+        entry['witness'] = [list(signature) for signature in result.signatures]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.binary(tmp)
+            report, _, _ = self.run_recheck(tmp, [entry], result)
+            self.assertEqual(report['still_failing'], [case['id']])
+            self.assertEqual(report['mismatched_failures'], [])
 
     def test_a_verified_case_is_promoted_under_the_lock_and_keeps_metadata(self):
         case = self.case()
@@ -997,6 +1035,14 @@ class ValidateMatrixTests(unittest.TestCase):
                 ops=[{'op': 'cmd', 'cmd': '/x', 'record': False}])])
         self.assertIn('no recorded op', str(raised.exception))
 
+    def test_duplicate_recorded_witness_labels_are_refused(self):
+        cluster = {'id': 'a', 'plot': 0, 'ops': [
+            {'op': 'cmd', 'cmd': '/a', 'label': 'same'},
+            {'op': 'cmd', 'cmd': '/b', 'label': 'same'}]}
+        problems = matrix.validate_matrix({'clusters': [cluster]})
+        self.assertTrue(any('duplicate recorded witness labels' in problem
+                            for problem in problems), problems)
+
     def test_duplicate_and_reserved_group_ids_are_refused(self):
         with self.assertRaises(SystemExit) as raised:
             driver.validate_matrix([self.cluster('a', 0), self.cluster('a', 1)])
@@ -1186,6 +1232,15 @@ class WitnessTests(unittest.TestCase):
         ]}
         self.assertEqual(driver.prerequisite_failures(cluster, [{'results': [[True, 1]]}]), [])
 
+    def test_light_precondition_requires_the_typed_levels(self):
+        cluster = {'id': 'random_tick:ice', 'ops': [
+            {'op': 'light', 'pos': [0, 200, 0], 'expect_light': [14, None]}]}
+        failures = driver.prerequisite_failures(cluster, [{'results': [[True, 13], [True, 0]]}])
+        self.assertEqual(len(failures), 1)
+        self.assertIn('expected light', failures[0]['reason'])
+        self.assertEqual(driver.prerequisite_failures(
+            cluster, [{'results': [[True, 14], [True, 7]]}]), [])
+
     def test_missing_intended_transition_fails_the_fixture(self):
         cluster = {'id': 'random_tick:ice', 'require_any': ['self-outcome-1', 'self-outcome-2'], 'ops': [
             {'op': 'cmd', 'cmd': '/execute if block 0 0 0 ice', 'label': 'self-outcome-1'},
@@ -1297,7 +1352,7 @@ class MatrixContentTests(unittest.TestCase):
         self.assertIn('minecraft:farmer', witness['cmd'])
         self.assertTrue(any(op['op'] == 'tick' and op.get('n') for op in cluster['ops']))
 
-    def test_generated_ai_cases_pair_the_tick_stimulus(self):
+    def test_generated_entity_ticks_pair_a_typed_stimulus(self):
         b = self.built('ai_tick_scale')
         cluster = next(c for c in b.batch if c['id'] == 'ai_tick:Villager')
         labels = [op.get('label') for op in cluster['ops'] if op['op'] == 'cmd']
@@ -1305,6 +1360,78 @@ class MatrixContentTests(unittest.TestCase):
         self.assertIn('after-portal', labels)
         self.assertIn('health-pre', labels)
         self.assertNotIn('health-before', labels)
+
+    def test_ai_scale_carries_the_real_goal_and_entity_ticks(self):
+        b = self.built('ai_tick_scale')
+        goal = next(c for c in b.batch if c['id'] == 'ai_tick:VillagerGoal')
+        witness = next(op for op in goal['ops'] if op.get('label') == 'profession-after')
+        self.assertEqual(witness['expect_result'], 1)
+        villager = next(c for c in b.batch if c['id'] == 'ai_tick:Villager')
+        self.assertEqual(villager['kind'], 'entity')
+
+    def test_random_tick_preconditions_are_asserted(self):
+        harness = self.root / 'crates/sunrise-gameplay/src/game/administration/command_harness.rs'
+        harness.write_text('match kind {\n    "random_tick" => {}\n    _ => {}\n}\n')
+        written, _ = matrix.generate(self.root, ['random_tick', 'random_tick_scale',
+                                                 'random_tick_rest'])
+        clusters = [cluster for path in written
+                    for cluster in json.loads(path.read_text())['clusters']]
+        cane = next(c for c in clusters if c['id'] == 'random_tick:SugarCaneBlock:sugar_cane')
+        self.assertTrue(any('minecraft:water' in op.get('cmd', '') for op in cane['ops']))
+        ice = next(c for c in clusters if c['id'] == 'random_tick:IceBlock:ice')
+        light = next(op for op in ice['ops'] if op['op'] == 'light')
+        self.assertEqual(light['expect_light'], [14, None])
+        self.assertTrue(any('minecraft:stone' in op.get('cmd', '') for op in ice['ops']))
+        lava = next(c for c in clusters if c['id'] == 'random_tick:lava')
+        before = [index for index, op in enumerate(lava['ops'])
+                  if (op.get('label') or '').startswith('no-fire-before-')]
+        tick = next(index for index, op in enumerate(lava['ops'])
+                    if op['op'] == 'random_tick')
+        self.assertTrue(before)
+        self.assertTrue(all(index < tick for index in before))
+
+    def test_nbt_round_trips_compare_typed_values_on_source_and_clone(self):
+        matrix.configure(self.root)
+        source = (self.root / '.local/minecraft/26.3/sources/server/net/minecraft/world/'
+                  'level/block/entity/HopperBlockEntity.java')
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('''class HopperBlockEntity extends BlockEntity {
+   protected void loadAdditional(ValueInput input) {
+      this.cooldown = input.getIntOr("TransferCooldown", -1);
+   }
+   protected void saveAdditional(ValueOutput output) {
+      output.putInt("TransferCooldown", this.cooldown);
+   }
+}''')
+        b = matrix.Builder({'defaults': {}, 'states': []},
+                           {'blocks': [{'name': 'minecraft:hopper',
+                                        'class': ['HopperBlockEntity']}]}, {})
+        matrix.block_entity_clusters(b, picks=['minecraft:hopper'])
+        cluster = b.batch[0]
+        merged = next(op for op in cluster['ops'] if op.get('label') == 'merged-TransferCooldown')
+        clone = next(op for op in cluster['ops'] if op.get('label') == 'clone-TransferCooldown')
+        self.assertEqual(merged.get('expect_result'), 1)
+        self.assertEqual(clone.get('expect_result'), 1)
+        self.assertIn('{TransferCooldown:7}', merged['cmd'])
+        self.assertIn('{TransferCooldown:7}', clone['cmd'])
+
+    def test_scale_round_trips_require_their_assertions(self):
+        off = {'north': 'false', 'south': 'false', 'east': 'false', 'west': 'false'}
+        facts = {'defaults': {}, 'states': [
+            ['minecraft:oak_fence', False, False, '', {'properties': off}],
+            ['minecraft:oak_fence', False, False, '', {'properties': dict(off, north='true')}]]}
+        b = matrix.Builder(facts, {'blocks': [{'name': 'minecraft:oak_fence',
+                                               'class': ['FenceBlock']}]}, {})
+        matrix.block_update_auto_clusters(b, [('FenceBlock', 1)], 's2')
+        cluster = b.batch[0]
+        for label in ('oak_fence-off', 'oak_fence-on', 'oak_fence-off-again'):
+            op = next(op for op in cluster['ops'] if op.get('label') == label)
+            self.assertEqual(op.get('expect_result'), 1, label)
+
+    def test_all_builds_the_ai_tick_domain(self):
+        text = (ROOT / 'tools' / 'gen_parity_matrix.py').read_text()
+        all_block = text.split("if domain == 'all':", 1)[1].split('elif domain', 1)[0]
+        self.assertIn('ai_tick_clusters(b)', all_block)
 
 
 class SourceHygieneTests(unittest.TestCase):
@@ -1331,10 +1458,14 @@ class SourceHygieneTests(unittest.TestCase):
             self.assertNotIn('merged-before-', text)
             self.assertNotIn('-before-tick', text)
 
-    def test_dragon_repro_uses_unless_with_a_positive_result(self):
-        text = (ROOT / 'tools/repro_turbo_ai_tick_rest_dragon_fireball.py').read_text()
-        self.assertIn("'/execute unless entity", text)
-        self.assertIn("'projectile-consumed', 1", text)
+    def test_dragon_repro_is_data_with_the_positive_result(self):
+        path = ROOT / 'tools/repro_turbo_ai_tick_rest_dragon_fireball.json'
+        data = parity_case_executor.load(path)
+        ops = [op for _name, group in data['groups'] for op in group]
+        self.assertTrue(any(str(op.get('cmd', '')).startswith('/execute unless entity')
+                            for op in ops))
+        self.assertTrue(any(op.get('label') == 'projectile-consumed'
+                            and op.get('expect_result') == 1 for op in ops))
 
     def test_quarantined_ai_cases_keep_their_typed_key(self):
         frog = next(c for c in matrix.AI_SCALE_CASES if c[0] == 'minecraft:frog')
@@ -1342,16 +1473,16 @@ class SourceHygieneTests(unittest.TestCase):
         piglin = next(c for c in matrix.AI_SCALE_CASES if c[0] == 'minecraft:zombified_piglin')
         self.assertEqual(piglin[3], ['AngerTime'])
 
-    def test_repros_are_pinned_typed_and_runnable(self):
-        repros = sorted((ROOT / 'tools').glob('repro_turbo_*.py'))
+    def test_repros_are_data_backed_and_runnable(self):
+        repros = sorted((ROOT / 'tools').glob('repro_turbo_*.json'))
         self.assertEqual(len(repros), 16)
         for path in repros:
-            text = path.read_text()
-            self.assertIn('--include-quarantined', text, path.name)
-            self.assertIn('witness', text, path.name)
-            if 'block_entity:' not in text:
-                self.assertIn('type=minecraft:', text, path.name)
-            self.assertIn("'plot': 0", text, path.name)
+            data = parity_case_executor.load(path)
+            self.assertEqual(data['schema'], parity_case_executor.SCHEMA, path.name)
+            self.assertTrue(data['case']['id'], path.name)
+            self.assertTrue(data['groups'], path.name)
+            self.assertEqual(data['args']['limit'], 500, path.name)
+            self.assertEqual(list((ROOT / 'tools').glob(path.stem + '.py')), [])
 
 
 class CleanCheckoutTests(unittest.TestCase):
@@ -1368,10 +1499,10 @@ class CleanCheckoutTests(unittest.TestCase):
         for path in paths:
             self.assertTrue(str(path).startswith(str(self.root)), path)
             self.assertFalse(matrix.validate_matrix(json.loads(path.read_text())), path)
-        launcher = (self.root / '.local/turbo/wave1_blocks_mega.py').read_text()
-        self.assertIn('absolute().parents[2]', launcher)
-        self.assertIn("'--root'", launcher)
-        self.assertNotIn(str(self.root), launcher)  # resolved at run time, not embedded
+        matrix_path = self.root / '.local/turbo/matrix_blocks.json'
+        self.assertTrue(matrix_path.is_file())
+        self.assertFalse((self.root / '.local/turbo/wave1_blocks_mega.py').exists())
+        self.assertEqual(list((self.root / '.local/turbo').glob('*.py')), [])
 
     def test_random_tick_domains_generate_with_the_harness_op(self):
         harness = self.root / 'crates/sunrise-gameplay/src/game/administration/command_harness.rs'
@@ -1395,6 +1526,24 @@ class CleanCheckoutTests(unittest.TestCase):
         self.assertIn('#7963', str(caught.exception))
         self.assertFalse((self.root / '.local/turbo/matrix_random_tick.json').exists())
 
+    def test_malformed_prepared_input_is_a_clear_error(self):
+        (self.root / '.local/sunrise-client/26.3/facts.json').write_text('[]')
+        with self.assertRaises(SystemExit) as caught:
+            matrix.generate(self.root, ['blocks'])
+        self.assertIn('malformed prepared input', str(caught.exception))
+
+    def test_nightly_domains_skip_gated_random_tick(self):
+        runnable, gated = matrix.runnable_domains(self.root)
+        self.assertFalse(set(runnable) & set(matrix._RANDOM_TICK_DOMAINS))
+        self.assertEqual(set(gated), set(matrix._RANDOM_TICK_DOMAINS))
+
+    def test_random_tick_gate_also_probes_the_driver(self):
+        harness = self.root / 'crates/sunrise-gameplay/src/game/administration/command_harness.rs'
+        harness.write_text('match kind {\n    "random_tick" => {}\n    _ => {}\n}\n')
+        runnable, gated = matrix.runnable_domains(self.root)
+        self.assertNotIn('random_tick', runnable)
+        self.assertIn('gated', gated['random_tick'])
+
     def test_external_gap_dir_is_not_read(self):
         with mock.patch.dict('os.environ', {'PARITY_GAP_DIR': '/nonexistent/gap'}):
             written, _ = matrix.generate(self.root, ['blocks'])
@@ -1402,14 +1551,90 @@ class CleanCheckoutTests(unittest.TestCase):
         self.assertFalse((Path('/nonexistent/gap') / 'action-plan.json').exists())
 
 class NightlyEntryTests(unittest.TestCase):
+    def fixture(self, tmp):
+        root = Path(tmp)
+        prepared = root / '.local/sunrise-client/26.3'
+        prepared.mkdir(parents=True)
+        for name in ('facts.json', 'block-behaviours.json', 'entity-types.json'):
+            (prepared / name).write_text('{}')
+        binary = root / 'sunrise-client'
+        binary.write_text('')
+        matrix_path = root / '.local/turbo/matrix_blocks.json'
+        matrix_path.parent.mkdir(parents=True)
+        matrix_path.write_text(json.dumps({'domain': 'blocks', 'clusters': [
+            {'id': 'blocks:x', 'plot': 0, 'kind': 'block',
+             'ops': [{'op': 'cmd', 'cmd': '/x', 'label': 'x'}]}]}))
+        return root, binary, matrix_path
+
+    def verdict(self, **overrides):
+        result = {'failed_clusters': [], 'noop_suspects': [], 'unattributed': [],
+                  'repro_unverified': [], 'preamble': {'mismatches': []},
+                  'records': 1, 'passed': 1, 'wall_seconds': 0.0, 'results': []}
+        result.update(overrides)
+        return result
+
     def test_missing_prerequisites_are_errors_not_skips(self):
         from tools import test_parity_matrix_parity as nightly
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(nightly.main(['--root', tmp]), 1)
-            prepared = Path(tmp) / '.local/sunrise-client/26.3'
-            prepared.mkdir(parents=True)
-            (prepared / 'facts.json').write_text('{}')
-            self.assertEqual(nightly.main(['--root', tmp, '--binary', str(Path(tmp) / 'none')]), 1)
+            root, _binary, _matrix = self.fixture(tmp)
+            self.assertEqual(nightly.main(['--root', tmp, '--binary', str(root / 'none')]), 1)
+
+    def test_shared_preamble_failure_is_not_zero(self):
+        from tools import test_parity_matrix_parity as nightly
+        with tempfile.TemporaryDirectory() as tmp:
+            root, binary, matrix_path = self.fixture(tmp)
+            cases = {
+                'preamble': self.verdict(preamble={'mismatches': [{'label': 'preamble[0]'}]}),
+                'unattributed': self.verdict(unattributed=[{'position': 0, 'cmd': '/x'}]),
+                'noop': self.verdict(noop_suspects=['blocks:x']),
+            }
+            for name, result in cases.items():
+                with self.subTest(name), \
+                        mock.patch.object(nightly.gen, 'generate', return_value=([matrix_path], False)), \
+                        mock.patch.object(nightly.driver, 'run_matrix', return_value=result):
+                    self.assertEqual(nightly.main(['--root', tmp, '--binary', str(binary)]), 1)
+
+    def test_only_selects_cases_across_domains(self):
+        from tools import test_parity_matrix_parity as nightly
+        with tempfile.TemporaryDirectory() as tmp:
+            root, binary, _matrix = self.fixture(tmp)
+            paths = []
+            for domain, cid in (('a', 'a:x'), ('b', 'b:y')):
+                path = root / f'.local/turbo/matrix_{domain}.json'
+                path.write_text(json.dumps({'domain': domain, 'clusters': [{
+                    'id': cid, 'plot': 0, 'kind': 'block',
+                    'ops': [{'op': 'cmd', 'cmd': '/x', 'label': 'x'}]}]}))
+                paths.append(path)
+            calls = []
+
+            def run(matrix, **kwargs):
+                calls.append((matrix['domain'], kwargs.get('only')))
+                return self.verdict()
+
+            with mock.patch.object(nightly.gen, 'generate', return_value=(paths, False)), \
+                    mock.patch.object(nightly.driver, 'run_matrix', side_effect=run):
+                self.assertEqual(nightly.main(['--root', tmp, '--binary', str(binary),
+                                               '--only', 'a:x,b:y']), 0)
+                self.assertEqual(calls, [('a', ['a:x']), ('b', ['b:y'])])
+                calls.clear()
+                self.assertEqual(nightly.main(['--root', tmp, '--binary', str(binary),
+                                               '--only', 'missing:case']), 2)
+                self.assertEqual(calls, [])
+
+    def test_a_generator_noop_or_gated_domain_fails_or_skips_honestly(self):
+        from tools import test_parity_matrix_parity as nightly
+        with tempfile.TemporaryDirectory() as tmp:
+            root, binary, matrix_path = self.fixture(tmp)
+            with mock.patch.object(nightly.gen, 'generate', return_value=([matrix_path], True)), \
+                    mock.patch.object(nightly.driver, 'run_matrix', return_value=self.verdict()):
+                self.assertEqual(nightly.main(['--root', tmp, '--binary', str(binary)]), 1)
+            with mock.patch.object(nightly.gen, 'runnable_domains',
+                                   return_value=([], {'random_tick': 'needs #7963'})), \
+                    mock.patch.object(nightly.gen, 'generate', return_value=([], False)), \
+                    mock.patch.object(nightly.driver, 'run_matrix') as run:
+                self.assertEqual(nightly.main(['--root', tmp, '--binary', str(binary)]), 0)
+                run.assert_not_called()
 
 
 class RecheckMatrixLocationTests(unittest.TestCase):
@@ -1421,16 +1646,20 @@ class RecheckMatrixLocationTests(unittest.TestCase):
             matrix.generate(root, ['blocks'])
             data = json.loads((root / '.local/turbo/matrix_blocks.json').read_text())
             cid = data['clusters'][0]['id']
+            case = driver.prepare_case(data['clusters'][0])
+            witness = driver.failure_signature('messages', record('1b'), record('1L'),
+                                               op_id=case['op_ids'][0])
             (root / 'tools').mkdir(parents=True, exist_ok=True)
-            (root / 'tools/quarantine.json').write_text(json.dumps([{'id': cid, 'reason': 'r'}]))
+            (root / 'tools/quarantine.json').write_text(json.dumps([{
+                'id': cid, 'reason': 'r', 'observations': list(case['op_ids']),
+                'witness': [witness]}]))
+            binary = root / 'sunrise-client'
+            binary.write_text('stand-in')
             found = driver.load_quarantine_matrix(root)
             self.assertIn(cid, {cluster['id'] for cluster in found['clusters']})
-            fake = {'failed_clusters': [], 'unattributed': [], 'preamble': {'mismatches': []},
-                    'repro_unverified': [], 'work_dir': str(root),
-                    'results': [{'cluster': cid, 'mismatches': [],
-                                 'noop': {'suspect': False, 'advances': True, 'changed': ['x']}}]}
-            with mock.patch.object(driver, 'run_matrix', return_value=fake):
-                report = driver.recheck_quarantine(root=root, quiet=True)
+            with mock.patch.object(driver, 'execute_case',
+                                   return_value=make_result(case, changed=['health'])):
+                report = driver.recheck_quarantine(root=root, binary=binary, quiet=True)
             self.assertEqual(report['missing_from_matrices'], [])
             self.assertEqual(report['checked'], 1)
             self.assertEqual(report['fixed'], [cid])

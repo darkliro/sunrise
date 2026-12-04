@@ -2,91 +2,317 @@
  {
   "id": "entity:Vex",
   "reason": "Family A /summon NBT drift: vanilla omits LifeTicks; live tag exposes life_ticks.",
-  "repro": "tools/repro_turbo_entity_Vex.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_entity_Vex.json",
+  "issue": "#7954",
+  "observations": [
+   "entity:Vex/identity-summon",
+   "entity:Vex/witness-LifeTicks"
+  ],
+  "witness": [
+   [
+    "entity:Vex/witness-LifeTicks",
+    "messages",
+    "/data get entity @e[type=minecraft:vex,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] LifeTicks",
+    "[[[\"Found no elements matching LifeTicks\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Vex has the following entity data: \", [null, false, false, false, false, false]], [\"100\", [16755200, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 100]], null]"
+   ]
+  ]
  },
  {
   "id": "entity:Phantom",
   "reason": "Family A /summon NBT drift: vanilla omits Size; live tag exposes size.",
-  "repro": "tools/repro_turbo_entity_Phantom.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_entity_Phantom.json",
+  "issue": "#7954",
+  "observations": [
+   "entity:Phantom/identity-summon",
+   "entity:Phantom/witness-Size"
+  ],
+  "witness": [
+   [
+    "entity:Phantom/witness-Size",
+    "messages",
+    "/data get entity @e[type=minecraft:phantom,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] Size",
+    "[[[\"Found no elements matching Size\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Phantom has the following entity data: \", [null, false, false, false, false, false]], [\"2\", [16755200, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 2]], null]"
+   ]
+  ]
  },
  {
   "id": "entity:Pig",
   "reason": "Family A /summon NBT drift: Saddle is equipment in 26.3; legacy flag still readable.",
-  "repro": "tools/repro_turbo_entity_Pig.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_entity_Pig.json",
+  "issue": "#7954",
+  "observations": [
+   "entity:Pig/identity-summon",
+   "entity:Pig/witness-Saddle"
+  ],
+  "witness": [
+   [
+    "entity:Pig/witness-Saddle",
+    "messages",
+    "/data get entity @e[type=minecraft:pig,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] Saddle",
+    "[[[\"Found no elements matching Saddle\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Pig has the following entity data: \", [null, false, false, false, false, false]], [\"1\", [16755200, false, false, false, false, false]], [\"b\", [16733525, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 1]], null]"
+   ]
+  ]
  },
  {
   "id": "entity:Strider",
   "reason": "Family A /summon NBT drift: Saddle is equipment in 26.3; legacy flag still readable.",
-  "repro": "tools/repro_turbo_entity_Strider.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_entity_Strider.json",
+  "issue": "#7954",
+  "observations": [
+   "entity:Strider/identity-summon",
+   "entity:Strider/witness-Saddle"
+  ],
+  "witness": [
+   [
+    "entity:Strider/witness-Saddle",
+    "messages",
+    "/data get entity @e[type=minecraft:strider,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] Saddle",
+    "[[[\"Found no elements matching Saddle\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Strider has the following entity data: \", [null, false, false, false, false, false]], [\"1\", [16755200, false, false, false, false, false]], [\"b\", [16733525, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 1]], null]"
+   ]
+  ]
  },
  {
   "id": "entity:Wolf",
   "reason": "Family A /summon NBT drift: vanilla omits AngerTime (memory/end-time); raw key retained.",
-  "repro": "tools/repro_turbo_entity_Wolf.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_entity_Wolf.json",
+  "issue": "#7954",
+  "observations": [
+   "entity:Wolf/identity-summon",
+   "entity:Wolf/witness-AngerTime"
+  ],
+  "witness": [
+   [
+    "entity:Wolf/witness-AngerTime",
+    "messages",
+    "/data get entity @e[type=minecraft:wolf,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] AngerTime",
+    "[[[\"Found no elements matching AngerTime\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Wolf has the following entity data: \", [null, false, false, false, false, false]], [\"20\", [16755200, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 20]], null]"
+   ]
+  ]
  },
  {
   "id": "entity:Frog",
   "reason": "Family A /summon NBT drift: vanilla saves Variant as lowercase variant; live tag exposes Variant.",
-  "repro": "tools/repro_turbo_entity_Frog.py",
-  "issue": "#7954"
- },
- {
-  "id": "entity:ItemFrame",
-  "reason": "Family A /summon NBT drift: NoAI/PersistenceRequired are Mob-only; both present and readable.",
-  "repro": "tools/repro_turbo_entity_ItemFrame.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_entity_Frog.json",
+  "issue": "#7954",
+  "observations": [
+   "entity:Frog/identity-summon",
+   "entity:Frog/witness-Variant"
+  ],
+  "witness": [
+   [
+    "entity:Frog/witness-Variant",
+    "messages",
+    "/data get entity @e[type=minecraft:frog,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] Variant",
+    "[[[\"Found no elements matching Variant\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Frog has the following entity data: \\\"\", [null, false, false, false, false, false]], [\"minecraft:cold\", [5635925, false, false, false, false, false]], [\"\\\"\", [null, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 14]], null]"
+   ]
+  ]
  },
  {
   "id": "ai_tick:Frog",
   "reason": "Family A /summon NBT drift (duplicate of entity:Frog): Variant exposed, vanilla omits it.",
-  "repro": "tools/repro_turbo_ai_tick_Frog.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_ai_tick_Frog.json",
+  "issue": "#7954",
+  "observations": [
+   "ai_tick:Frog/identity-summon",
+   "ai_tick:Frog/witness-Variant",
+   "ai_tick:Frog/#tick",
+   "ai_tick:Frog/after-Variant"
+  ],
+  "witness": [
+   [
+    "ai_tick:Frog/witness-Variant",
+    "messages",
+    "/data get entity @e[type=minecraft:frog,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] Variant",
+    "[[[\"Found no elements matching Variant\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Frog has the following entity data: \\\"\", [null, false, false, false, false, false]], [\"minecraft:cold\", [5635925, false, false, false, false, false]], [\"\\\"\", [null, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 14]], null]"
+   ]
+  ]
  },
  {
   "id": "ai_tick:ZombifiedPiglin",
   "reason": "Family A /summon NBT drift: AngerTime exposed, vanilla omits it on zombified piglin.",
-  "repro": "tools/repro_turbo_ai_tick_ZombifiedPiglin.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_ai_tick_ZombifiedPiglin.json",
+  "issue": "#7954",
+  "observations": [
+   "ai_tick:ZombifiedPiglin/identity-summon",
+   "ai_tick:ZombifiedPiglin/witness-AngerTime",
+   "ai_tick:ZombifiedPiglin/#tick",
+   "ai_tick:ZombifiedPiglin/after-AngerTime"
+  ],
+  "witness": [
+   [
+    "ai_tick:ZombifiedPiglin/witness-AngerTime",
+    "messages",
+    "/data get entity @e[type=minecraft:zombified_piglin,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] AngerTime",
+    "[[[\"Found no elements matching AngerTime\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Zombified Piglin has the following entity data: \", [null, false, false, false, false, false]], [\"20\", [16755200, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 20]], null]"
+   ]
+  ]
  },
  {
   "id": "block_entity:HopperBlock",
   "reason": "Family B /data merge NBT overwritten on tick/encode: after-tick TransferCooldown 7 -> -1.",
-  "repro": "tools/repro_turbo_block_entity_HopperBlock.py",
-  "issue": "#7955"
+  "repro": "tools/repro_turbo_block_entity_HopperBlock.json",
+  "issue": "#7955",
+  "observations": [
+   "block_entity:HopperBlock/identity-block",
+   "block_entity:HopperBlock/witness-before-tick",
+   "block_entity:HopperBlock/clone-identity",
+   "block_entity:HopperBlock/clone-TransferCooldown",
+   "block_entity:HopperBlock/#tick",
+   "block_entity:HopperBlock/witness-after-tick",
+   "block_entity:HopperBlock/after-TransferCooldown"
+  ],
+  "witness": [
+   [
+    "block_entity:HopperBlock/clone-TransferCooldown",
+    "messages",
+    "/data get block 15 200 7 TransferCooldown",
+    "[[[\"15, 200, 7 has the following block data: \", [null, false, false, false, false, false]], [\"7\", [16755200, false, false, false, false, false]]]]",
+    "[[[\"15, 200, 7 has the following block data: \", [null, false, false, false, false, false]], [\"-1\", [16755200, false, false, false, false, false]]]]",
+    "[null, [[true, 7]], null]",
+    "[null, [[true, -1]], null]"
+   ]
+  ]
  },
  {
   "id": "block_entity:ComparatorBlock",
   "reason": "Family B /data merge NBT overwritten on tick/encode: after-tick OutputSignal 7 -> 0.",
-  "repro": "tools/repro_turbo_block_entity_ComparatorBlock.py",
-  "issue": "#7955"
+  "repro": "tools/repro_turbo_block_entity_ComparatorBlock.json",
+  "issue": "#7955",
+  "observations": [
+   "block_entity:ComparatorBlock/identity-block",
+   "block_entity:ComparatorBlock/witness-before-tick",
+   "block_entity:ComparatorBlock/clone-identity",
+   "block_entity:ComparatorBlock/clone-OutputSignal",
+   "block_entity:ComparatorBlock/#tick",
+   "block_entity:ComparatorBlock/witness-after-tick",
+   "block_entity:ComparatorBlock/after-OutputSignal"
+  ],
+  "witness": [
+   [
+    "block_entity:ComparatorBlock/clone-OutputSignal",
+    "messages",
+    "/data get block 15 200 7 OutputSignal",
+    "[[[\"15, 200, 7 has the following block data: \", [null, false, false, false, false, false]], [\"7\", [16755200, false, false, false, false, false]]]]",
+    "[[[\"15, 200, 7 has the following block data: \", [null, false, false, false, false, false]], [\"0\", [16755200, false, false, false, false, false]]]]",
+    "[null, [[true, 7]], null]",
+    "[null, [[true, 0]], null]"
+   ]
+  ]
  },
  {
   "id": "ai_tick_rest:end_crystal",
   "reason": "Family A /summon NBT drift: Motion supplied in the summon tag is not applied to end_crystal (vanilla 0.25, Sunrise 0).",
-  "repro": "tools/repro_turbo_ai_tick_rest_end_crystal.py",
-  "issue": "#538"
+  "repro": "tools/repro_turbo_ai_tick_rest_end_crystal.json",
+  "issue": "#538",
+  "observations": [
+   "ai_tick_rest:end_crystal/identity-summon",
+   "ai_tick_rest:end_crystal/witness-motion-x",
+   "ai_tick_rest:end_crystal/#tick",
+   "ai_tick_rest:end_crystal/after-motion-x"
+  ],
+  "witness": [
+   [
+    "ai_tick_rest:end_crystal/witness-motion-x",
+    "messages",
+    "/data get entity @e[type=minecraft:end_crystal,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] Motion[0]",
+    "[[[\"End Crystal has the following entity data: \", [null, false, false, false, false, false]], [\"0.25\", [16755200, false, false, false, false, false]], [\"d\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"End Crystal has the following entity data: \", [null, false, false, false, false, false]], [\"0.0\", [16755200, false, false, false, false, false]], [\"d\", [16733525, false, false, false, false, false]]]]",
+    "[null, [[true, 0]], null]",
+    "[null, [[true, 0]], null]"
+   ]
+  ]
  },
  {
   "id": "ai_tick_ground:Pig",
   "reason": "Family A duplicate (grounded variant): vanilla omits Saddle; live tag exposes it.",
-  "repro": "tools/repro_turbo_ai_tick_ground_Pig.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_ai_tick_ground_Pig.json",
+  "issue": "#7954",
+  "observations": [
+   "ai_tick_ground:Pig/identity-summon",
+   "ai_tick_ground:Pig/witness-Saddle",
+   "ai_tick_ground:Pig/#tick",
+   "ai_tick_ground:Pig/after-Saddle"
+  ],
+  "witness": [
+   [
+    "ai_tick_ground:Pig/witness-Saddle",
+    "messages",
+    "/data get entity @e[type=minecraft:pig,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] Saddle",
+    "[[[\"Found no elements matching Saddle\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Pig has the following entity data: \", [null, false, false, false, false, false]], [\"1\", [16755200, false, false, false, false, false]], [\"b\", [16733525, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 1]], null]"
+   ]
+  ]
  },
  {
   "id": "ai_tick_ground:Wolf",
   "reason": "Family A duplicate (grounded variant): vanilla omits AngerTime; live tag exposes it.",
-  "repro": "tools/repro_turbo_ai_tick_ground_Wolf.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_ai_tick_ground_Wolf.json",
+  "issue": "#7954",
+  "observations": [
+   "ai_tick_ground:Wolf/identity-summon",
+   "ai_tick_ground:Wolf/witness-AngerTime",
+   "ai_tick_ground:Wolf/#tick",
+   "ai_tick_ground:Wolf/after-AngerTime"
+  ],
+  "witness": [
+   [
+    "ai_tick_ground:Wolf/witness-AngerTime",
+    "messages",
+    "/data get entity @e[type=minecraft:wolf,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] AngerTime",
+    "[[[\"Found no elements matching AngerTime\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Wolf has the following entity data: \", [null, false, false, false, false, false]], [\"20\", [16755200, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 20]], null]"
+   ]
+  ]
  },
  {
   "id": "ai_tick_ground:ZombifiedPiglin",
   "reason": "Family A duplicate (grounded variant): vanilla omits AngerTime; live tag exposes it.",
-  "repro": "tools/repro_turbo_ai_tick_ground_ZombifiedPiglin.py",
-  "issue": "#7954"
+  "repro": "tools/repro_turbo_ai_tick_ground_ZombifiedPiglin.json",
+  "issue": "#7954",
+  "observations": [
+   "ai_tick_ground:ZombifiedPiglin/identity-summon",
+   "ai_tick_ground:ZombifiedPiglin/witness-AngerTime",
+   "ai_tick_ground:ZombifiedPiglin/#tick",
+   "ai_tick_ground:ZombifiedPiglin/after-AngerTime"
+  ],
+  "witness": [
+   [
+    "ai_tick_ground:ZombifiedPiglin/witness-AngerTime",
+    "messages",
+    "/data get entity @e[type=minecraft:zombified_piglin,x=1,y=199,z=1,dx=13,dy=8,dz=13,limit=1] AngerTime",
+    "[[[\"Found no elements matching AngerTime\", [16733525, false, false, false, false, false]]]]",
+    "[[[\"Zombified Piglin has the following entity data: \", [null, false, false, false, false, false]], [\"20\", [16755200, false, false, false, false, false]]]]",
+    "[null, [[false, 0]], null]",
+    "[null, [[true, 20]], null]"
+   ]
+  ]
  }
 ]

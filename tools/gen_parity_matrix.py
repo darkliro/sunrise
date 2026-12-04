@@ -1,32 +1,14 @@
 #!/usr/bin/env python3
-"""Parametric parity-matrix generator.
-
-Consumes only prepared local data from one checkout root (no external checkout,
-no Mojang files copied or committed):
-
-* <root>/.local/sunrise-client/26.3/facts.json        every block state variant
-* .../block-behaviours.json                           block -> implementation class
-* .../entity-types.json                               summonable entity ids
-* <root>/.local/minecraft/26.3/sources/server         decompiled 26.3 sources
-
-``<root>`` comes from ``--root`` / ``SUNRISE_ROOT`` / the git toplevel and is
-resolved once in ``main`` (never captured at import). Generated matrices and
-mega-harnesses go to ``<root>/.local/turbo/`` (gitignored), and the nightly
-entry point is the tracked ``tools/test_parity_matrix_parity.py``.
-
-Every generated case starts from a recorded identity witness (the setup really
-happened), pairs before/after probes whose delta depends on the tested
-operation, and can declare an intended transition (``require_any``) that must
-fire in vanilla. Matrices that use ``random_tick`` need the harness op from
-#7963; ``--list`` never needs it.
-"""
+"""Generate parity matrices and mega-harnesses for one prepared checkout root."""
 from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 
 try:
     from tools import parity_paths
@@ -85,7 +67,27 @@ def recorded_ops(ops):
 
 
 def load(path):
-    return json.loads(Path(path).read_text(encoding='utf-8'))
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f'parity matrix: cannot read prepared input {path}: {error}')
+
+
+def _atomic_write(path, text):
+    """Replace a shared output in one step so a reader never sees a partial rewrite."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=str(path.parent),
+                                         prefix=f'.{path.name}.', delete=False)
+    try:
+        with handle:
+            handle.write(text)
+        os.replace(handle.name, path)
+    finally:
+        try:
+            os.remove(handle.name)
+        except FileNotFoundError:
+            pass
 
 
 def cmd(text, label, record=True, expect_result=None):
@@ -99,6 +101,12 @@ def cmd(text, label, record=True, expect_result=None):
 
 def setup(text, label):
     return cmd(text, label, record=False)
+
+
+def sync_op(plot, base):
+    """A per-plot random seed before any tick draw, so the case can share a batch."""
+    return {'op': 'sync_randoms', 'uniquifier': base + plot,
+            'entity_id': base * 100 + 1000 * plot, 'level_seed': base + 10_000 + plot}
 
 
 def witness(text, label):
@@ -234,7 +242,7 @@ def update_shape_clusters(b: Builder, limit=None):
         plot = len(b.batch)
         x, y, z = b.pos(plot)
         sx = x + 1
-        ops = []
+        ops = [sync_op(plot, 81_000)]
         if prop == 'power':
             ops.append(setup(f'/setblock {x} {y} {z} {block}', f'set-{slug}'))
             ops.append(witness(f'/execute if block {x} {y} {z} {block}[power=0]', f'{slug}-power-before'))
@@ -265,6 +273,7 @@ def update_shape_clusters(b: Builder, limit=None):
         plot = len(b.batch)
         x, y, z = b.pos(plot)
         ops = [
+            sync_op(plot, 81_100 + len(b.batch)),
             setup(f'/setblock {x} {y} {z} {block}[facing={facing},extended=false]', f'set-{slug}'),
             witness(f'/execute if block {x} {y} {z} {block}[extended=false]', f'{slug}-extended-before'),
             setup(f'/setblock {x - 1} {y} {z} minecraft:redstone_block', f'power-{slug}'),
@@ -288,6 +297,7 @@ def update_shape_clusters(b: Builder, limit=None):
         plot = len(b.batch)
         x, y, z = b.pos(plot)
         ops = [
+            sync_op(plot, 81_200 + len(b.batch)),
             setup(f'/setblock {x} {y} {z} {block}[{prop}=false]', f'set-{slug}'),
             witness(f'/execute if block {x} {y} {z} {block}[{prop}=false]', f'{slug}-open-before'),
             setup(f'/setblock {x} {y + 1} {z} {support}', f'power-{slug}'),
@@ -479,7 +489,8 @@ def block_entity_clusters(b: Builder, limit=None, picks=None, tick_n=1):
         plot = len(b.batch)
         x, y, z = b.pos(plot)
         cx = x + 8
-        ops = [setup(f'/setblock {x} {y} {z} {block}', f'place-{cls}'),
+        ops = [sync_op(plot, 82_000),
+               setup(f'/setblock {x} {y} {z} {block}', f'place-{cls}'),
                witness(f'/execute if block {x} {y} {z} {block}', 'identity-block')]
         merged = []
         for i, (key, kind) in enumerate(chosen):
@@ -488,15 +499,16 @@ def block_entity_clusters(b: Builder, limit=None, picks=None, tick_n=1):
                 continue
             merged.append((key, value))
             ops.append(setup(f'/data merge block {x} {y} {z} {{{key}:{value}}}', f'merge-{key}'))
-            ops.append(witness(f'/execute if data block {x} {y} {z} {key}', f'merged-{key}'))
+            ops.append(witness(f'/execute if data block {x} {y} {z} {{{key}:{value}}}', f'merged-{key}'))
+            ops.append(cmd(f'/data get block {x} {y} {z} {key}', f'merged-{key}-value'))
         if has_items:
             ops.append(setup(f'/data merge block {x} {y} {z} '
                              '{Items:[{Slot:0b,id:"minecraft:coal",count:3}]}', 'merge-items'))
             ops.append(witness(f'/execute if data block {x} {y} {z} Items[0].id', 'merged-items'))
         ops.append(cmd(f'/clone {x} {y} {z} {x} {y} {z} {cx} {y} {z}', 'clone', expect_result=1))
         ops.append(witness(f'/execute if block {cx} {y} {z} {block}', 'clone-identity'))
-        for key, _value in merged:
-            ops.append(witness(f'/execute if data block {cx} {y} {z} {key}', f'clone-{key}'))
+        for key, value in merged:
+            ops.append(witness(f'/execute if data block {cx} {y} {z} {{{key}:{value}}}', f'clone-{key}'))
             ops.append(cmd(f'/data get block {cx} {y} {z} {key}', f'clone-{key}-value'))
         if has_items:
             ops.append(witness(f'/execute if data block {cx} {y} {z} Items[0].id', 'clone-items'))
@@ -504,7 +516,7 @@ def block_entity_clusters(b: Builder, limit=None, picks=None, tick_n=1):
         ops.append({'op': 'tick', 'n': tick_n, 'record': True})
         for key, _value in merged:
             ops.append(witness(f'/execute if data block {x} {y} {z} {key}', f'after-tick-{key}-kept'))
-            ops.append(cmd(f'/data get block {x} {y} {z} {key}', f'after-tick-{key}'))
+            ops.append(cmd(f'/data get block {x} {y} {z} {key}', f'after-tick-{key}-value'))
         if has_items and cls not in COOKERS:
             ops.append(witness(f'/execute if data block {x} {y} {z} Items[0].id', 'after-tick-items'))
             ops.append(cmd(f'/data get block {x} {y} {z} Items[0].count', 'after-tick-items-count'))
@@ -642,7 +654,7 @@ def entity_clusters(b: Builder, limit=None):
 
 
 def ai_tick_clusters(b: Builder):
-    """Seeded AI ticks through the real tick op, then scalar/NBT state assertions."""
+    """A real villager goal plus seeded 20-tick entity ticks through the real tick op."""
     cases = [
         ('minecraft:bee', 'Bee', '{HasNectar:1b}', ['HasNectar', 'CannotEnterHiveTicks']),
         ('minecraft:piglin', 'Piglin', '{IsBaby:1b}', ['IsBaby', 'CannotHunt']),
@@ -678,12 +690,14 @@ def ai_tick_clusters(b: Builder):
         for tag in tags:
             ops.append(cmd(f'/data get entity {sel} {tag}', f'{tag}-post'))
         ops.append(cmd(f'/kill {sel}', 'kill', expect_result=1))
-        b.add(f'ai_tick:{cls}', f'{eid} seeded 20-tick AI', 'ai_tick', ops, cls)
+        b.add(f'ai_tick:{cls}', f'{eid} seeded 20-tick entity tick', 'entity', ops, cls)
     _villager_goal_cluster(b)
 
 
 def _villager_goal_cluster(b: Builder):
     """A goal-driven transition: the villager brain assigns the farmer profession at a composter."""
+    if any(cluster['id'] == 'ai_tick:VillagerGoal' for cluster in b.batch):
+        return
     plot = len(b.batch)
     x, y, z = b.pos(plot, dx=7, dz=7, dy=1)
     sel = b.sel(plot, 'minecraft:villager')
@@ -712,18 +726,25 @@ def _villager_goal_cluster(b: Builder):
 
 # Source-audited 26.3 overrides: the placed state is random_ticks and the first draw changes it.
 RANDOM_TICK_CASES = [
-    # (placed state, support below, extra [(dx,dy,dz,state)], expected transition, n, class)
-    ('minecraft:sugar_cane[age=0]', 'minecraft:sand', [], 'minecraft:sugar_cane[age=1]', 1, 'SugarCaneBlock'),
-    ('minecraft:cactus[age=0]', 'minecraft:sand', [], 'minecraft:cactus[age=1]', 1, 'CactusBlock'),
-    ('minecraft:farmland[moisture=7]', None, [], 'minecraft:farmland[moisture=6]', 1, 'FarmlandBlock'),
-    ('minecraft:redstone_ore[lit=true]', None, [], 'minecraft:redstone_ore[lit=false]', 1, 'RedStoneOreBlock'),
-    ('minecraft:ice', None, [(-1, 0, 0, 'minecraft:glowstone')], 'minecraft:water', 1, 'IceBlock'),
-    ('minecraft:snow[layers=1]', None, [(-1, 0, 0, 'minecraft:glowstone')], 'minecraft:air', 1, 'SnowLayerBlock'),
+    # (placed state, support below, extra [(dx,dy,dz,state)], expected, n, class, expected light)
+    ('minecraft:sugar_cane[age=0]', 'minecraft:sand', [(1, -1, 0, 'minecraft:water')],
+     'minecraft:sugar_cane[age=1]', 1, 'SugarCaneBlock', None),
+    ('minecraft:cactus[age=0]', 'minecraft:sand', [], 'minecraft:cactus[age=1]', 1,
+     'CactusBlock', None),
+    ('minecraft:farmland[moisture=7]', None, [], 'minecraft:farmland[moisture=6]', 1,
+     'FarmlandBlock', None),
+    ('minecraft:redstone_ore[lit=true]', None, [], 'minecraft:redstone_ore[lit=false]', 1,
+     'RedStoneOreBlock', None),
+    ('minecraft:ice', None, [(0, 3, 0, 'minecraft:stone'), (-1, 0, 0, 'minecraft:glowstone')],
+     'minecraft:water', 1, 'IceBlock', [14, None]),
+    ('minecraft:snow[layers=1]', None,
+     [(0, 3, 0, 'minecraft:stone'), (-1, 0, 0, 'minecraft:glowstone')],
+     'minecraft:air', 1, 'SnowLayerBlock', [14, None]),
 ]
 RANDOM_TICK_DOMAIN_CASES = {'random_tick': (0, 3), 'random_tick_scale': (3, 6)}
 
 
-def _random_tick_case(b: Builder, state, support, extra, expected, n, cls):
+def _random_tick_case(b: Builder, state, support, extra, expected, n, cls, light=None):
     """One seeded draw at one position, with the no-change state and the required transition probed."""
     plot = len(b.batch)
     x, y, z = b.pos(plot)
@@ -738,6 +759,8 @@ def _random_tick_case(b: Builder, state, support, extra, expected, n, cls):
                 'entity_id': 7_100_000 + 1000 * plot, 'level_seed': 31000 + plot})
     ops.append(setup(f'/setblock {x} {y} {z} {state}', f'place-{cls}'))
     ops.append(witness(f'/execute if block {x} {y} {z} {state}', f'{cls}-identity'))
+    if light is not None:
+        ops.append({'op': 'light', 'pos': [x, y, z], 'expect_light': list(light)})
     ops.append({'op': 'random_tick', 'pos': [x, y, z], 'n': n, 'record': True})
     ops.append(cmd(f'/execute if block {x} {y} {z} {state}', 'self-outcome-0'))
     ops.append(cmd(f'/execute if block {x} {y} {z} {expected}', 'self-outcome-1'))
@@ -754,7 +777,7 @@ def random_tick_clusters(b: Builder):
 
 
 def random_tick_scale_clusters(b: Builder, limit=None):
-    """Preconditioned random-tick fixtures (placed light for ice/snow; lit ore; drying farmland)."""
+    """Preconditioned random-tick fixtures (roofed glowstone light for ice/snow; lit ore; drying farmland)."""
     cases = RANDOM_TICK_CASES[slice(*RANDOM_TICK_DOMAIN_CASES['random_tick_scale'])]
     if limit is not None:
         cases = cases[:limit]
@@ -854,6 +877,7 @@ def _brain_slug(path):
 
 
 def ai_tick_scale_clusters(b: Builder, limit=None):
+    _villager_goal_cluster(b)
     cases = [c for c in AI_SCALE_CASES if c[0] in b.entity_ids]
     if limit is not None:
         cases = cases[:limit]
@@ -893,7 +917,7 @@ def ai_tick_scale_clusters(b: Builder, limit=None):
             slug = _brain_slug(brain)
             ops.append(cmd(f'/data get entity {sel} {brain}', f'brain-{slug}-post'))
         ops.append(cmd(f'/kill {sel}', 'kill', expect_result=1))
-        b.add(f'ai_tick:{cls}', f'{eid} seeded 20-tick AI tick', 'ai_tick', ops, cls)
+        b.add(f'ai_tick:{cls}', f'{eid} seeded 20-tick entity tick', 'entity', ops, cls)
 
 
 LAVA_FIRE_NEIGHBOURS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
@@ -915,6 +939,9 @@ def _lava_fire_cluster(b: Builder):
     ops.append({'op': 'sync_randoms', 'uniquifier': 95000 + plot,
                 'entity_id': 9_500_000 + 1000 * plot, 'level_seed': 71000 + plot})
     ops.append(witness(f'/execute if block {x} {y} {z} minecraft:lava', 'identity-lava'))
+    for dx, dz in LAVA_FIRE_NEIGHBOURS:
+        ops.append(witness(f'/execute unless block {x + dx} {y + 1} {z + dz} minecraft:fire',
+                           f'no-fire-before-{dx}-{dz}'))
     ops.append({'op': 'random_tick', 'pos': [x, y, z], 'n': 96, 'record': True})
     fire_labels = _lava_fire_labels()
     for label, (dx, dz) in zip(fire_labels, LAVA_FIRE_NEIGHBOURS):
@@ -978,13 +1005,13 @@ def block_scale_clusters(b: Builder, families, prefix):
         slug = block.split(':', 1)[1]
         ops = [
             setup(f'/setblock {x} {y} {z} {block}{first_text}', f'set-{slug}-0'),
-            cmd(f'/execute if block {x} {y} {z} {block}{first_text}', f'assert-{slug}-0'),
+            witness(f'/execute if block {x} {y} {z} {block}{first_text}', f'assert-{slug}-0'),
             setup(f'/setblock {x} {y} {z} {block}{last_text}', f'set-{slug}-1'),
-            cmd(f'/execute if block {x} {y} {z} {block}{last_text}', f'assert-{slug}-1'),
+            witness(f'/execute if block {x} {y} {z} {block}{last_text}', f'assert-{slug}-1'),
         ]
         if first_text != last_text:
-            ops.append(cmd(f'/execute unless block {x} {y} {z} {block}{first_text}',
-                           f'assert-{slug}-changed'))
+            ops.append(witness(f'/execute unless block {x} {y} {z} {block}{first_text}',
+                               f'assert-{slug}-changed'))
         ops.append(cmd(f'/setblock {x} {y} {z} minecraft:air', f'clear-{slug}'))
         b.add(f'blocks:{prefix}_{slug}', f'{block} property round-trip ({cls})',
               'block', ops, cls)
@@ -1013,14 +1040,15 @@ def block_update_auto_clusters(b: Builder, families, prefix):
         base_text = b.variant_text(false_variant)
         on_text = b.variant_text(true_variant)
         ops = [
+            sync_op(plot, 84_000 + len(b.batch)),
             setup(f'/setblock {x} {y} {z} {block}{base_text}', f'set-{slug}'),
-            cmd(f'/execute if block {x} {y} {z} {block}{base_text}', f'{slug}-off'),
+            witness(f'/execute if block {x} {y} {z} {block}{base_text}', f'{slug}-off'),
             setup(f'/setblock {x + dx} {y + dy} {z + dz} minecraft:stone', f'support-{slug}'),
             {'op': 'tick', 'n': 2, 'record': True},
-            cmd(f'/execute if block {x} {y} {z} {block}{on_text}', f'{slug}-on'),
+            witness(f'/execute if block {x} {y} {z} {block}{on_text}', f'{slug}-on'),
             setup(f'/setblock {x + dx} {y + dy} {z + dz} minecraft:air', f'unset-{slug}'),
             {'op': 'tick', 'n': 2, 'record': True},
-            cmd(f'/execute if block {x} {y} {z} {block}{base_text}', f'{slug}-off-again'),
+            witness(f'/execute if block {x} {y} {z} {block}{base_text}', f'{slug}-off-again'),
             cmd(f'/setblock {x} {y} {z} minecraft:air', f'clear-{slug}'),
         ]
         b.add(f'blocks:{prefix}_update_{slug}', f'{block} neighbour updateShape ({cls})',
@@ -1079,7 +1107,7 @@ def ai_tick_rest_clusters(b: Builder, limit=None):
         if not living:
             ops.append(cmd(f'/data get entity {sel} Motion[0]', 'motion-x-pre'))
         else:
-            # A living mob ticks its portal cooldown down; that delta is the AI tick witness.
+            # A living entity ticks its portal cooldown down; that delta is the entity tick witness.
             ops.append(cmd(f'/data get entity {sel} Health', 'health-pre'))
             ops.append(setup(f'/data merge entity {sel} {{PortalCooldown:10}}', 'portal-cooldown'))
             ops.append(cmd(f'/data get entity {sel} PortalCooldown', 'before-portal'))
@@ -1091,7 +1119,7 @@ def ai_tick_rest_clusters(b: Builder, limit=None):
         if not living:
             ops.append(cmd(f'/data get entity {sel} Motion[0]', 'motion-x-post'))
         ops.append(cmd(f'/kill {sel}', 'kill', expect_result=1))
-        b.add(f'ai_tick_rest:{cls}', f'{eid} seeded 20-tick entity tick', 'ai_tick', ops, None)
+        b.add(f'ai_tick_rest:{cls}', f'{eid} seeded 20-tick entity tick', 'entity', ops, None)
 
 
 GROUND_MOB_CLASSES = [
@@ -1145,7 +1173,7 @@ def ai_tick_ground_clusters(b: Builder, limit=None):
         for tag in tags:
             ops.append(cmd(f'/data get entity {sel} {tag}', f'{tag.replace(".", "-")}-post'))
         ops.append(cmd(f'/kill {sel}', 'kill', expect_result=1))
-        b.add(f'ai_tick_ground:{cls}', f'{eid} grounded 20-tick AI', 'ai_tick', ops, cls)
+        b.add(f'ai_tick_ground:{cls}', f'{eid} grounded 20-tick entity tick', 'entity', ops, cls)
 
 
 BE_REST_CASES = [
@@ -1181,7 +1209,8 @@ def be_rest_clusters(b: Builder):
         plot = len(b.batch)
         x, y, z = b.pos(plot)
         cx = x + 8
-        ops = [setup(f'/setblock {x} {y} {z} {block}', f'place-{be_cls}'),
+        ops = [sync_op(plot, 85_000),
+               setup(f'/setblock {x} {y} {z} {block}', f'place-{be_cls}'),
                witness(f'/execute if block {x} {y} {z} {block}', 'identity-block'),
                witness(f'/execute if data block {x} {y} {z} id', 'identity-id')]
         merged = []
@@ -1191,8 +1220,8 @@ def be_rest_clusters(b: Builder):
                 continue
             merged.append((key, value))
             ops.append(setup(f'/data merge block {x} {y} {z} {{{key}:{value}}}', f'merge-{key}'))
-            ops.append(witness(f'/execute if data block {x} {y} {z} {key}', f'merged-{key}'))
-            ops.append(cmd(f'/data get block {x} {y} {z} {key}', f'merged-{key}'))
+            ops.append(witness(f'/execute if data block {x} {y} {z} {{{key}:{value}}}', f'merged-{key}'))
+            ops.append(cmd(f'/data get block {x} {y} {z} {key}', f'merged-{key}-value'))
         ops.append(cmd(f'/clone {x} {y} {z} {x} {y} {z} {cx} {y} {z}', 'clone', expect_result=1))
         ops.append(witness(f'/execute if data block {cx} {y} {z} id', 'clone-id'))
         ops.append(cmd(f'/data get block {cx} {y} {z} id', 'clone-id-value'))
@@ -1203,7 +1232,7 @@ def be_rest_clusters(b: Builder):
         ops.append(cmd(f'/data get block {x} {y} {z} id', 'id-after-tick-value'))
         for key, _value in merged:
             ops.append(witness(f'/execute if data block {x} {y} {z} {key}', f'after-tick-{key}-kept'))
-            ops.append(cmd(f'/data get block {x} {y} {z} {key}', f'after-tick-{key}'))
+            ops.append(cmd(f'/data get block {x} {y} {z} {key}', f'after-tick-{key}-value'))
         ops.append(cmd(f'/setblock {x} {y} {z} minecraft:air', f'clear-{be_cls}'))
         b.add(f'block_entity_rest:{be_cls}', f'{block} inherited NBT round-trip', 'block_entity', ops, None)
 
@@ -1250,14 +1279,14 @@ DOCS = {
     'block_entities': 'Block-entity /setblock + NBT merge/get + /clone survival.',
     'entities': 'Entity /summon + NBT, /damage and tick checks.',
     'random_tick': 'Seeded single-position random-tick oracle-op cases (needs #7963).',
-    'ai_tick': 'Seeded AI tick cases through the real tick op.',
+    'ai_tick': 'Real villager goal plus seeded 20-tick entity ticks through the real tick op.',
     'batch1': 'Selected cross-domain mega batch (first factory batch).',
     'random_tick_scale': 'Seeded random-tick fixtures: precondition, identity witness, full outcome probe.',
-    'ai_tick_scale': 'Seeded 20-tick AI with a portal-cooldown pair and scalar/brain reads.',
+    'ai_tick_scale': 'Villager goal plus seeded 20-tick entity ticks with scalar/brain reads.',
     'block_entities_scale': 'Inherited NBT keys + three tick-stepped block entities.',
     'random_tick_rest': 'Lava fluid-tick ignition at a seeded draw (the #7963 RNG side effect).',
     'ai_tick_scale_2': 'Remaining summonable entities through the real tick op.',
-    'ai_tick_scale_3': 'Grounded 20-tick AI subset: OnGround/FallDistance without NoGravity.',
+    'ai_tick_scale_3': 'Grounded 20-tick entity subset: OnGround/FallDistance without NoGravity.',
     'blocks_scale_2': 'Stairs/slabs/walls/fences/gates/doors/trapdoors/buttons/plates.',
     'blocks_scale_3': 'Redstone/copper/candles/beds/banners/sculk/pots/amethyst/cauldrons.',
     'entities_be_rest': 'Remaining summonable entities and block-entity types.',
@@ -1265,42 +1294,12 @@ DOCS = {
 
 
 def write_one(stem, clusters, doc_key=None):
-    """Write one matrix, its mega harness and a source-only declaration; plot indices stay as built."""
+    """Write one data-backed matrix; plot indices and op data stay exactly as built."""
     out = runtime()['out']
     out.mkdir(parents=True, exist_ok=True)
     validate_clusters(clusters)
     path = out / f'matrix_{stem}.json'
-    path.write_text(json.dumps({'domain': stem, 'clusters': clusters}, indent=1) + '\n', encoding='utf-8')
-    if not clusters:
-        return path
-    doc = DOCS.get(doc_key or stem, 'Generated mega batch.')
-    harness = out / f'wave1_{stem}_mega.py'
-    harness.write_text(f'''#!/usr/bin/env python3
-"""{doc}
-
-Generated by tools/gen_parity_matrix.py from the pinned 26.3 registries and
-decompiled sources; do not edit by hand. Run all clusters in one JVM + Sunrise
-boot:
-
-    python3 .local/turbo/wave1_{stem}_mega.py [--binary PATH] [--only ID,...]
-"""
-from pathlib import Path
-import sys
-ROOT = Path(__file__).absolute().parents[2]
-sys.path.insert(0, str(ROOT))
-from tools import mega_harness_driver as m
-
-if __name__ == '__main__':
-    m.main(['--matrix', str(Path(__file__).with_name('matrix_{stem}.json')), '--root', str(ROOT),
-            *sys.argv[1:]])
-''', encoding='utf-8')
-    harness.chmod(0o755)
-    commands = [op['cmd'] for c in clusters for op in c['ops']
-                if op['op'] == 'cmd' and op.get('record', True)]
-    decl = out / f'decl_wave1_{stem}_mega.py'
-    decl.write_text('# Generated by tools/gen_parity_matrix.py; source-only coverage declaration.\n'
-                    'CASE_COMMANDS = [\n' +
-                    ''.join('    ' + repr(c) + ',\n' for c in commands) + ']\n', encoding='utf-8')
+    _atomic_write(path, json.dumps({'domain': stem, 'clusters': clusters}, indent=1) + '\n')
     return path
 
 
@@ -1319,20 +1318,28 @@ def write_matrices(b: Builder, name='all'):
     written.append(write_one('ai_tick', by_kind['ai_tick'], 'ai_tick'))
     path = runtime()['out'] / 'matrix_all.json'
     validate_clusters(allc)
-    path.write_text(json.dumps({'domain': 'all', 'clusters': allc}, indent=1) + '\n', encoding='utf-8')
+    _atomic_write(path, json.dumps({'domain': 'all', 'clusters': allc}, indent=1) + '\n')
     written.append(path)
     return written
 
 
 def build(domain):
     prepared = runtime()['prepared']
-    b = Builder(load(prepared / 'facts.json'), load(prepared / 'block-behaviours.json'),
-                load(prepared / 'entity-types.json'))
+    facts = load(prepared / 'facts.json')
+    behaviours = load(prepared / 'block-behaviours.json')
+    entities = load(prepared / 'entity-types.json')
+    if not (isinstance(facts, dict) and isinstance(facts.get('states'), list)
+            and isinstance(facts.get('defaults'), dict)
+            and isinstance(behaviours, dict) and isinstance(behaviours.get('blocks'), list)
+            and isinstance(entities, dict)):
+        raise SystemExit(f'parity matrix: malformed prepared input for domain {domain!r}')
+    b = Builder(facts, behaviours, entities)
     if domain == 'all':
         block_state_clusters(b)
         update_shape_clusters(b)
         block_entity_clusters(b)
         entity_clusters(b)
+        ai_tick_clusters(b)
         random_tick_clusters(b)
         random_tick_scale_clusters(b)
         ai_tick_scale_clusters(b)
@@ -1472,6 +1479,11 @@ def validate_clusters(clusters):
                         errors.append(f'{cid}: sync_randoms needs integer {field}')
             elif not isinstance(kind, str):
                 errors.append(f'{cid}: op without a kind')
+        labels = [op.get('label') for op in ops
+                  if op.get('op') == 'cmd' and op.get('record', True) and op.get('label')]
+        duplicates = sorted({label for label in labels if labels.count(label) > 1})
+        if duplicates:
+            errors.append(f'{cid}: duplicate recorded witness labels {duplicates}')
         for field in ('require_any', 'baseline'):
             for label in cluster.get(field) or ():
                 if not any(op.get('label') == label for op in ops):
@@ -1527,16 +1539,63 @@ def harness_op_error(root, domains):
             '(--domain blocks, --domain entities, ...).')
 
 
+def random_tick_gate(root):
+    """Why random_tick domains cannot run in this checkout, or None when they can."""
+    base = parity_paths.resolve_root(root)
+    missing = missing_harness_ops(base, _RANDOM_TICK_DOMAINS)
+    if missing:
+        return harness_op_error(base, _RANDOM_TICK_DOMAINS)
+    try:
+        from tools import mega_harness_driver as driver
+    except ImportError:  # executed as `python3 tools/gen_parity_matrix.py`
+        import mega_harness_driver as driver
+    probe = {'id': 'probe:random_tick', 'plot': 0, 'kind': 'random_tick',
+             'ops': [{'op': 'random_tick', 'pos': [0, 200, 0], 'n': 0, 'record': True}]}
+    try:
+        driver.check_isolation(probe)
+    except SystemExit as error:
+        return f'random_tick domains are gated: {error}'
+    return None
+
+
+def runnable_domains(root, domains=None):
+    """Split the requested domains into runnable ones and random_tick domains gated here."""
+    domains = list(domains or DOMAINS)
+    gate = random_tick_gate(root)
+    if not gate:
+        return domains, {}
+    runnable = [domain for domain in domains if domain not in _RANDOM_TICK_DOMAINS]
+    return runnable, {domain: gate for domain in domains if domain in _RANDOM_TICK_DOMAINS}
+
+
 def generate(root, domains=None, verify_non_noop=False):
     """Generate the requested domains under one root and return the written matrix paths."""
     base = configure(root)
+    prepared = runtime()['prepared']
+    missing = [name for name in ('facts.json', 'block-behaviours.json', 'entity-types.json')
+               if not (prepared / name).is_file()]
+    if missing:
+        raise SystemExit(f'parity matrix: missing prepared input(s) {", ".join(missing)} at '
+                         f'{prepared}; run the exporter first')
+    explicit = domains is not None
     domains = list(domains or DOMAINS)
-    error = harness_op_error(base, domains)
+    gate = harness_op_error(base, _RANDOM_TICK_DOMAINS)
+    checked = [domain for domain in domains
+               if not (gate and (domain in _RANDOM_TICK_DOMAINS or domain == 'all'))]
+    error = harness_op_error(base, checked)
     if error:
         raise SystemExit(error)
     written, noop_failed = [], False
     for domain in domains:
+        if gate and domain in _RANDOM_TICK_DOMAINS:
+            if explicit:
+                raise SystemExit(gate)
+            print(f'parity matrix: skipping {domain}: {gate}', file=sys.stderr)
+            continue
         b = build(domain)
+        if gate and domain == 'all':
+            b.batch = [cluster for cluster in b.batch if cluster['kind'] != 'random_tick']
+            print(f'parity matrix: all: skipping random_tick clusters: {gate}', file=sys.stderr)
         flags = static_noop_flags(b.batch) if verify_non_noop else []
         if flags:
             noop_failed = True
@@ -1560,8 +1619,9 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--root', help='Sunrise checkout root (default: SUNRISE_ROOT, git root, or cwd)')
     parser.add_argument('--domain', action='append', dest='domains',
-                        help='build only this domain (repeatable)')
-    parser.add_argument('--list', action='store_true', help='list domains and their harness-op needs')
+                        help='regenerate only this domain (repeatable; all of DOMAINS by default)')
+    parser.add_argument('--list', action='store_true',
+                        help='list domains, their harness-op needs and which are gated here')
     parser.add_argument('--verify-non-noop', action='store_true',
                         help='flag tick plots that cannot show an observable state change')
     args = parser.parse_args(argv)
@@ -1578,8 +1638,15 @@ def main(argv=None):
             print(f'{domain:24} harness ops: {ops}')
         print(f'harness ops needed: {", ".join(sorted(needing)) or "-"}'
               + (f'; missing: {", ".join(missing)}' if missing else '; all present'))
+        gate = random_tick_gate(root)
+        print(f'random_tick gate: {gate or "open"}')
         return 0
-    domains = args.domains or DOMAINS
+    if args.domains:
+        domains = args.domains
+    else:
+        domains, gated = runnable_domains(root)
+        for domain, reason in sorted(gated.items()):
+            print(f'parity matrix: skipping {domain}: {reason}', file=sys.stderr)
     _, noop_failed = generate(root, domains, args.verify_non_noop)
     return 1 if (args.verify_non_noop and noop_failed) else 0
 
