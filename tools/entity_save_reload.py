@@ -15,7 +15,8 @@ when a probe finds no entity or reports an error. Run files stay under `.local/s
 
     test_<x>_save_reload_parity.py [--binary PATH] [--keep]
 
-`--binary` is a built `sunrise-client` (default: `cargo build --profile fast -p sunrise-game --bin sunrise-client`).
+`--binary` is a built `sunrise-client` (default: `cargo build --profile fast -p sunrise-game --bin sunrise-client
+--no-default-features --features audio`, the vanilla build).
 """
 import argparse
 import json
@@ -128,8 +129,9 @@ def sunrise_binary(args):
         return Path(os.path.abspath(args.binary))
     # Cargo's errors go to the harness's own output, the log a failed run keeps: a build that fails or is killed says
     # why there. --quiet leaves only warnings and errors; a binary the parity runner prebuilt is fresh, so no rebuild.
+    # lab.VANILLA_GAME keeps sunrise-extras off, so this build shares the vanilla harnesses' pathway and binary.
     built = subprocess.run(['cargo', 'build', '--quiet', '--profile', 'fast', '-p', 'sunrise-game',
-                            '--bin', 'sunrise-client'], cwd=lab.ROOT)
+                            '--bin', 'sunrise-client', *lab.VANILLA_GAME], cwd=lab.ROOT)
     if built.returncode:
         sys.exit(f'cargo build of sunrise-client failed (exit {built.returncode}); its errors are above')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],

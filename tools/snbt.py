@@ -1,11 +1,8 @@
-"""Parse the SNBT subset `data get` prints, keeping NBT types distinct.
+"""Parse the SNBT subset `data get` prints, keeping NBT types, float bits and structure distinct."""
 
-No prepared game data or `tools.lab` import: callers and tests can use this
-module on a clean checkout. Values are Python structures whose leaves are
-`('b'|'s'|'i'|'l'|'f'|'d', number)`, `('I'|'L'|'B', tuple)`, or `('str', text)`.
-"""
+import struct
 
-__all__ = ['SnbtError', 'flatten', 'parse_snbt', 'record']
+__all__ = ['SnbtError', 'flatten', 'parse_snbt', 'path_text', 'record', 'walk']
 
 
 class SnbtError(ValueError):
@@ -47,11 +44,25 @@ def _parse_string(text, index, quote='"'):
     raise SnbtError('unterminated string')
 
 
+def _number(kind, token):
+    """A number keeps its tag kind; a float keeps the exact bits (0.0f and -0.0f differ)."""
+    try:
+        if kind in 'fd':
+            value = float(token)
+            packed = struct.pack('>f', value) if kind == 'f' else struct.pack('>d', value)
+            return (kind, (value, int.from_bytes(packed, 'big')))
+        return (kind, int(token))
+    except (ValueError, OverflowError) as error:
+        raise SnbtError(f'bad {kind} number: {token!r}') from error
+
+
 def _parse_value(text, index):
     index = _skip(text, index)
     if index >= len(text):
         raise SnbtError('missing value')
     char = text[index]
+    if char == '<':
+        raise SnbtError('folded output')
     if char == '{':
         return _parse_compound(text, index)
     if char == '[':
@@ -65,13 +76,15 @@ def _parse_value(text, index):
     token = text[start:index].strip()
     if not token:
         raise SnbtError('empty value')
-    if len(token) > 1 and token[-1] in 'bslfdBSL':
-        suffix, number = token[-1], token[:-1]
-        kind = suffix.lower()
+    if any(ch.isspace() for ch in token):
+        raise SnbtError(f'missing separator before {token!r}')
+    if '<' in token or '>' in token:
+        raise SnbtError(f'folded output: {token!r}')
+    if len(token) > 1 and token[-1] in 'bslfdBSLFD':
         try:
-            return (kind, int(number) if kind in 'bsl' else float(number)), index
-        except ValueError:
-            return ('str', token), index
+            return _number(token[-1].lower(), token[:-1]), index
+        except SnbtError:
+            pass
     try:
         return ('i', int(token)), index
     except ValueError:
@@ -87,6 +100,8 @@ def _parse_compound(text, index):
             raise SnbtError('unterminated compound')
         if text[index] == '}':
             return out, index + 1
+        if text[index] == '<':
+            raise SnbtError('folded output')
         if text[index] == '"' or text[index] == "'":
             key, index = _parse_string(text, index, text[index])
         else:
@@ -94,6 +109,8 @@ def _parse_compound(text, index):
             while index < len(text) and text[index] != ':':
                 index += 1
             key = text[start:index].strip()
+            if not key or any(ch.isspace() for ch in key):
+                raise SnbtError(f'missing separator or quoted key before {key!r}')
         index = _skip(text, index)
         if index >= len(text) or text[index] != ':':
             raise SnbtError(f'missing ":" after {key!r}')
@@ -102,6 +119,10 @@ def _parse_compound(text, index):
         index = _skip(text, index)
         if index < len(text) and text[index] == ',':
             index += 1
+            continue
+        if index < len(text) and text[index] == '}':
+            return out, index + 1
+        raise SnbtError(f'missing "," after {key!r}')
 
 
 def _parse_bracket(text, index):
@@ -115,8 +136,8 @@ def _parse_bracket(text, index):
         values = []
         while True:
             value, index = _parse_value(text, index)
-            if value[0] not in 'bsli':
-                raise SnbtError(f'non-integer in {kind} array: {value!r}')
+            if value[0] != kind.lower():
+                raise SnbtError(f'{value[0]!r} value in {kind} array')
             values.append(value[1])
             index = _skip(text, index)
             if index < len(text) and text[index] == ',':
@@ -130,11 +151,17 @@ def _parse_bracket(text, index):
         index = _skip(text, index)
         if index < len(text) and text[index] == ']':
             return values, index + 1
+        if index < len(text) and text[index] == '<':
+            raise SnbtError('folded output')
         value, index = _parse_value(text, index)
         values.append(value)
         index = _skip(text, index)
         if index < len(text) and text[index] == ',':
             index += 1
+            continue
+        if index < len(text) and text[index] == ']':
+            return values, index + 1
+        raise SnbtError('missing "," in list')
 
 
 def parse_snbt(text: str):
@@ -145,23 +172,47 @@ def parse_snbt(text: str):
     return value
 
 
-def flatten(value, path=''):
-    """Leaf paths; an empty compound/list stays a value so absence cannot compare equal."""
+def _escape(key):
+    """A key's dots, brackets, slashes and backslashes are escaped, so a key never reads as structure."""
+    for char in ('\\', '/', '.', '[', ']'):
+        key = key.replace(char, '\\' + char)
+    return key
+
+
+def path_text(path):
+    """The printable form of a structural path: keys joined by dots, list entries as `[i]`."""
+    text = ''
+    for kind, item in path:
+        if kind == 'index':
+            text += f'[{item}]'
+        else:
+            text += ('.' if text else '') + _escape(item)
+    return text or '$'
+
+
+def walk(value, path=()):
+    """Leaf paths as tuples of ('key', text) and ('index', int): structure is never flattened away."""
     if isinstance(value, dict):
         if not value:
-            yield path or '$', ('empty', 'compound')
+            yield path, ('empty', 'compound')
             return
         for key in sorted(value):
-            yield from flatten(value[key], f'{path}.{key}' if path else key)
+            yield from walk(value[key], path + (('key', str(key)),))
     elif isinstance(value, list):
         if not value:
-            yield path or '$', ('empty', 'list')
+            yield path, ('empty', 'list')
             return
         for index, item in enumerate(value):
-            yield from flatten(item, f'{path}[{index}]')
+            yield from walk(item, path + (('index', index),))
     else:
-        yield path or '$', value
+        yield path, value
+
+
+def flatten(value):
+    """Leaf paths and values; an empty compound/list stays a value so absence cannot compare equal."""
+    for path, item in walk(value):
+        yield path_text(path), item
 
 
 def record(value):
-    return {path: item for path, item in flatten(value)}
+    return {path_text(path): item for path, item in walk(value)}

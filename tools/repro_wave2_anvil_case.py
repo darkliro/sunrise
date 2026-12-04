@@ -1,14 +1,6 @@
 #!/usr/bin/env python3
-"""One Anvil case on both engines: setup, save, snapshot, reopen, typed assertions.
+"""One Anvil case on both engines: setup, save, snapshot, reopen, typed assertions; exit 0 when the known signature repeats."""
 
-Shared by the Wave-2 minimal repros; the case id is a key in `CASES` in
-`tools/anvil_roundtrip_mega.py` (`be:<block entity>` or `ent:<entity>`).
-
-Exit status: 0 = the known signature is reproduced, 1 = it is not or an
-unrelated mismatch appeared, 2 = the run failed (setup refused, server error).
-
-Run: python3 tools/repro_wave2_anvil_<name>.py [--binary PATH] [--keep]
-"""
 import argparse
 import shutil
 import sys
@@ -25,34 +17,41 @@ def main(case_id: str, argv=None):
     parser.add_argument('--binary', type=Path, help='a built sunrise-client (default: cargo build --profile fast)')
     parser.add_argument('--keep', action='store_true', help='keep the run directory')
     args = parser.parse_args(argv)
+    keep = args.keep
+    mega.load_cases()
     if case_id not in mega.CASE_INDEX:
         print(f'unknown case: {case_id}', file=sys.stderr)
         return 2
+    mega.verify_artifacts()
     case = mega.CASES[mega.CASE_INDEX[case_id]]
     binary = mega.resolve_binary(args.binary)
     (lab.LOCAL / 'wave2' / 'anvil').mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='anvil-repro-', dir=str(lab.LOCAL / 'wave2' / 'anvil')))
     try:
         try:
-            java = mega.run_roundtrip(work, 'java', None, [case], 'java', keep=args.keep)
-            sunrise = mega.run_roundtrip(work, 'sunrise', binary, [case], 'sunrise', keep=args.keep)
+            java = mega.run_roundtrip(work, 'java', None, [case], 'java', keep=True)
+            sunrise = mega.run_roundtrip(work, 'sunrise', binary, [case], 'sunrise', keep=True)
         except (RuntimeError, AssertionError) as error:
-            print(f'run failed: {error}', file=sys.stderr)
+            keep = True
+            print(f'run failed: {error}; report kept at {work}', file=sys.stderr)
             return 2
         known, new = mega.compare_engine(java, sunrise, [case])
         known_problems, unknown_problems = mega.compare_problems(java, sunrise)
         for row in new + unknown_problems:
             print('UNRELATED', row)
         if new or unknown_problems:
+            keep = True
+            print(f'unrelated mismatch; report kept at {work}', file=sys.stderr)
             return 1
         rows = known + known_problems
         if not rows:
-            print('not reproduced: no known-signature difference')
+            keep = True
+            print(f'not reproduced: no known-signature difference; report kept at {work}')
             return 1
         print('reproduced:', [(row['stage'], row['field'], row.get('issue')) for row in rows])
         return 0
     finally:
-        if not args.keep:
+        if not keep:
             shutil.rmtree(work, ignore_errors=True)
 
 

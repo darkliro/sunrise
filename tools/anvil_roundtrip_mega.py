@@ -1,22 +1,5 @@
 #!/usr/bin/env python3
-"""Anvil save/reload restart smoke harness for block entities and entities.
-
-Each case is placed in a flat, force-loaded plot, asserted with typed probes,
-saved with `save-all flush`, snapshotted while the server still runs, and the
-snapshot is reopened and asserted again. It runs on vanilla 26.3 and on
-Sunrise; the pilot set runs by default, the generated block-entity/entity
-surface with `--scale`.
-
-This is same-engine restart coverage: an engine reopens the world it wrote.
-It is not an Anvil compatibility proof; `tools/test_save_roundtrip_parity.py`
-stays authoritative for vanilla -> Sunrise -> vanilla region-file comparison.
-The cross-engine comparison here checks that both engines answer the same
-typed console probes before and after their own restart, and that generated
-cases persist the expected entity/block-entity id in the region files.
-
-Usage: python3 tools/anvil_roundtrip_mega.py [--scale] [--only id,id]
-       [--neutrality] [--sample N] [--binary PATH] [--work-dir DIR] [--keep]
-"""
+"""Same-engine Anvil restart smoke on vanilla and Sunrise; test_save_roundtrip_parity.py stays authoritative."""
 from __future__ import annotations
 
 import argparse
@@ -145,6 +128,7 @@ CASES = [
       'data get entity @e[type=minecraft:villager,tag=w2villager,limit=1] Offers.Recipes[0].uses']),
 ]
 PILOT_CASES = list(CASES)
+CASES = list(PILOT_CASES)
 
 # ---- generated full-coverage cases: one block per BE type, one summon per entity type
 BE_BLOCK = {
@@ -172,6 +156,7 @@ BE_BLOCK = {
     'minecraft:dropper': 'minecraft:dropper',
     'minecraft:enchanting_table': 'minecraft:enchanting_table',
     'minecraft:end_gateway': 'minecraft:end_gateway',
+    'minecraft:end_portal': 'minecraft:end_portal',
     'minecraft:ender_chest': 'minecraft:ender_chest',
     'minecraft:furnace': 'minecraft:furnace',
     'minecraft:hanging_sign': 'minecraft:oak_hanging_sign',
@@ -197,7 +182,6 @@ BE_BLOCK = {
     'minecraft:vault': 'minecraft:vault',
 }
 BE_QUARANTINE = {
-    'minecraft:end_portal': 'no placeable single block: /setblock refuses a portal block with saved NBT',
     'minecraft:piston': 'BlockEntityTypes.PISTON only attaches to MOVING_PISTON, and /setblock creates '
                         'moving_piston without a block entity (checked on vanilla 26.3); the pilot piston block '
                         'state covers the placement surface',
@@ -216,10 +200,19 @@ ENTITY_NEEDS_ARGS = {
     'minecraft:item_frame': 'block-attached entity: /summon without a valid attachment is refused',
     'minecraft:glow_item_frame': 'block-attached entity: /summon without a valid attachment is refused',
 }
-# Entities `Entity.saveWithoutId` never writes: observed before the save, absent after the reload.
+# Entity-specific payloads that make a persisted field non-default; (summon NBT, fields read back).
+ENTITY_PAYLOAD = {
+    'minecraft:firework_rocket': (
+        'Life:5,LifeTime:20,FireworksItem:{id:"minecraft:firework_rocket",count:1}',
+        ('Life', 'LifeTime', 'FireworksItem.id')),
+    'minecraft:item': ('Item:{id:"minecraft:diamond",count:3},Age:100,PickupDelay:10',
+                       ('Item.id', 'Age', 'PickupDelay')),
+    'minecraft:ominous_item_spawner': ('spawn_item_after_ticks:100L,item:{id:"minecraft:arrow",count:1}',
+                                       ('spawn_item_after_ticks', 'item.id')),
+}
+# Entity.saveAsPassenger writes nothing when getEncodeId() is null, as for a type that cannot serialize.
 NO_SAVE = {'ent:lightning_bolt'}
-# Known, filed divergences: case -> stage -> field -> (issue, (java value, sunrise value), refusal regex).
-# A mismatch is exempt only when the observed values (problem kind for a refusal) or refusal text match.
+# Known, filed divergences: case -> stage -> field -> (issue, (java, sunrise), refusal regex); see _known.
 def _known(issue, compare=None, refusal=None):
     return (issue, compare, refusal)
 
@@ -257,7 +250,7 @@ def registry_entries(registry: str):
 
 def generated_cases():
     cases = []
-    index = len(CASES)
+    index = len(PILOT_CASES)
     for be in registry_entries('minecraft:block_entity_type'):
         if be in BE_QUARANTINE:
             continue
@@ -278,23 +271,36 @@ def generated_cases():
         tag = 'w2ent_' + name
         case_id = f'ent:{name}'
         uuid = f'[I;28672,0,0,{slot}]'
+        payload, fields = ENTITY_PAYLOAD.get(entity, ('', ()))
+        setup = (f'{{UUID:{uuid},Tags:["{tag}"],NoAI:1b,NoGravity:1b,Silent:1b,'
+                 'Invulnerable:1b,PersistenceRequired:1b' + (f',{payload}' if payload else '') + '}')
         checks = [f'execute if entity @e[type={entity},tag={tag},limit=1] run say A',
                   f'data get entity @e[type={entity},tag={tag},limit=1] Tags',
                   f'data get entity @e[type={entity},tag={tag},limit=1] Pos',
                   f'data get entity @e[type={entity},tag={tag},limit=1] UUID']
+        checks.extend(f'data get entity @e[type={entity},tag={tag},limit=1] {field}' for field in fields)
         cases.append((case_id,
-                      [f'summon {entity} {x + 0.5} {y} {z + 0.5} '
-                       f'{{UUID:{uuid},Tags:["{tag}"],NoAI:1b,NoGravity:1b,Silent:1b,'
-                       'Invulnerable:1b,PersistenceRequired:1b}'],
+                      [f'summon {entity} {x + 0.5} {y} {z + 0.5} {setup}'],
                       checks))
     return cases
 
 
-CASES = CASES + generated_cases()
-CASE_INDEX = {case[0]: index for index, case in enumerate(CASES)}
-BE_COUNT = sum(1 for case in CASES if case[0].startswith('be:'))
-ENTITY_COUNT = sum(1 for case in CASES if case[0].startswith('ent:'))
-GENERATED = {case[0]: case for case in CASES[len(PILOT_CASES):]}
+CASE_INDEX = {}
+BE_COUNT = 0
+ENTITY_COUNT = 0
+GENERATED = {}
+
+
+def load_cases():
+    """Read the registry once, after the caller parsed its arguments (so `--help` needs no prepared data)."""
+    global CASES, CASE_INDEX, BE_COUNT, ENTITY_COUNT, GENERATED
+    if CASE_INDEX:
+        return
+    CASES = list(PILOT_CASES) + generated_cases()
+    CASE_INDEX = {case[0]: index for index, case in enumerate(CASES)}
+    BE_COUNT = sum(1 for case in CASES if case[0].startswith('be:'))
+    ENTITY_COUNT = sum(1 for case in CASES if case[0].startswith('ent:'))
+    GENERATED = {case[0]: case for case in CASES[len(PILOT_CASES):]}
 
 
 # ---- typed values ------------------------------------------------------
@@ -363,6 +369,7 @@ def assert_cases(console, cases, stage):
     records, problems = {}, []
     for case_id, _, checks in cases:
         values = {}
+        mask_identity = case_id not in GENERATED
         for check in checks:
             expected_absent = check.lstrip().startswith('!') or (case_id in NO_SAVE and stage == 'after')
             command = check.lstrip()[1:].strip() if check.lstrip().startswith('!') else check
@@ -373,12 +380,12 @@ def assert_cases(console, cases, stage):
                 problems.append((case_id, field, problem))
                 values[f'{field}/$'] = ('problem', problem)
                 continue
-            if field.endswith('UUID'):
+            if mask_identity and field.endswith('UUID'):
                 values[f'{field}/$'] = ('masked',)
                 continue
             for path, item in record(value).items():
                 leaf = path if path != '$' else field
-                values[f'{field}/{path}'] = ('masked',) if MASK.search(leaf) else item
+                values[f'{field}/{path}'] = ('masked',) if mask_identity and MASK.search(leaf) else item
         records[case_id] = values
     return records, problems
 
@@ -402,14 +409,15 @@ def strips(cases):
 
 
 def wait_loaded(console, strip, timeout=180):
-    probes = [f'execute if loaded {x} {PLOT_Y} {PLOT_Z}' for x in (strip['x0'], strip['x1'])]
+    xs = sorted({strip['x0'], strip['x1'], *(plot(CASE_INDEX[case[0]])[0] for case in strip['cases'])})
+    probes = [f'execute if loaded {x} {PLOT_Y} {PLOT_Z}' for x in xs]
     deadline = time.time() + timeout
     while time.time() < deadline:
         replies = [console.run(probe) for probe in probes]
         if all(any('Test passed' in line for line in reply) for reply in replies):
             return
         time.sleep(0.5)
-    raise RuntimeError(f'chunks {strip["x0"]}..{strip["x1"]} never loaded')
+    raise RuntimeError(f'chunks covering plots {strip["x0"]}..{strip["x1"]} never loaded')
 
 
 def checked(console, command, expect):
@@ -424,10 +432,12 @@ def checked(console, command, expect):
 
 
 def prepare_strip(console, strip):
-    checked(console, 'gamerule random_tick_speed 0', r'Game rule random_tick_speed is now set to 0')
+    checked(console, 'gamerule random_tick_speed 0',
+            r'Game rule random_tick_speed is (?:now set to|already set to) 0')
     for rule in ('advance_time', 'advance_weather', 'spawn_mobs', 'spawn_monsters',
                  'spawn_wandering_traders', 'spawn_patrols', 'spawn_phantoms', 'raids'):
-        checked(console, f'gamerule {rule} false', rf'Game rule {rule} is now set to false')
+        checked(console, f'gamerule {rule} false',
+                rf'Game rule {rule} is (?:now set to|already set to) false')
     checked(console, 'tick freeze', r'The game is (?:now )?frozen|The game is already frozen')
     checked(console, f'forceload add {strip["x0"]} {PLOT_Z} {strip["x1"]} {PLOT_Z}', r'Marked \d+ chunks?|No chunks were marked')
     wait_loaded(console, strip)
@@ -477,17 +487,35 @@ def copy_world(source: Path, destination: Path):
         lock.unlink()
 
 
+def write_freeze_datapack(directory: Path):
+    """A load function runs `/tick freeze` before vanilla's first level tick, which console input cannot do."""
+    pack = directory / 'world' / 'datapacks' / 'anvil-freeze'
+    (pack / 'data' / 'minecraft' / 'tags' / 'function').mkdir(parents=True, exist_ok=True)
+    (pack / 'data' / 'anvil' / 'function').mkdir(parents=True, exist_ok=True)
+    version = lab.version_info()['pack_version']['data_major']
+    (pack / 'pack.mcmeta').write_text(
+        json.dumps({'pack': {'pack_format': version, 'description': 'anvil freeze'}}) + '\n', encoding='utf-8')
+    (pack / 'data' / 'minecraft' / 'tags' / 'function' / 'load.json').write_text(
+        json.dumps({'values': ['anvil:freeze']}) + '\n', encoding='utf-8')
+    (pack / 'data' / 'anvil' / 'function' / 'freeze.mcfunction').write_text('tick freeze\n', encoding='utf-8')
+
+
 def start_server(engine, binary, directory, name, world=None):
     esr.write_server_dir(directory)
+    properties = directory / 'server.properties'
+    properties.write_text(properties.read_text(encoding='iso-8859-1') + 'function-permission-level=4\n',
+                          encoding='iso-8859-1')
     if world is not None:
         shutil.copytree(world, directory / 'world')
         for lock in (directory / 'world').glob('session.lock'):
             lock.unlink()
+    write_freeze_datapack(directory)
     command = (['java', '-Xmx2g', '-jar', str(SERVER), '--nogui'] if engine == 'java'
                else [binary, '--resources', str(lab.RESOURCES), '--dedicated', '--nogui'])
     server = esr.Server(command, directory, name)
     try:
-        server.console('tick freeze')  # Sunrise applies this before its first tick; vanilla reads it after `Done`.
+        # The load function freezes vanilla before its first level tick; Sunrise applies this console line first.
+        server.console('tick freeze')
         server.wait_for(r'Done \(', timeout=600)
         console = esr.Console(server)
         deadline = time.time() + 60
@@ -510,32 +538,63 @@ def dimension(world: Path):
     return folder if folder.is_dir() else world
 
 
-def region_index(world: Path):
-    index = {'be': {}, 'entities': {}}
+def region_records(world: Path):
+    """Every stored record with its storage root, region file and world chunk, duplicates included."""
     root = dimension(world)
-    for path in sorted((root / 'region').glob('r.*.*.mca')):
-        for chunk in anvil_dump.region_chunks(str(path)).values():
-            for be in chunk.get('block_entities', []):
-                index['be'][(be.get('x'), be.get('y'), be.get('z'))] = be.get('id')
-    for folder in (root / 'entities', root / 'region'):
+    records = []
+    for storage in ('region', 'entities'):
+        folder = root / storage
         if not folder.is_dir():
             continue
         for path in sorted(folder.glob('r.*.*.mca')):
-            for chunk in anvil_dump.region_chunks(str(path)).values():
+            match = re.fullmatch(r'r\.(-?\d+)\.(-?\d+)\.mca', path.name)
+            if not match:
+                continue
+            region_x, region_z = int(match.group(1)), int(match.group(2))
+            for (local_x, local_z), chunk in anvil_dump.region_chunks(str(path)).items():
+                chunk_x, chunk_z = region_x * 32 + local_x, region_z * 32 + local_z
+                records.append({'kind': 'chunk', 'storage': storage,
+                                'region': [region_x, region_z], 'chunk': [chunk_x, chunk_z]})
+                for be in chunk.get('block_entities', []):
+                    records.append({'kind': 'be', 'storage': storage,
+                                    'region': [region_x, region_z], 'chunk': [chunk_x, chunk_z],
+                                    'x': be.get('x'), 'y': be.get('y'), 'z': be.get('z'),
+                                    'id': be.get('id')})
                 for entity in chunk.get('Entities', []):
                     uuid = entity.get('UUID')
                     if isinstance(uuid, tuple) and uuid[0] == 'I':
-                        index['entities'][tuple(uuid[1])] = entity.get('id')
-    return index
+                        records.append({'kind': 'entity', 'storage': storage,
+                                        'region': [region_x, region_z], 'chunk': [chunk_x, chunk_z],
+                                        'uuid': list(uuid[1]), 'id': entity.get('id')})
+    return records
 
 
-def region_identity(index, case_id):
+def region_identity(records, case_id):
+    """The one expected record (absent for NO_SAVE), with the storage and chunk the save must have used."""
     if case_id not in GENERATED:
         return {'id': 'not-applicable'}
-    x, y, z = plot(CASE_INDEX[case_id])
+    index = CASE_INDEX[case_id]
+    x, y, z = plot(index)
+    chunk = [x >> 4, z >> 4]
+    region = [chunk[0] >> 5, chunk[1] >> 5]
     if case_id.startswith('be:'):
-        return {'id': index['be'].get((x, y, z))}
-    return {'id': index['entities'].get((28672, 0, 0, CASE_INDEX[case_id]))}
+        hits = [row for row in records
+                if row['kind'] == 'be' and [row['x'], row['y'], row['z']] == [x, y, z]]
+        expected = {'storage': 'region', 'chunk': chunk, 'region': region,
+                    'id': 'minecraft:' + case_id.split(':', 1)[1]}
+    else:
+        hits = [row for row in records
+                if row['kind'] == 'entity' and row['uuid'] == [28672, 0, 0, index]]
+        expected = {'storage': 'entities', 'chunk': chunk, 'region': region,
+                    'id': 'minecraft:' + case_id.split(':', 1)[1]}
+    saved_chunk = any(row['kind'] == 'chunk' and row['storage'] == 'region' and row['chunk'] == chunk
+                      for row in records)
+    return {'kind': 'entity' if case_id.startswith('ent:') else 'be', 'count': len(hits),
+            'storage': hits[0]['storage'] if len(hits) == 1 else None,
+            'chunk': hits[0]['chunk'] if len(hits) == 1 else None,
+            'region': hits[0]['region'] if len(hits) == 1 else None,
+            'id': hits[0]['id'] if len(hits) == 1 else None,
+            'saved_chunk': saved_chunk, 'expected': expected}
 
 
 # ---- one engine, one run ----------------------------------------------
@@ -580,8 +639,8 @@ def run_roundtrip(work_root: Path, engine, binary, cases, label, keep=False):
     if server.process.returncode != 0:
         raise RuntimeError(f'{engine}: reopened server exited {server.process.returncode}')
 
-    saved_index = region_index(saved / 'world')
-    region = {case_id: region_identity(saved_index, case_id) for case_id, _, _ in cases
+    saved_records = region_records(saved / 'world')
+    region = {case_id: region_identity(saved_records, case_id) for case_id, _, _ in cases
               if case_id in GENERATED}
     result = {'engine': engine, 'label': label, 'cases': [c[0] for c in cases],
               'before': before, 'after': after, 'problems': problems, 'region': region,
@@ -653,15 +712,18 @@ def compare_region(java, sunrise, selected):
     for case_id in (case[0] for case in selected if case[0] in GENERATED):
         for engine, result in (('java', java), ('sunrise', sunrise)):
             identity = result['region'].get(case_id) or {}
+            expected = identity.get('expected') or {}
             if case_id in NO_SAVE:
-                if identity.get('id') is not None:
+                if identity.get('count') != 0 or not identity.get('saved_chunk'):
                     new.append({'case': case_id, 'stage': f'{engine}.region', 'field': '$',
-                                'expected': 'absent (.noSave())', 'saved': identity.get('id')})
+                                'expected': 'no saved record, in a saved chunk', 'saved': identity})
                 continue
-            expected = f'minecraft:{case_id.split(":", 1)[1]}'
-            if identity.get('id') != expected:
+            if (identity.get('count') != 1 or identity.get('id') != expected.get('id')
+                    or identity.get('storage') != expected.get('storage')
+                    or identity.get('chunk') != expected.get('chunk')
+                    or identity.get('region') != expected.get('region')):
                 new.append({'case': case_id, 'stage': f'{engine}.region', 'field': '$',
-                            'expected': expected, 'saved': identity.get('id')})
+                            'expected': expected, 'saved': identity})
     return new
 
 
@@ -743,9 +805,16 @@ def collect_problems(rows, engine, mode, result):
                          'issue': known_problem(case_id, stage_key, field, reason)})
 
 
+def verify_artifacts():
+    """The pinned server JAR and libraries, shared by the scale, neutrality and repro entry points."""
+    from tools import test_rust_parity
+    return test_rust_parity.verify_artifacts()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--scale', action='store_true', help='the generated block-entity/entity surface too')
+    parser.add_argument('--scale', action='store_true',
+                        help='the generated identity-smoke surface plus the listed persistent-payload cases')
     parser.add_argument('--only', help='comma-separated case ids (rejects empty or unknown selections)')
     parser.add_argument('--neutrality', action='store_true', help='Alone/Batched/Shuffled proof on both engines')
     parser.add_argument('--sample', type=int, default=10, help='neutrality sample size')
@@ -753,6 +822,8 @@ def main(argv=None):
     parser.add_argument('--work-dir', type=Path, help=f'run directory (default: a fresh one under {RUN})')
     parser.add_argument('--keep', action='store_true', help='keep the run directory')
     args = parser.parse_args(argv)
+    load_cases()
+    verify_artifacts()
     selected = select_cases(args)
     sample = sample_cases(selected, args.sample)
     binary = resolve_binary(args.binary)
@@ -763,12 +834,15 @@ def main(argv=None):
     work_root = Path(tempfile.mkdtemp(prefix='anvil-', dir=str(base)))
     provenance = {'sunrise_binary': str(binary), 'sunrise_sha256': lab.digest(binary, 'sha256'),
                   'server_jar': str(SERVER), 'server_sha1': lab.digest(SERVER, 'sha1')}
-    report = {'domain': 'anvil', 'claim': 'same-engine restart smoke; test_save_roundtrip_parity.py is authoritative',
+    report = {'domain': 'anvil',
+              'claim': 'same-engine restart smoke (ids and listed payloads); test_save_roundtrip_parity.py is authoritative',
               'provenance': provenance, 'scale': args.scale, 'cases': [c[0] for c in selected],
+              'payload_cases': sorted(ENTITY_PAYLOAD),
               'sample_cases': [c[0] for c in sample],
               'strips': [{'x0': s['x0'], 'x1': s['x1'], 'chunks': s['chunks'], 'blocks': s['blocks'],
                           'cases': [c[0] for c in s['cases']]} for s in strips(selected)]}
     failures = 0
+    keep = args.keep
     try:
         try:
             java = run_roundtrip(work_root, 'java', None, selected, 'scale', keep=args.keep)
@@ -777,6 +851,7 @@ def main(argv=None):
             known_problems, unknown_problems = compare_problems(java, sunrise)
             region_new = compare_region(java, sunrise, selected)
         except (RuntimeError, AssertionError) as error:
+            keep = True
             print('FAIL:', error)
             return 1
         report.update({'known': known, 'known_problems': known_problems,
@@ -788,6 +863,7 @@ def main(argv=None):
             try:
                 report['neutrality'], report['neutrality_problems'] = neutrality(work_root, binary, sample, args.keep)
             except (RuntimeError, AssertionError) as error:
+                keep = True
                 print('FAIL:', error)
                 return 1
             failures += len(report['neutrality'])
@@ -809,9 +885,11 @@ def main(argv=None):
                   'problems:', len(report['neutrality_problems']), 'unknown:', len(unknown))
             for row in unknown[:20]:
                 print(' PROBLEM', row)
-        print('report:', out)
+        if failures:
+            keep = True
+        print('report:', out, '(kept)' if keep else '(removed after a pass)')
     finally:
-        if not args.keep:
+        if not keep:
             shutil.rmtree(work_root, ignore_errors=True)
     return 1 if failures else 0
 

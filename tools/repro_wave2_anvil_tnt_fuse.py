@@ -1,16 +1,6 @@
 #!/usr/bin/env python3
-"""Minimal repro check: a primed TNT's fuse across a Sunrise save/reload.
+"""Minimal repro check: a primed TNT's fuse drops by exactly one across a Sunrise save/reload (exit 0 only then)."""
 
-Wave 2 Anvil finding. With the world frozen before the summon, Sunrise was
-reported to save fuse=N, then reopen the world and report N-1. The harness now
-freezes the tick loop before the world's first tick; this script re-runs the
-case through that path and reports whether the loss still reproduces.
-
-Exit status: 0 = the fuse is the only field that changed (loss reproduced),
-1 = it is not or another field changed, 2 = the run failed.
-
-Run: python3 tools/repro_wave2_anvil_tnt_fuse.py [--binary PATH] [--keep]
-"""
 import argparse
 import shutil
 import sys
@@ -27,27 +17,40 @@ def main(argv=None):
     parser.add_argument('--binary', type=Path, help='a built sunrise-client (default: cargo build --profile fast)')
     parser.add_argument('--keep', action='store_true', help='keep the run directory')
     args = parser.parse_args(argv)
+    keep = args.keep
+    mega.load_cases()
+    mega.verify_artifacts()
     case = mega.CASES[mega.CASE_INDEX['tnt']]
     binary = mega.resolve_binary(args.binary)
     (lab.LOCAL / 'wave2' / 'anvil').mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='anvil-tnt-', dir=str(lab.LOCAL / 'wave2' / 'anvil')))
     try:
         try:
-            result = mega.run_roundtrip(work, 'sunrise', binary, [case], 'tnt', keep=args.keep)
+            result = mega.run_roundtrip(work, 'sunrise', binary, [case], 'tnt', keep=True)
         except (RuntimeError, AssertionError) as error:
-            print(f'run failed: {error}', file=sys.stderr)
+            keep = True
+            print(f'run failed: {error}; report kept at {work}', file=sys.stderr)
             return 2
         before, after = result['before']['tnt'], result['after']['tnt']
         print('before:', before)
         print('after :', after)
         if result['problems']['before'] or result['problems']['after']:
-            print('unexpected problems:', result['problems'])
+            keep = True
+            print('unexpected problems:', result['problems'], f'; report kept at {work}')
             return 1
         differences = sorted(key for key in set(before) | set(after) if before.get(key) != after.get(key))
         print('differences:', differences)
-        return 0 if differences == ['fuse/$'] else 1
+        before_fuse, after_fuse = before.get('fuse/$'), after.get('fuse/$')
+        exact = (isinstance(before_fuse, tuple) and len(before_fuse) == 2 and before_fuse[0] == 's'
+                 and isinstance(before_fuse[1], int) and after_fuse == ('s', before_fuse[1] - 1))
+        print('exact one-tick loss:', exact)
+        if differences != ['fuse/$'] or not exact:
+            keep = True
+            print(f'no exact one-tick loss; report kept at {work}')
+            return 1
+        return 0
     finally:
-        if not args.keep:
+        if not keep:
             shutil.rmtree(work, ignore_errors=True)
 
 
