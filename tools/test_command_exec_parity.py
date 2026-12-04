@@ -40,7 +40,7 @@ RECORDED_OPS = ('falling', 'destroy_progress', 'weather_state', 'chunk_ready',
                 'player_state', 'player_loop', 'mob_anger', 'projectile_saved_type',
                 'raid_state', 'menu_state', 'craft_menu_state', 'lock_state',
                 'boat_state', 'map_files', 'merchant_state', 'merchant_saved_stats',
-                'packet_inject')
+                'player_flags', 'teleport_state', 'movement_state', 'packet_inject')
 
 
 def install_datapack_fixtures(world, predicates, functions, jar, advancements=None, loot_tables=None, recipes=None):

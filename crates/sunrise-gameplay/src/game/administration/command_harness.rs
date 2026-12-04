@@ -693,6 +693,128 @@ impl ServerGame<'_> {
                     out.push_str(&record.to_string());
                     out.push('\n');
                 }
+                "player_reset" => {
+                    // A case-neutral start: no movement keys, no sprint, no flight and the first hotbar slot.
+                    // Outside a guest turn, whose exit would put its own selected slot back.
+                    let owner = self
+                        .server
+                        .serving
+                        .as_ref()
+                        .map(|serving| serving.owner)
+                        .ok_or("player reset: no server")?;
+                    let index = self
+                        .server
+                        .lan
+                        .as_ref()
+                        .and_then(|host| {
+                            host.hub
+                                .guests
+                                .iter()
+                                .position(|guest| guest.uuid == owner && guest.placed)
+                        })
+                        .ok_or("player reset: owner is not connected")?;
+                    if let Some(host) = self.server.lan.as_mut() {
+                        host.hub.guests.update(index, |guest| {
+                            guest.input = 0;
+                            guest.selected = 0;
+                            guest.sneaking = false;
+                            guest.sprinting = false;
+                            guest.abilities.flying = false;
+                        });
+                    }
+                    self.common.selected = 0;
+                    self.common.level.selected_slot = 0;
+                }
+                "player_flags" => {
+                    // The owner's mode, abilities and movement keys: what a gamemode or privilege change moves.
+                    let state = self.harness_owner(|g| -> Result<Value> {
+                        let owner = g
+                            .server
+                            .serving
+                            .as_ref()
+                            .map(|serving| serving.owner)
+                            .ok_or("player flags: no server")?;
+                        let guest = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|host| {
+                                host.hub
+                                    .guests
+                                    .iter()
+                                    .find(|guest| guest.uuid == owner && guest.placed)
+                            })
+                            .ok_or("player flags: owner is not connected")?;
+                        Ok(json!({
+                            "game_mode": guest.game_mode,
+                            "instabuild": guest.abilities.instabuild,
+                            "may_fly": guest.abilities.may_fly,
+                            "flying": guest.abilities.flying,
+                            "sneaking": guest.sneaking,
+                            "sprinting": guest.sprinting,
+                        }))
+                    })?;
+                    let record = json!({"cmd":format!("#player_flags {}",op["label"].as_str().unwrap_or("")),"messages":[],"results":[],"state":state});
+                    out.push_str(&record.to_string());
+                    out.push('\n');
+                }
+                "teleport_state" => {
+                    // The pending ClientboundPlayerPositionPacket the client has yet to accept.
+                    let state = self.harness_owner(|g| -> Result<Value> {
+                        let owner = g
+                            .server
+                            .serving
+                            .as_ref()
+                            .map(|serving| serving.owner)
+                            .ok_or("teleport state: no server")?;
+                        let guest = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|host| {
+                                host.hub
+                                    .guests
+                                    .iter()
+                                    .find(|guest| guest.uuid == owner && guest.placed)
+                            })
+                            .ok_or("teleport state: owner is not connected")?;
+                        let at = guest.awaiting_teleport.map_or(guest.position, |(_, at)| at);
+                        Ok(json!({"awaiting": guest.awaiting_teleport.is_some(), "position": at}))
+                    })?;
+                    let record = json!({"cmd":format!("#teleport_state {}",op["label"].as_str().unwrap_or("")),"messages":[],"results":[],"state":state});
+                    out.push_str(&record.to_string());
+                    out.push('\n');
+                }
+                "movement_state" => {
+                    // handleClientTickEnd's bookkeeping: known movement, the tick's move and the ground flag.
+                    let state = self.harness_owner(|g| -> Result<Value> {
+                        let owner = g
+                            .server
+                            .serving
+                            .as_ref()
+                            .map(|serving| serving.owner)
+                            .ok_or("movement state: no server")?;
+                        let guest = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|host| {
+                                host.hub
+                                    .guests
+                                    .iter()
+                                    .find(|guest| guest.uuid == owner && guest.placed)
+                            })
+                            .ok_or("movement state: owner is not connected")?;
+                        Ok(json!({
+                            "known_movement": guest.known_movement,
+                            "received_position": guest.position_this_tick,
+                            "on_ground": guest.on_ground,
+                        }))
+                    })?;
+                    let record = json!({"cmd":format!("#movement_state {}",op["label"].as_str().unwrap_or("")),"messages":[],"results":[],"state":state});
+                    out.push_str(&record.to_string());
+                    out.push('\n');
+                }
                 "player_state" => {
                     let state = self.harness_owner(|g| {
                         let p = g.player.as_ref().ok_or("player state: no actor")?;
@@ -1333,7 +1455,7 @@ impl ServerGame<'_> {
                     out.push('\n');
                 }
                 "place_player" => {
-                    // A real server teleport; the counter bump and clear below make a late client ack stale, which prevents the kick.
+                    // A real server teleport; the bumped counter and cleared challenge make a late client ack stale.
                     let pos = std::array::from_fn(|i| op["pos"][i].as_f64().unwrap_or(0.0));
                     let yaw = op["yaw"].as_f64().unwrap_or(0.0) as f32;
                     let pitch = op["pitch"].as_f64().unwrap_or(0.0) as f32;
@@ -1787,37 +1909,54 @@ impl ServerGame<'_> {
                             restore(g);
                             return Ok(json!({"decode": "ok", "skipped": "negative sequence"}));
                         }
-                        // Only a demoted fixture overrides privileges, and the fixture's own game mode keeps its abilities.
+                        // The full matrix passes a protocol id; only its privileged cases demote the owner.
+                        let full_matrix = op["id"].is_i64();
+                        let index = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+                            .ok_or("command harness: owner is not connected")?;
+                        // Input queued before the injection waits, so the override covers only this packet's pass.
+                        let held_back = full_matrix.then(|| {
+                            g.server
+                                .lan
+                                .as_mut()
+                                .map(|host| host.hub.guests.update(index, |guest| std::mem::take(&mut guest.inbox)))
+                                .unwrap_or_default()
+                        });
+                        // A tee sender records the replies this packet's handlers send and still delivers them.
+                        let (capture, captured) = std::sync::mpsc::channel();
+                        let probe = sunrise_sim::lan::PlayerSender::new(
+                            capture,
+                            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        );
+                        let probe_handle = probe.clone();
+                        let original = full_matrix.then(|| {
+                            g.server.lan.as_mut().map(|host| {
+                                host.hub.guests.update(index, |guest| {
+                                    std::mem::replace(&mut guest.sender, probe)
+                                })
+                            })
+                        }).flatten();
                         if let Some(level) = perm_level
                             && let Some(host) = g.server.lan.as_mut()
                         {
-                            host.hub.guests.update_connection(conn, |guest| {
-                                guest.permission = level;
-                                guest.abilities.instabuild = level >= 2;
-                            });
+                            // The fixture's game mode owns the abilities; only the permission level is forced.
+                            host.hub.guests.update(index, |guest| guest.permission = level);
                         }
-                        let queued = g.server.lan.as_mut().is_some_and(|host| {
-                            host.hub
-                                .guests
-                                .inbox_mut(
-                                    host.hub
-                                        .guests
-                                        .iter()
-                                        .position(|guest| guest.conn == conn)
-                                        .unwrap_or(usize::MAX),
-                                )
-                                .is_some_and(|inbox| {
-                                    inbox.push_back(sunrise_sim::lan::guest::InboxItem::Packet(packet, None));
-                                    true
-                                })
-                        });
-                        if !queued {
-                            restore(g);
-                            return Ok(json!({"decode": "ok", "delivered": "none", "error": "owner inbox is gone"}));
+                        if let Some(host) = g.server.lan.as_mut() {
+                            host.hub.guests.update(index, |guest| {
+                                guest
+                                    .inbox
+                                    .push_back(sunrise_sim::lan::guest::InboxItem::Packet(packet, None));
+                            });
                         }
                         // One real LAN pass: poll, the hub's move/input/flight/settings/chunk-ack/ping handling, then the game handlers.
                         g.server.level_pass.packets_drained = false;
                         g.tick_lan_packets();
+                        probe_handle.flush();
+                        let captured: Vec<sunrise_sim::lan::Out> = captured.try_iter().collect();
                         let (kicked, left) = g
                             .server
                             .lan
@@ -1827,7 +1966,41 @@ impl ServerGame<'_> {
                                 (!guest.play_connection_open(), guest.left_reason.clone())
                             });
                         restore(g);
-                        Ok(json!({"decode": "ok", "delivered": "hub", "kicked": kicked, "left": left}))
+                        let mut replies = Vec::new();
+                        if let Some(original) = original {
+                            if let Some(host) = g.server.lan.as_mut() {
+                                host.hub.guests.update(index, |guest| guest.sender = original.clone());
+                            }
+                            original.flush();
+                            for sent in captured {
+                                match sent {
+                                    sunrise_sim::lan::Out::Packet(body) => {
+                                        replies.push(packet_name(&body));
+                                        original.send(body);
+                                    }
+                                    sunrise_sim::lan::Out::Packets(bodies) => {
+                                        for body in bodies {
+                                            replies.push(packet_name(&body));
+                                            original.send(body);
+                                        }
+                                    }
+                                    sunrise_sim::lan::Out::Disconnect(reason) => {
+                                        original.disconnect(reason);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(held_back) = held_back
+                            && let Some(host) = g.server.lan.as_mut()
+                        {
+                            host.hub.guests.update(index, |guest| {
+                                for item in held_back.into_iter().rev() {
+                                    guest.inbox.push_front(item);
+                                }
+                            });
+                        }
+                        Ok(json!({"decode": "ok", "delivered": "hub", "kicked": kicked,
+                                  "left": left, "replies": replies}))
                     })?;
                     if record {
                         let ok = outcome["decode"] == "ok";
@@ -1999,6 +2172,17 @@ fn packet_payload(hex: &str) -> Result<Vec<u8>> {
         payload.push(u8::from_str_radix(pair, 16).map_err(|_| "packet_inject: bad payload_hex")?);
     }
     Ok(payload)
+}
+
+/// The play clientbound name a sent body starts with (`VarInt` id, then the payload).
+fn packet_name(body: &[u8]) -> String {
+    let mut reader = sunrise_protocol::buf::Reader::new(body);
+    match reader.varint() {
+        Ok(id) => sunrise_protocol::ids::play::clientbound::NAMES
+            .get(usize::try_from(id).unwrap_or(usize::MAX))
+            .map_or_else(|| format!("unknown {id}"), |name| (*name).to_owned()),
+        Err(error) => format!("malformed: {error}"),
+    }
 }
 
 /// Replace the nth VarInt in a payload, keeping the bytes around it.

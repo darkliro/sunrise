@@ -63,6 +63,7 @@
   "wire_stream": "a real vanilla 26.3 client on a virtual screen beside a vanilla server and a headless Sunrise client, ~15 min a run; run it by name (before a pull request that changes what the client sends)",
   "x11_mouse_look": "runs real vanilla 26.3 and Sunrise clients on Xvfb with XTEST mouse input; run by name on X11, winit, or mouse-look changes (#3022)",
   "command_exec": "1 or 2 of its 19,566 commands differ in every run on main since #15161, other ones each time, on all three runners (#15158, #15316): automatic runs would fail regardless of the change; back in automatic runs with the fix",
+  "packet_inject": "drives a live client and the vanilla oracle through 64 serverbound packets at both permission levels with a state probe before and after each: ~15 min a run, and it is the matrix a packet change edits; run it by name on a protocol, play-handler or oracle change",
   "hoglin_repeat_attack": "has never passed on CI since #12823 added it, and fails whatever a pull request changes (#15158): the pig's HurtTime and health after repeated hits differ; take it off this list with the fix",
   "last_hurt_by_mob": "has never passed on CI since #12843 added it, and fails whatever a pull request changes (#15158): a pig summoned with last_hurt_by_mob loses it, and the saved key order differs; take it off this list with the fix",
   "mob_command_damage_vibration": "has never passed on CI since #11179 added it, and fails whatever a pull request changes (#15158): 25 of 184 records differ, mostly sensor messages; take it off this list with the fix"

@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Domain 2 (scaled): inject every inbound play packet into a live session and compare the exact command probes."""
+"""Domain 2 (scaled): inject every serverbound play packet and compare vanilla's exact outcome.
+
+Each matrix entry declares its ingress (decode status and delivery), its preconditions
+(probes that must hold before the injection on both engines), and its expected
+postcondition: the named probes that must change, or the refusal (no probe changes)
+and the outbound reply that must appear or stay absent. A case whose effect the
+harness cannot observe is classified as codec-smoke and is never counted as
+behavioural parity.
+"""
 from __future__ import annotations
 
 import argparse
@@ -23,6 +31,7 @@ RUN = Path(os.environ.get('SUNRISE_PACKET_RUN_DIR', ROOT / '.local' / 'wave2' / 
 DRIVER = ROOT / 'tools' / 'test_command_exec_parity.py'
 IDS_RS = ROOT / 'crates' / 'sunrise-protocol' / 'src' / 'ids.rs'
 SCRATCH = []
+LAYOUT = {}
 
 
 def scratch(label):
@@ -38,6 +47,14 @@ def default_binary():
         ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=ROOT, text=True))
     name = 'sunrise-client.exe' if sys.platform == 'win32' else 'sunrise-client'
     return Path(metadata['target_directory']) / 'fast' / name
+
+
+def head():
+    """The commit the run is attributable to."""
+    try:
+        return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
 
 
 def inventory():
@@ -85,6 +102,18 @@ def flt(value: float) -> bytes:
 
 def boolean(value: bool) -> bytes:
     return bytes([1 if value else 0])
+
+
+def player_flags(label='state'):
+    return {'op': 'player_flags', 'label': label}
+
+
+def teleport_state(label='state'):
+    return {'op': 'teleport_state', 'label': label}
+
+
+def movement_state(label='state'):
+    return {'op': 'movement_state', 'label': label}
 
 
 def cmd(text, record=True):
@@ -138,7 +167,7 @@ def boat_state(label):
     return {'op': 'boat_state', 'label': label}
 
 
-def container_click(slot, button=0, mode=0, window='open', state='current'):
+def container_click(slot, button=0, mode=0, window='open', state='current', record=True):
     payload = (varint(0) + varint(0) + struct.pack('>h', slot) + bytes([button])
                + varint(mode) + varint(0) + boolean(False))
     extra = {}
@@ -146,271 +175,445 @@ def container_click(slot, button=0, mode=0, window='open', state='current'):
         extra['window'] = window
     if state:
         extra['state_id'] = state
-    return packet('container_click', payload, extra, record=False)
+    return packet('container_click', payload, extra, record=record)
 
 
-def tick_end():
-    return packet('client_tick_end', b'', record=False)
+def tick_end(record=False):
+    return packet('client_tick_end', b'', record=record)
 
 
 POS = packed_pos(8, 229, 8)
-AIR = 'minecraft:air'
 # Fixed UUIDs keep the summoned target's network id resolvable on both engines.
-ZOMBIE_UUID = [1, 2, 3, 4]
+ATTACK_UUID = [1, 2, 3, 4]
 MINECART_UUID = [1, 2, 3, 5]
-INTERACT_UUID = [1, 2, 3, 6]
+SHEEP_UUID = [1, 2, 3, 6]
 BOAT_UUID = [1, 2, 3, 7]
 VILLAGER_UUID = [1, 2, 3, 8]
+SPECTATE_UUID = [1, 2, 3, 9]
+TAG_QUERY_UUID = [1, 2, 3, 10]
+PICK_ENTITY_UUID = [1, 2, 3, 11]
 
-# Common probes: the player's position and held item are cheap and expose most movement and hand packets.
-BASE_PROBES = [cmd('/data get entity @s Pos'), cmd('/data get entity @s SelectedItem.id')]
+# Probes every case runs before and after the injection. `flags` owns the game
+# mode and abilities, so a mode or privilege leak cannot pass unseen.
+BASE_PROBES = [
+    ('pos', cmd('/data get entity @s Pos')),
+    ('held', cmd('/data get entity @s SelectedItem.id')),
+    ('flags', player_flags('state')),
+]
+
+# Extra probes at permission 0, so the pass also covers state outside the packet's own.
+PERM0_LEAK_PROBES = [
+    ('leak_difficulty', cmd('/difficulty')),
+    ('leak_rule', cmd('/gamerule keep_inventory')),
+]
 
 
-def probes(*extra):
-    return [*BASE_PROBES, *extra]
+def zombie(uuid=ATTACK_UUID, tag='w2pkt'):
+    return cmd(f'/summon minecraft:zombie 9.5 230 8.5 {{Tags:["{tag}"],'
+               f'UUID:[I;{",".join(str(word) for word in uuid)}],'
+               'NoAI:1b,NoGravity:1b,Invulnerable:0b,PersistenceRequired:1b,Health:20f}')
 
 
-# name -> (setup commands, payload, extra probes).  Missing names are excluded.
+def sheared_sheep():
+    return cmd('/summon minecraft:sheep 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,6],'
+               'NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Sheared:0b}')
+
+
+def boat_setup():
+    return [cmd('/kill @e[type=!player]'),
+            cmd('/summon minecraft:oak_boat 9.5 229 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,7],NoGravity:1b}'),
+            {'op': 'tick', 'n': 1}, packet('player_loaded', b'', record=False),
+            use_entity(BOAT_UUID), {'op': 'clear_teleport'}, {'op': 'tick', 'n': 3}]
+
+
+# name -> one declaration of ingress, preconditions and postcondition.
+#   probes      (label, op) run before and after; (label, before, after) run one per side
+#   prelude     ops after setup and before the before probes
+#   preconditions {label: expected subrecord} must hold before the injection on both engines
+#   witness     probe labels that must change, or {perm: labels}; [] means it must not change
+#   reply       {perm: clientbound name} that must appear, or None that must stay absent
+#   post        {perm: {label: expected subrecord}} checked after the injection on both engines
 CASES = {
-    'accept_teleportation': (
-        [],
-        varint(0) + double(9.5) + double(230) + double(8.5) + flt(0) + flt(0),
-        probes(), {'teleport_id': 'pending'}),
-    'attack': (
-        [cmd('/kill @e[type=!player]'),
-         cmd('/summon minecraft:zombie 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,4],NoAI:1b,NoGravity:1b,Invulnerable:0b,PersistenceRequired:1b,Health:20f}'),
-         {'op': 'tick', 'n': 1}, cmd('/tp @s 8.5 230 8.5 0 0')],
-        b'', probes(cmd('/execute if entity @e[tag=w2pkt,limit=1,nbt={Health:20f}]')),
-        {'entity_uuid': ZOMBIE_UUID}),
-    'block_entity_tag_query': (
-        [cmd('/setblock 8 229 8 minecraft:chest{Items:[{Slot:0b,id:"minecraft:diamond",count:2}]}')],
-        varint(1) + POS, probes(cmd('/data get block 8 229 8 Items'))),
-    'bundle_item_selected': (
-        [cmd('/clear @s')],
-        varint(0) + varint(-1), probes()),
-    'change_difficulty': (
-        [cmd('/difficulty easy')],
-        varint(2), probes(cmd('/difficulty'))),
-    'change_game_mode': (
-        [cmd('/gamemode creative')],
-        varint(0), probes(cmd('/execute if entity @s[gamemode=survival]'))),
-    'chat_ack': (
-        [], varint(0), probes()),
-    'chat_command': (
-        [cmd('/setblock 8 229 8 minecraft:air')],
-        string('setblock 8 229 8 minecraft:gold_block'),
-        probes(cmd('/execute if block 8 229 8 minecraft:gold_block'))),
-    'chunk_batch_received': (
-        [], flt(1.0), probes()),
-    'client_command': (
-        [], varint(2), probes()),
-    'client_tick_end': (
-        [], b'', probes()),
-    'client_information': (
-        [], string('en_us') + bytes([8]) + varint(0) + boolean(True) + bytes([0x7F])
-        + varint(1) + boolean(False) + boolean(True) + varint(0), probes()),
-    'command_suggestion': (
-        [cmd('/setblock 8 229 8 minecraft:air')],
-        varint(4) + string('/setblock 8 229 8 minecraft:gold_block'),
-        probes(cmd('/execute if block 8 229 8 minecraft:gold_block'))),
-    'container_button_click': (
-        [], varint(0) + varint(0), probes(cmd('/data get entity @s Inventory'))),
-    'container_click': (
-        [cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 3')],
-        varint(0) + varint(0) + struct.pack('>h', 36) + bytes([0]) + varint(1)
-        + varint(0) + boolean(False), probes(cmd('/data get entity @s Inventory')),
-        {'state_id': 'current'}),
-    'container_close': (
-        [cmd('/setblock 8 229 8 minecraft:chest'), use_block(8, 229, 8)],
-        varint(0), probes(menu_state('after')), {'window': 'open'}, [menu_state('before')]),
-    'container_slot_state_changed': (
-        [cmd('/setblock 8 229 8 minecraft:crafter'), use_block(8, 229, 8), {'op': 'tick', 'n': 1}],
-        varint(0) + varint(0) + boolean(False),
-        probes(cmd('/data get block 8 229 8 disabled_slots')),
-        {'window': 'open', 'window_index': 1}),
-    'cookie_response': (
-        [], string('minecraft:wave2') + boolean(False), probes()),
-    'debug_subscription_request': (
-        [], varint(0), probes()),
-    'edit_book': (
-        [cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:writable_book 1')],
-        varint(0) + varint(1) + string('wave2 page') + boolean(False),
-        probes(cmd('/data get entity @s SelectedItem.components'))),
-    'entity_tag_query': (
-        [cmd('/summon minecraft:zombie 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,4],NoAI:1b,NoGravity:1b,PersistenceRequired:1b}')],
-        varint(1) + varint(0), probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Health')),
-        {'entity_uuid': ZOMBIE_UUID, 'target_id_varint': 1}),
-    'interact': (
-        [cmd('/kill @e[type=!player]'),
-         cmd('/summon minecraft:sheep 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,6],NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Sheared:0b}'),
-         {'op': 'tick', 'n': 1}, cmd('/clear @s'), cmd('/item replace entity @s weapon.mainhand with minecraft:shears 1'),
-         cmd('/tp @s 8.5 230 8.5 0 0')],
-        bytes([0, 0]) + boolean(False),
-        probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Sheared')), {'entity_uuid': INTERACT_UUID}),
-    'jigsaw_generate': (
-        [cmd('/setblock 8 229 8 minecraft:jigsaw')],
-        POS + varint(1) + boolean(False), probes(cmd('/data get block 8 229 8'))),
-    'keep_alive': (
-        [], struct.pack('>q', 1), probes()),
-    'lock_difficulty': (
-        [cmd('/difficulty normal')],
-        boolean(True), probes(lock_state(), cmd('/difficulty')), None, [lock_state()]),
-    'move_player_pos': (
-        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
-         {'op': 'tick', 'n': 1}, tick_end()],
-        double(9.5) + double(229) + double(8.5) + bytes([1]), probes()),
-    'move_player_pos_rot': (
-        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
-         {'op': 'tick', 'n': 1}, tick_end()],
-        double(9.5) + double(229) + double(8.5) + flt(90) + flt(10) + bytes([1]),
-        probes(cmd('/data get entity @s Rotation'))),
-    'move_player_rot': (
-        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
-         {'op': 'tick', 'n': 1}, tick_end()],
-        flt(90) + flt(10) + bytes([1]), probes(cmd('/data get entity @s Rotation'))),
-    'move_player_status_only': (
-        [place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
-         {'op': 'tick', 'n': 1}, tick_end()],
-        bytes([1]), probes()),
-    'move_vehicle': (
-        [cmd('/kill @e[type=!player]'),
-         cmd('/summon minecraft:oak_boat 9.5 229 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,7],NoGravity:1b}'),
-         {'op': 'tick', 'n': 1}, packet('player_loaded', b'', record=False),
-         use_entity(BOAT_UUID), {'op': 'clear_teleport'}, {'op': 'tick', 'n': 3}],
-        double(10.5) + double(229) + double(8.5) + flt(0) + flt(0) + boolean(True),
-        probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Pos'), boat_state('after'))),
-    'paddle_boat': (
-        [cmd('/kill @e[type=!player]'),
-         cmd('/summon minecraft:oak_boat 9.5 229 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,7],NoGravity:1b}'),
-         {'op': 'tick', 'n': 1}, packet('player_loaded', b'', record=False),
-         use_entity(BOAT_UUID), {'op': 'clear_teleport'}, {'op': 'tick', 'n': 3}],
-        boolean(True) + boolean(False), probes(boat_state('after')),
-        {'after': [{'op': 'tick', 'n': 1}]}),
-    'pick_item_from_block': (
-        [cmd('/clear @s'), cmd('/setblock 8 229 8 minecraft:stone'), cmd('/tp @s 8.5 230 8.5 0 0')],
-        POS + boolean(False), probes(cmd('/data get entity @s SelectedItem.id'))),
-    'pick_item_from_entity': (
-        [cmd('/kill @e[type=!player]'),
-         cmd('/summon minecraft:zombie 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,4],NoAI:1b,NoGravity:1b,PersistenceRequired:1b}'),
-         {'op': 'tick', 'n': 1}, cmd('/clear @s')],
-        boolean(False), probes(cmd('/data get entity @s SelectedItem.id')), {'entity_uuid': ZOMBIE_UUID}),
-    'ping_request': (
-        [], struct.pack('>q', 1), probes()),
-    'place_recipe': (
-        [cmd('/clear @s')],
-        varint(0) + varint(0) + boolean(False), probes(cmd('/data get entity @s Inventory'))),
-    'player_abilities': (
-        [], bytes([2]), probes(cmd('/data get entity @s abilities'))),
-    'player_action': (
-        [cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 5'),
-         cmd('/tp @s 8.5 230 8.5 0 0')],
-        varint(4) + POS + bytes([0]) + varint(1),
-        probes(cmd('/data get entity @s SelectedItem.count'))),
-    'player_command': (
-        [cmd('/tp @s 8.5 230 8.5 0 0'), cmd('/clear @s')],
-        varint(1) + varint(1) + varint(0),
-        probes(cmd('/attribute @s minecraft:movement_speed get'))),
-    'player_input': (
-        [cmd('/tp @s 8.5 230 8.5 0 0'), cmd('/clear @s')],
-        bytes([0x41]), probes()),
-    'player_loaded': (
-        [], b'', probes()),
-    'pong': (
-        [], struct.pack('>i', 1), probes()),
-    'punch': (
-        [cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:diamond_sword 1'),
-         cmd('/item replace entity @s weapon.mainhand with minecraft:diamond_sword 1')],
-        b'', probes()),
-    'recipe_book_change_settings': (
-        [], varint(0) + boolean(True) + boolean(False), probes()),
-    'recipe_book_seen_recipe': (
-        [], varint(0), probes()),
-    'rename_item': (
-        [cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 1'),
-         cmd('/setblock 8 229 8 minecraft:anvil'), cmd('/xp add @s 5 levels'),
-         use_block(8, 229, 8), container_click(30), container_click(0)],
-        string('wave2'), probes(menu_state('after'), cmd('/data get entity @s Inventory')),
-        {'after': [{'op': 'tick', 'n': 1}, container_click(2), {'op': 'tick', 'n': 1},
-                   container_click(30), {'op': 'tick', 'n': 1}]}),
-    'resource_pack': (
-        [], bytes(16) + varint(7), probes()),
-    'seen_advancements': (
-        [], varint(1), probes()),
-    'select_trade': (
-        [cmd('/kill @e[type=!player]'),
-         cmd('/summon minecraft:villager 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,8],NoAI:1b,NoGravity:1b,PersistenceRequired:1b,VillagerData:{profession:"minecraft:librarian",level:2,type:"minecraft:plains"},Offers:{Recipes:[{buy:{id:"minecraft:paper",count:1},sell:{id:"minecraft:emerald",count:1},maxUses:12,xp:1}]}}'),
-         {'op': 'tick', 'n': 3}, cmd('/item replace entity @s hotbar.0 with minecraft:paper 16'),
-         packet('player_loaded', b'', record=False), use_entity(VILLAGER_UUID),
-         {'op': 'tick', 'n': 3}],
-        varint(0), probes(merchant_state('after'))),
-    'set_beacon': (
-        [cmd('/setblock 8 229 8 minecraft:beacon'), use_block(8, 229, 8)],
-        boolean(False) + boolean(False), probes(menu_state('after')), None, [menu_state('before')]),
-    'set_carried_item': (
-        [cmd('/clear @s'), cmd('/item replace entity @s hotbar.3 with minecraft:emerald 5')],
-        struct.pack('>h', 3), probes(cmd('/data get entity @s SelectedItem.count'))),
-    'set_command_block': (
-        [cmd('/setblock 8 229 8 minecraft:command_block{Command:"say before"}')],
-        POS + string('say wave2') + varint(0) + bytes([0]),
-        probes(cmd('/data get block 8 229 8 Command'))),
-    'set_command_minecart': (
-        [cmd('/kill @e[type=!player]'),
-         cmd('/summon minecraft:command_block_minecart 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,5],Command:"say before"}'),
-         {'op': 'tick', 'n': 1}],
-        string('say wave2') + boolean(True),
-        probes(cmd('/data get entity @e[tag=w2pkt,limit=1] Command')), {'entity_uuid': MINECART_UUID}),
-    'set_creative_mode_slot': (
-        [cmd('/item replace entity @s hotbar.0 with minecraft:stone 3')],
-        struct.pack('>h', 36) + boolean(False),
-        probes(cmd('/data get entity @s Inventory'))),
-    'set_game_rule': (
-        [cmd('/gamerule keep_inventory false')],
-        varint(1) + string('minecraft:keep_inventory') + string('true'),
-        probes(cmd('/gamerule keep_inventory'))),
-    'set_jigsaw_block': (
-        [cmd('/setblock 8 229 8 minecraft:jigsaw')],
-        POS + string('minecraft:wave2') + string('minecraft:wave2') + string('minecraft:empty')
+    'accept_teleportation': dict(
+        payload=varint(0) + double(9.5) + double(230) + double(8.5) + flt(0) + flt(0),
+        extra={'teleport_id': 'pending'},
+        prelude=[teleport_challenge(9.5, 230, 8.5)],
+        probes=[('teleport', teleport_state('state'))],
+        preconditions={'teleport': {'state': {'awaiting': True}}},
+        witness=['teleport'],
+        post={0: {'teleport': {'state': {'awaiting': False}}},
+              4: {'teleport': {'state': {'awaiting': False}}}}),
+    'attack': dict(
+        setup=[cmd('/kill @e[type=!player]'), zombie(ATTACK_UUID), {'op': 'tick', 'n': 1},
+               place_player(8.5, 230, 8.5), {'op': 'clear_teleport'}],
+        payload=b'',
+        extra={'entity_uuid': ATTACK_UUID},
+        probes=[('health', cmd('/execute if entity @e[tag=w2pkt,limit=1,nbt={Health:20f}]'))],
+        preconditions={'health': {'results': [[True, 1]]}},
+        witness=['health']),
+    'block_entity_tag_query': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:chest'
+                   '{Items:[{Slot:0b,id:"minecraft:diamond",count:2}]}')],
+        payload=varint(1) + POS,
+        probes=[('items', cmd('/data get block 8 229 8 Items')),
+                ('chest', cmd('/execute if block 8 229 8 minecraft:chest'))],
+        preconditions={'chest': {'results': [[True, 1]]}},
+        witness=[],
+        reply={0: None, 4: 'tag_query'}),
+    'bundle_item_selected': dict(
+        setup=[cmd('/clear @s'),
+               cmd('/item replace entity @s hotbar.0 with minecraft:bundle'
+                   '[bundle_contents=[{id:"minecraft:stone",count:1},{id:"minecraft:diamond",count:1}]]')],
+        payload=varint(36) + varint(0),
+        probes=[('inventory', cmd('/data get entity @s Inventory')),
+                ('bundle', cmd('/execute if items entity @s hotbar.0 minecraft:bundle'))],
+        preconditions={'bundle': {'results': [[True, 1]]}}),
+    'change_difficulty': dict(
+        setup=[cmd('/difficulty easy')],
+        payload=varint(2),
+        probes=[('difficulty', cmd('/difficulty'))],
+        witness=['difficulty']),
+    'change_game_mode': dict(
+        setup=[cmd('/gamemode creative')],
+        payload=varint(0),
+        preconditions={'flags': {'state': {'game_mode': 1, 'instabuild': True, 'may_fly': True}}},
+        # Vanilla refuses a non-op's mode change and keeps creative abilities; so must Sunrise.
+        post={0: {'flags': {'state': {'game_mode': 1, 'instabuild': True, 'may_fly': True}}},
+              4: {'flags': {'state': {'game_mode': 0, 'instabuild': False, 'may_fly': False}}}},
+        witness=['flags']),
+    'chat_ack': dict(payload=varint(0)),
+    'chat_command': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:air')],
+        payload=string('setblock 8 229 8 minecraft:gold_block'),
+        probes=[('block', cmd('/execute if block 8 229 8 minecraft:gold_block'))],
+        witness={0: [], 4: ['block']}),
+    'chunk_batch_received': dict(payload=flt(1.0)),
+    'client_command': dict(
+        payload=varint(2),
+        witness=[],
+        reply={0: None, 4: 'game_rule_values'}),
+    'client_tick_end': dict(
+        setup=[place_player(8.5, 229, 8.5), {'op': 'clear_teleport'}, {'op': 'tick', 'n': 1},
+               packet('move_player_pos', double(9.5) + double(229) + double(8.5) + bytes([1]),
+                      record=False),
+               tick_end()],
+        payload=b'',
+        probes=[('movement', movement_state('state')), ('teleport', teleport_state('state'))],
+        preconditions={'movement': {'state': {'known_movement': [1.0, 0.0, 0.0],
+                                              'received_position': False}},
+                       'teleport': {'state': {'awaiting': False}}},
+        witness=['movement'],
+        post={0: {'movement': {'state': {'known_movement': [0.0, 0.0, 0.0]}}},
+              4: {'movement': {'state': {'known_movement': [0.0, 0.0, 0.0]}}}}),
+    'client_information': dict(
+        payload=string('en_us') + bytes([8]) + varint(0) + boolean(True) + bytes([0x7F])
+        + varint(1) + boolean(False) + boolean(True) + varint(0)),
+    'command_suggestion': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:air')],
+        payload=varint(4) + string('/setblock 8 229 8 minecraft:gold_block')),
+    'container_button_click': dict(
+        payload=varint(0) + varint(0)),
+    'container_click': dict(
+        setup=[cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 3')],
+        payload=varint(0) + varint(0) + struct.pack('>h', 36) + bytes([0]) + varint(1)
+        + varint(0) + boolean(False),
+        extra={'state_id': 'current'},
+        probes=[('inventory', cmd('/data get entity @s Inventory')),
+                ('stone', cmd('/execute if items entity @s hotbar.0 minecraft:stone'))],
+        preconditions={'stone': {'results': [[True, 3]]}},
+        witness=['inventory']),
+    'container_close': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:chest'), use_block(8, 229, 8)],
+        payload=varint(0),
+        extra={'window': 'open'},
+        probes=[('menu', menu_state('before'), menu_state('after'))],
+        preconditions={'menu': {'state': {'own_slots': 27}}},
+        witness=['menu'],
+        post={0: {'menu': {'state': {'own_slots': 0}}},
+              4: {'menu': {'state': {'own_slots': 0}}}}),
+    'container_slot_state_changed': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:crafter'), use_block(8, 229, 8),
+               {'op': 'tick', 'n': 1}],
+        payload=varint(0) + varint(0) + boolean(False),
+        extra={'window': 'open', 'window_index': 1},
+        probes=[('block', cmd('/data get block 8 229 8 disabled_slots')),
+                ('crafter', cmd('/execute if block 8 229 8 minecraft:crafter'))],
+        preconditions={'crafter': {'results': [[True, 1]]}},
+        witness=['block']),
+    'cookie_response': dict(payload=string('minecraft:wave2') + boolean(False)),
+    'debug_subscription_request': dict(payload=varint(0)),
+    'edit_book': dict(
+        setup=[cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:writable_book 1')],
+        payload=varint(0) + varint(1) + string('wave2 page') + boolean(False),
+        probes=[('item', cmd('/data get entity @s SelectedItem.components')),
+                ('book', cmd('/execute if items entity @s hotbar.0 minecraft:writable_book'))],
+        preconditions={'book': {'results': [[True, 1]]}},
+        witness=['item']),
+    'entity_tag_query': dict(
+        setup=[zombie(TAG_QUERY_UUID)],
+        payload=varint(1) + varint(0),
+        extra={'entity_uuid': TAG_QUERY_UUID, 'target_id_varint': 1},
+        probes=[('health', cmd('/data get entity @e[tag=w2pkt,limit=1] Health')),
+                ('zombie', cmd('/execute if entity @e[tag=w2pkt,limit=1]'))],
+        preconditions={'zombie': {'results': [[True, 1]]}},
+        witness=[],
+        reply={0: None, 4: 'tag_query'}),
+    'interact': dict(
+        setup=[cmd('/kill @e[type=!player]'), sheared_sheep(), {'op': 'tick', 'n': 1},
+               cmd('/clear @s'), cmd('/item replace entity @s weapon.mainhand with minecraft:shears 1'),
+               place_player(8.5, 230, 8.5), {'op': 'clear_teleport'}],
+        payload=bytes([0, 0]) + boolean(False),
+        extra={'entity_uuid': SHEEP_UUID},
+        probes=[('sheared', cmd('/data get entity @e[tag=w2pkt,limit=1] Sheared')),
+                ('sheep', cmd('/execute if entity @e[tag=w2pkt,limit=1,nbt={Sheared:0b}]'))],
+        preconditions={'sheep': {'results': [[True, 1]]}},
+        witness=['sheared']),
+    # jigsaw.generate needs a template pool the fixture cannot declare; decode only here.
+    'jigsaw_generate': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:jigsaw')],
+        payload=POS + varint(1) + boolean(False)),
+    'keep_alive': dict(payload=struct.pack('>q', 1)),
+    'lock_difficulty': dict(
+        setup=[cmd('/difficulty normal')],
+        payload=boolean(True),
+        probes=[('lock', lock_state()), ('difficulty', cmd('/difficulty'))],
+        preconditions={'lock': {'state': {'locked': False}}},
+        witness=['lock'],
+        post={0: {'lock': {'state': {'locked': False}}},
+              4: {'lock': {'state': {'locked': True}}}}),
+    'move_player_pos': dict(
+        setup=[place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
+               {'op': 'tick', 'n': 1}, tick_end()],
+        payload=double(9.5) + double(229) + double(8.5) + bytes([1]),
+        witness=['pos']),
+    'move_player_pos_rot': dict(
+        setup=[place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
+               {'op': 'tick', 'n': 1}, tick_end()],
+        payload=double(9.5) + double(229) + double(8.5) + flt(90) + flt(10) + bytes([1]),
+        probes=[('rot', cmd('/data get entity @s Rotation'))],
+        witness=['pos', 'rot']),
+    'move_player_rot': dict(
+        setup=[place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
+               {'op': 'tick', 'n': 1}, tick_end()],
+        payload=flt(90) + flt(10) + bytes([1]),
+        probes=[('rot', cmd('/data get entity @s Rotation'))],
+        witness=['rot']),
+    'move_player_status_only': dict(
+        setup=[place_player(8.5, 229, 8.5), {'op': 'clear_teleport'},
+               {'op': 'tick', 'n': 1},
+               packet('move_player_status_only', bytes([0]), record=False)],
+        payload=bytes([1]),
+        probes=[('movement', movement_state('state'))],
+        preconditions={'movement': {'state': {'on_ground': False}}},
+        witness=['movement'],
+        post={0: {'movement': {'state': {'on_ground': True}}},
+              4: {'movement': {'state': {'on_ground': True}}}}),
+    'move_vehicle': dict(
+        setup=boat_setup(),
+        payload=double(10.5) + double(229) + double(8.5) + flt(0) + flt(0) + boolean(True),
+        probes=[('boat_pos', cmd('/data get entity @e[tag=w2pkt,limit=1] Pos')),
+                ('boat', boat_state('state'))],
+        preconditions={'boat': {'state': {'riding': True}}},
+        witness=['boat_pos']),
+    'paddle_boat': dict(
+        setup=boat_setup(),
+        payload=boolean(True) + boolean(False),
+        probes=[('boat', boat_state('state'))],
+        preconditions={'boat': {'state': {'riding': True, 'paddling': [False, False]}}},
+        after=[{'op': 'tick', 'n': 1}],
+        witness=['boat']),
+    'pick_item_from_block': dict(
+        # A survival pick only selects a stack the player already has; a creative one adds it.
+        setup=[cmd('/clear @s'), cmd('/setblock 8 229 8 minecraft:stone'),
+               cmd('/item replace entity @s hotbar.1 with minecraft:stone 1'),
+               place_player(8.5, 230, 8.5), {'op': 'clear_teleport'}],
+        payload=POS + boolean(False),
+        witness=['held']),
+    'pick_item_from_entity': dict(
+        setup=[cmd('/kill @e[type=!player]'), zombie(PICK_ENTITY_UUID), {'op': 'tick', 'n': 1},
+               cmd('/clear @s'), cmd('/item replace entity @s hotbar.1 with minecraft:zombie_spawn_egg 1')],
+        payload=boolean(False),
+        extra={'entity_uuid': PICK_ENTITY_UUID},
+        witness=['held']),
+    'ping_request': dict(
+        payload=struct.pack('>q', 1),
+        witness=[],
+        reply={0: 'pong_response', 4: 'pong_response'}),
+    'place_recipe': dict(
+        setup=[cmd('/clear @s')],
+        payload=varint(0) + varint(0) + boolean(False)),
+    'player_abilities': dict(
+        payload=bytes([2]),
+        preconditions={'flags': {'state': {'flying': False}}},
+        witness={0: [], 4: ['flags']},
+        post={4: {'flags': {'state': {'flying': True}}}}),
+    'player_action': dict(
+        setup=[cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 5'),
+               place_player(8.5, 230, 8.5), {'op': 'clear_teleport'}],
+        payload=varint(4) + POS + bytes([0]) + varint(1),
+        probes=[('stone', cmd('/execute if items entity @s hotbar.0 minecraft:stone'))],
+        preconditions={'stone': {'results': [[True, 5]]}},
+        witness=['held']),
+    'player_command': dict(
+        setup=[place_player(8.5, 230, 8.5), {'op': 'clear_teleport'}, cmd('/clear @s')],
+        payload=varint(1) + varint(1) + varint(0),
+        preconditions={'flags': {'state': {'sprinting': False}}},
+        witness=['flags'],
+        post={0: {'flags': {'state': {'sprinting': True}}},
+              4: {'flags': {'state': {'sprinting': True}}}}),
+    'player_input': dict(
+        setup=[place_player(8.5, 230, 8.5), {'op': 'clear_teleport'}, cmd('/clear @s'),
+               packet('player_loaded', b'', record=False)],
+        payload=bytes([0x20]),
+        preconditions={'flags': {'state': {'sneaking': False}}},
+        witness=['flags'],
+        post={0: {'flags': {'state': {'sneaking': True}}},
+              4: {'flags': {'state': {'sneaking': True}}}}),
+    'player_loaded': dict(payload=b''),
+    'pong': dict(payload=struct.pack('>i', 1)),
+    'punch': dict(
+        setup=[cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:diamond_sword 1'),
+               cmd('/item replace entity @s weapon.mainhand with minecraft:diamond_sword 1')],
+        payload=b''),
+    'recipe_book_change_settings': dict(payload=varint(0) + boolean(True) + boolean(False)),
+    'recipe_book_seen_recipe': dict(payload=varint(0)),
+    'rename_item': dict(
+        setup=[cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 1'),
+               cmd('/setblock 8 229 8 minecraft:anvil'), cmd('/xp add @s 5 levels'),
+               use_block(8, 229, 8), container_click(30, record=False), container_click(0, record=False)],
+        payload=string('wave2'),
+        probes=[('inventory', cmd('/data get entity @s Inventory')),
+                ('menu', menu_state('open'))],
+        preconditions={'menu': {'state': {'own_slots': 3}}},
+        after=[{'op': 'tick', 'n': 1}, container_click(2, record=False), {'op': 'tick', 'n': 1},
+               container_click(30, record=False), {'op': 'tick', 'n': 1}],
+        witness=['inventory']),
+    # The play handler only disconnects for DECLINED on a required pack; that guard is on
+    # the connection thread, which the hub ingress cannot reach, so only the body is checked.
+    'resource_pack': dict(payload=bytes(16) + varint(1)),
+    'seen_advancements': dict(payload=varint(1)),
+    'select_trade': dict(
+        setup=[cmd('/kill @e[type=!player]'),
+               cmd('/summon minecraft:villager 9.5 230 8.5 {Tags:["w2pkt"],UUID:[I;1,2,3,8],'
+                   'NoAI:1b,NoGravity:1b,PersistenceRequired:1b,VillagerData:{profession:"minecraft:librarian",'
+                   'level:2,type:"minecraft:plains"},Offers:{Recipes:[{buy:{id:"minecraft:paper",count:1},'
+                   'sell:{id:"minecraft:emerald",count:1},maxUses:12,xp:1}]}}'),
+               {'op': 'tick', 'n': 3}, cmd('/item replace entity @s hotbar.0 with minecraft:paper 16'),
+               packet('player_loaded', b'', record=False), use_entity(VILLAGER_UUID),
+               {'op': 'tick', 'n': 3}],
+        payload=varint(0),
+        probes=[('merchant', merchant_state('state')),
+                ('villager', cmd('/execute if entity @e[tag=w2pkt,limit=1]'))],
+        preconditions={'villager': {'results': [[True, 1]]}},
+        witness=['merchant']),
+    'set_beacon': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:beacon'), use_block(8, 229, 8)],
+        payload=boolean(False) + boolean(False)),
+    'set_carried_item': dict(
+        setup=[cmd('/clear @s'), cmd('/item replace entity @s hotbar.3 with minecraft:emerald 5')],
+        payload=struct.pack('>h', 3),
+        witness=['held']),
+    'set_command_block': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:command_block{Command:"say before"}')],
+        payload=POS + string('say wave2') + varint(0) + bytes([0]),
+        probes=[('block', cmd('/data get block 8 229 8 Command')),
+                ('present', cmd('/execute if block 8 229 8 minecraft:command_block'))],
+        preconditions={'present': {'results': [[True, 1]]}},
+        witness=['block']),
+    'set_command_minecart': dict(
+        setup=[cmd('/kill @e[type=!player]'),
+               cmd('/summon minecraft:command_block_minecart 9.5 230 8.5 {Tags:["w2pkt"],'
+                   'UUID:[I;1,2,3,5],Command:"say before"}'),
+               {'op': 'tick', 'n': 1}],
+        payload=string('say wave2') + boolean(True),
+        extra={'entity_uuid': MINECART_UUID},
+        probes=[('entity', cmd('/data get entity @e[tag=w2pkt,limit=1] Command')),
+                ('present', cmd('/execute if entity @e[tag=w2pkt,limit=1]'))],
+        preconditions={'present': {'results': [[True, 1]]}},
+        witness=['entity']),
+    'set_creative_mode_slot': dict(
+        setup=[cmd('/item replace entity @s hotbar.0 with minecraft:stone 3')],
+        payload=struct.pack('>h', 36) + boolean(False),
+        probes=[('inventory', cmd('/data get entity @s Inventory'))],
+        witness={0: [], 4: ['inventory']}),
+    'set_game_rule': dict(
+        setup=[cmd('/gamerule keep_inventory false')],
+        payload=varint(1) + string('minecraft:keep_inventory') + string('true'),
+        probes=[('rule', cmd('/gamerule keep_inventory'))],
+        witness=['rule']),
+    'set_jigsaw_block': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:jigsaw')],
+        payload=POS + string('minecraft:wave2') + string('minecraft:wave2') + string('minecraft:empty')
         + string('minecraft:stone') + string('aligned') + varint(0) + varint(0),
-        probes(cmd('/data get block 8 229 8 name'))),
-    'set_structure_block': (
-        [cmd('/setblock 8 229 8 minecraft:structure_block{mode:"DATA"}')],
-        POS + varint(0) + varint(0) + string('minecraft:wave2') + bytes([0, 0, 0])
+        probes=[('name', cmd('/data get block 8 229 8 name')),
+                ('present', cmd('/execute if block 8 229 8 minecraft:jigsaw'))],
+        preconditions={'present': {'results': [[True, 1]]}},
+        witness=['name']),
+    'set_structure_block': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:structure_block{mode:"DATA"}')],
+        payload=POS + varint(0) + varint(0) + string('minecraft:wave2') + bytes([0, 0, 0])
         + bytes([1, 1, 1]) + varint(0) + varint(0) + string('') + flt(1.0)
         + varint(0) + bytes([0]),
-        probes(cmd('/data get block 8 229 8 name'))),
-    'set_test_block': (
-        [cmd('/setblock 8 229 8 minecraft:test_block')],
-        POS + varint(0) + string('wave2'), probes(cmd('/data get block 8 229 8 message'))),
-    'sign_update': (
-        [cmd('/setblock 8 229 8 minecraft:oak_sign'), use_block(8, 229, 8)],
-        POS + string('wave2') + string('line two') + string('') + string('') + boolean(True),
-        probes(cmd('/data get block 8 229 8 front_text'))),
-    'spectator_action': (
-        [], varint(0), probes()),
-    'teleport_to_entity': (
-        [], bytes(16), probes()),
-    'test_instance_block_action': (
-        [cmd('/setblock 8 229 8 minecraft:test_instance_block')],
-        POS + varint(1) + boolean(False) + varint(1) + varint(1) + varint(1)
+        probes=[('name', cmd('/data get block 8 229 8 name')),
+                ('present', cmd('/execute if block 8 229 8 minecraft:structure_block'))],
+        preconditions={'present': {'results': [[True, 1]]}},
+        witness=['name']),
+    'set_test_block': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:test_block')],
+        payload=POS + varint(0) + string('wave2'),
+        probes=[('message', cmd('/data get block 8 229 8 message')),
+                ('present', cmd('/execute if block 8 229 8 minecraft:test_block'))],
+        preconditions={'present': {'results': [[True, 1]]}},
+        witness=['message']),
+    'sign_update': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:oak_sign'), use_block(8, 229, 8)],
+        payload=POS + string('wave2') + string('line two') + string('') + string('') + boolean(True),
+        probes=[('text', cmd('/data get block 8 229 8 front_text')),
+                ('present', cmd('/execute if block 8 229 8 minecraft:oak_sign'))],
+        preconditions={'present': {'results': [[True, 1]]}},
+        witness=['text']),
+    'spectator_action': dict(payload=varint(0)),
+    'teleport_to_entity': dict(
+        setup=[cmd('/kill @e[type=!player]'),
+               cmd('/summon minecraft:sheep 12.5 229.5 6.5 {Tags:["w2pkt"],UUID:[I;1,2,3,9],'
+                   'NoAI:1b,NoGravity:1b,PersistenceRequired:1b}'),
+               {'op': 'tick', 'n': 1}, cmd('/gamemode spectator')],
+        payload=struct.pack('>4i', *SPECTATE_UUID),
+        probes=[('sheep', cmd('/execute if entity @e[tag=w2pkt,limit=1]'))],
+        preconditions={'sheep': {'results': [[True, 1]]}},
+        witness=['pos']),
+    'test_instance_block_action': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:test_instance_block')],
+        payload=POS + varint(1) + boolean(False) + varint(1) + varint(1) + varint(1)
         + varint(0) + boolean(False) + varint(0) + boolean(False),
-        probes(cmd('/data get block 8 229 8'))),
-    'use_item_on': (
-        [cmd('/setblock 8 229 8 minecraft:stone'), cmd('/setblock 8 230 8 minecraft:air'),
-         cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 64'),
-         cmd('/tp @s 8.5 230 8.5 0 0')],
-        varint(0) + POS + varint(1) + flt(0.5) + flt(1.0) + flt(0.5)
+        probes=[('block', cmd('/data get block 8 229 8')),
+                ('present', cmd('/execute if block 8 229 8 minecraft:test_instance_block'))],
+        preconditions={'present': {'results': [[True, 1]]}},
+        witness=[],
+        reply={0: None, 4: 'test_instance_block_status'}),
+    'use_item_on': dict(
+        # The east face of the floor block: the new block lands at the player's level, not inside them.
+        setup=[cmd('/setblock 8 229 8 minecraft:stone'), cmd('/setblock 9 229 8 minecraft:air'),
+               cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 64'),
+               place_player(8.5, 230, 8.5), {'op': 'clear_teleport'}],
+        payload=varint(0) + packed_pos(8, 229, 8) + varint(5) + flt(0.5) + flt(0.5) + flt(0.5)
         + boolean(False) + boolean(False) + varint(1),
-        probes(cmd('/execute if block 8 230 8 minecraft:stone'),
-               cmd('/clear @s minecraft:stone 0'))),
-    'use_item': (
-        [cmd('/setblock 8 229 8 minecraft:stone'), cmd('/setblock 8 230 8 minecraft:air'),
-         cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:stone 64'),
-         cmd('/tp @s 8.5 230 8.5 0 0')],
-        varint(0) + varint(1) + flt(0) + flt(0),
-        probes(cmd('/execute if block 8 230 8 minecraft:stone'),
-               cmd('/clear @s minecraft:stone 0'))),
-    'custom_click_action': (
-        [], string('minecraft:wave2') + varint(1) + bytes([0]), probes()),
+        probes=[('placed', cmd('/execute if block 9 229 8 minecraft:stone')),
+                ('air', cmd('/execute if block 9 229 8 minecraft:air')),
+                ('teleport', teleport_state('state'))],
+        preconditions={'air': {'results': [[True, 1]]},
+                       'teleport': {'state': {'awaiting': False}}},
+        witness=['placed']),
+    'use_item': dict(
+        setup=[cmd('/setblock 8 229 8 minecraft:stone'), cmd('/setblock 8 230 8 minecraft:air'),
+               cmd('/clear @s'), cmd('/item replace entity @s hotbar.0 with minecraft:snowball 16'),
+               place_player(8.5, 230, 8.5), {'op': 'clear_teleport'},
+               packet('player_loaded', b'', record=False)],
+        payload=varint(0) + varint(1) + flt(0) + flt(0),
+        probes=[('snowball', cmd('/execute if entity @e[type=minecraft:snowball]'))],
+        preconditions={'snowball': {'results': [[False, 0]]}},
+        witness=['snowball']),
+    'custom_click_action': dict(payload=string('minecraft:wave2') + varint(1) + bytes([0])),
 }
 
 EXCLUDED = {
@@ -430,24 +633,40 @@ PRIVILEGED = {
     'entity_tag_query', 'block_entity_tag_query',
 }
 
-# A tag query's whole effect is its out-of-band reply, so its state probes prove no side effect, not a refusal.
-REPLY_ONLY = {'entity_tag_query', 'block_entity_tag_query'}
+# Codec-smoke: decode and dispatch are compared, the handler's effect is not observable
+# on this harness, so the case never counts as behavioural parity.
+SMOKE = {
+    'bundle_item_selected': 'the bundle selection is UI state the item codec does not save or expose',
+    'chat_ack': 'clears a pending acknowledgement; no server state witnesses it',
+    'chunk_batch_received': 'adjusts the chunk batch rate; no server state witnesses it',
+    'client_information': 'updates locale, view distance and skin parts; no server read exposes them',
+    'command_suggestion': 'the completion reply is scheduled after the pass, so it is not captured here',
+    'container_button_click': 'no button menu is open in this fixture; the click has no state witness',
+    'cookie_response': 'unsolicited-cookie rejection runs on the connection thread before the hub',
+    'custom_click_action': 'the dialog callback has no server state witness in this fixture',
+    'debug_subscription_request': 'changes which debug packets are sent later; nothing here reads it',
+    'jigsaw_generate': 'generation needs a template pool no command can declare in this fixture',
+    'keep_alive': 'the keep-alive guard runs on the connection thread before the hub',
+    'place_recipe': 'the crafted result depends on a recipe display the fixture does not set up',
+    'player_loaded': 'marks the client loaded; only a later packet could observe it',
+    'pong': 'a keep-alive answer has no vanilla side effect',
+    'punch': 'a hand swing is an animation for other clients only',
+    'recipe_book_change_settings': 'stores recipe book UI settings; no server state witnesses them',
+    'recipe_book_seen_recipe': 'clears a recipe highlight; the next recipe add would show it',
+    'resource_pack': 'the required-pack guard runs on the connection thread before the hub',
+    'seen_advancements': 'stores the selected advancement tab; no server read exposes it',
+    'set_beacon': 'vanilla disconnects unless the payment slot holds a payment item, which no command can fill',
+    'spectator_action': 'sets the camera target; no server read exposes the camera',
+}
 
-# Probes added to every permission-0 case, so the pass also covers state outside the packet's own.
-PERM0_EXTRA_PROBES = [
-    cmd('/execute if entity @s[gamemode=survival]'),
-    cmd('/execute if entity @s[gamemode=creative]'),
-    cmd('/difficulty'),
-    cmd('/gamerule keep_inventory'),
-    cmd('/data get entity @s SelectedItem.id'),
-]
+# These guards live on the connection thread; the oracle decodes the body and skips handle().
+DECODER_ONLY = {'keep_alive', 'cookie_response', 'resource_pack', 'set_beacon'}
 
-# Privileged packets are what a batch could leak across cases, so the sample is all of them.
-NEUTRALITY_SAMPLE = [
-    'change_difficulty', 'change_game_mode', 'set_command_block',
-    'set_command_minecart', 'set_structure_block', 'set_jigsaw_block',
-    'set_test_block', 'set_creative_mode_slot',
-]
+# Vanilla's creative-slot codec throws SkipPacketDecoderException; Sunrise's handler ignores it.
+DECODE_SKIP_AT_PERM0 = {'set_creative_mode_slot'}
+
+OBSERVATIONS = {'menu_state', 'craft_menu_state', 'lock_state', 'merchant_state', 'boat_state',
+                'player_flags', 'teleport_state', 'movement_state'}
 
 SETUP = [
     # The two worlds default to different difficulties (vanilla Normal, Sunrise Easy); normalise both.
@@ -460,35 +679,96 @@ SETUP = [
     cmd('/fill 6 228 6 10 232 10 minecraft:air'),
     cmd('/fill 6 228 6 10 228 10 minecraft:stone'),
     place_player(8.5, 230, 8.5),
+    # Both fixtures start with the client loaded, so hasClientLoaded gates do not depend on case order.
+    packet('player_loaded', b'', record=False),
 ]
 
 
+def recorded(op):
+    kind = op.get('op')
+    if kind in ('cmd', 'packet_inject'):
+        return op.get('record', True)
+    if kind in OBSERVATIONS:
+        return True
+    return kind == 'tick' and bool(op.get('record'))
+
+
 def unrecorded(ops):
-    return [dict(op, record=False) if op.get('op') == 'cmd' else op for op in ops]
+    return [dict(op, record=False) for op in ops]
+
+
+def witness_for(name, perm_level):
+    witness = CASES[name].get('witness', [])
+    if isinstance(witness, dict):
+        return witness.get(perm_level, [])
+    if name in PRIVILEGED and perm_level == 0:
+        return []
+    return witness
+
+
+def reply_for(name, perm_level):
+    return CASES[name].get('reply', {}).get(perm_level)
+
+
+def expected_outcome(name, perm_level):
+    if name in DECODER_ONLY:
+        return {'java': 'ok', 'sunrise': 'ok', 'java_delivered': 'decoder-only',
+                'sunrise_delivered': 'decoder-only', 'kicked': False}
+    if perm_level == 0 and name in DECODE_SKIP_AT_PERM0:
+        return {'java': 'skipped', 'sunrise': 'ok', 'java_delivered': 'none',
+                'sunrise_delivered': 'hub', 'kicked': False}
+    return {'java': 'ok', 'sunrise': 'ok', 'java_delivered': 'hub',
+            'sunrise_delivered': 'hub', 'kicked': False}
 
 
 def group(name, perm_level=None):
-    setup, payload, case_probes, *rest = CASES[name]
-    extra = rest[0] if rest and isinstance(rest[0], dict) else ({'owner_id_prefix': True} if rest and rest[0] else None)
-    extra = dict(extra or {})
-    after = extra.pop('after', [])
-    if name in CONNECTION_ONLY or name == 'set_beacon':
+    case = CASES[name]
+    setup = case.get('setup', [])
+    prelude = case.get('prelude', [])
+    after = case.get('after', [])
+    extra = dict(case.get('extra') or {})
+    if name in DECODER_ONLY:
         extra['decode_only'] = True
+    probes = list(BASE_PROBES)
+    if perm_level == 0:
+        probes += PERM0_LEAK_PROBES
+    probes += case.get('probes', [])
     gamemode = '/gamemode survival' if perm_level == 0 else '/gamemode creative'
     # Reset the connection's menu, pending teleport, difficulty lock and world rules between cases.
     reset = [{'op': 'tick', 'n': 1}, cmd(gamemode), cmd('/difficulty normal'), {'op': 'lock', 'locked': False},
              {'op': 'close_menu'}, {'op': 'tick', 'n': 2}, cmd('/gamerule keep_inventory false'),
-             place_player(8.5, 230, 8.5), cmd('/clear @s')]
+             # No entity or block an earlier case left can change this one's probes.
+             cmd('/kill @e[type=!player]'),
+             cmd('/fill 6 228 6 10 232 10 minecraft:air'),
+             cmd('/fill 6 228 6 10 228 10 minecraft:stone'),
+             place_player(8.5, 230, 8.5), {'op': 'clear_teleport'}, cmd('/clear @s'),
+             # Clear the input, flight and sprint state an earlier case set, so its probes start neutral.
+             {'op': 'player_reset'}]
     settle = [{'op': 'tick', 'n': 60}] if name == 'edit_book' else []
-    post = [*case_probes, *PERM0_EXTRA_PROBES] if perm_level is not None else case_probes
-    # The same probes run before and after, so a state change is the difference of identical lists.
-    pre = [dict(op, record=True) for op in post]
-    if name == 'accept_teleportation':
-        # The live client acks a teleport by itself; make the challenge the last op before the injection.
-        pre.append(teleport_challenge(9.5, 230, 8.5))
-    boundary = [tick_end()] if name.startswith('move_') else []
-    return [name, [*unrecorded(reset), *unrecorded(setup), *pre, *boundary,
-                   packet(name, payload, extra, perm_level), *after, *settle, *post]]
+    before_ops, after_probes, order = [], [], []
+    for entry in probes:
+        label, first, *second = entry
+        before_ops.append((label, first))
+        after_probes.append((label, second[0] if second else first))
+    ops = [*unrecorded(reset), *unrecorded(setup), *prelude]
+    for label, op in before_ops:
+        ops.append(op)
+        order.append(('pre', label))
+    ops.append(packet(name, case['payload'], extra, perm_level))
+    order.append(('inject', None))
+    for op in [*after, *settle]:
+        ops.append(op)
+        if recorded(op):
+            order.append(('after', None))
+    for label, op in after_probes:
+        ops.append(op)
+        order.append(('post', label))
+    labels = {'pre': [label for label, _ in before_ops], 'post': [label for label, _ in after_probes]}
+    # `pre` labels and `post` labels are positional; pair them by label.
+    pre_index = {label: i for i, label in enumerate(labels['pre'])}
+    post_index = {label: i for i, label in enumerate(labels['post'])}
+    LAYOUT[name] = {'order': order, 'pre': pre_index, 'post': post_index}
+    return [name, ops]
 
 
 def run(groups, label, binary):
@@ -514,12 +794,7 @@ def run(groups, label, binary):
             if line.strip()]
     spans, at = {}, 0
     for cid, ops in groups:
-        count = sum(1 for op in ops if (
-            (op.get('op') == 'packet_inject' and op.get('record', True))
-            or (op.get('op') == 'cmd' and op.get('record', True))
-            or op.get('op') in ('menu_state', 'craft_menu_state', 'lock_state',
-                                'merchant_state', 'boat_state')
-            or (op.get('op') == 'tick' and op.get('record'))))
+        count = sum(1 for op in ops if recorded(op))
         spans[cid] = (at, at + count)
         at += count
     if len(vanilla) != at or len(rust) != at:
@@ -549,64 +824,58 @@ def bisect(names, binary, perm_level=None):
     return out, bad
 
 
-# Connection-thread and reply-only cases are decoder smoke tests, never behavioural parity.
-DECODER_ONLY = {
-    'keep_alive': 'the keep-alive guard runs on the connection thread before the hub',
-    'cookie_response': 'unsolicited-cookie rejection runs on the connection thread',
-    'resource_pack': 'required-pack refusal runs on the connection thread',
-    'ping_request': 'the pong reply is out of band and not captured on Sunrise',
-    'command_suggestion': 'the suggestion reply is out of band and not captured on Sunrise',
-    'entity_tag_query': 'the tag-query reply is out of band and not captured on Sunrise',
-    'block_entity_tag_query': 'the tag-query reply is out of band and not captured on Sunrise',
-    'set_beacon': 'vanilla disconnects unless the payment slot holds a payment item, which no command can fill',
-    'client_command': 'its only reply is the game-rule values, which the Sunrise harness does not capture',
-}
-
-# Reply-only packets: Java's outbound reply is the witness that the handler ran.
-REPLY_WITNESS = {'client_command', 'entity_tag_query', 'block_entity_tag_query'}
-
-# Packets whose permission-4 pass must change a probe, so a matching no-op cannot pass.
-POSITIVE_WITNESS = {
-    'chat_command', 'move_vehicle', 'paddle_boat', 'player_command', 'player_abilities',
-    'sign_update', 'select_trade', 'container_slot_state_changed',
-}
-
-# These guards live on the connection thread; the oracle decodes the body and skips handle().
-CONNECTION_ONLY = {'keep_alive', 'cookie_response', 'resource_pack'}
-
-# Vanilla's creative-slot codec throws SkipPacketDecoderException; Sunrise's handler ignores it.
-DECODE_SKIP_AT_PERM0 = {'set_creative_mode_slot'}
-
-# Privileged packets whose handler effect has no state witness in this fixture.
-NO_WITNESS = {'jigsaw_generate', 'test_instance_block_action'}
+def normalize_reply(name):
+    """ClientboundGameRuleValuesPacket and game_rule_values name the same reply."""
+    name = re.sub(r'^Clientbound', '', name)
+    name = re.sub(r'Packet$', '', name)
+    return re.sub(r'(?<!^)(?=[A-Z])', '_', name).lower()
 
 
-def comparable(records):
-    """Records without the per-engine ingress detail (reply text, delivery channel)."""
-    out = []
-    for record in records:
-        if 'packet' in record:
-            packet = dict(record['packet'])
-            for key in ('replies', 'delivered', 'left', 'skipped'):
-                packet.pop(key, None)
-            record = dict(record, packet=packet)
-        if record.get('cmd', '').startswith('#menu_state'):
-            state = dict(record.get('state', {}))
-            state.pop('state_id', None)
-            record = dict(record, state=state)
-        if record.get('cmd', '').startswith('#merchant_state'):
-            state = dict(record.get('state', {}))
-            state.pop('window', None)
-            record = dict(record, state=state)
-        out.append(record)
-    return [canonical(r) for r in out]
+def comparable(record):
+    """One record without the per-engine ingress detail (reply text, delivery channel)."""
+    if 'packet' in record:
+        packet = dict(record['packet'])
+        for key in ('replies', 'delivered', 'left', 'skipped'):
+            packet.pop(key, None)
+        record = dict(record, packet=packet)
+    if record.get('cmd', '').startswith('#menu_state'):
+        state = dict(record.get('state', {}))
+        state.pop('state_id', None)
+        record = dict(record, state=state)
+    if record.get('cmd', '').startswith('#merchant_state'):
+        state = dict(record.get('state', {}))
+        state.pop('window', None)
+        record = dict(record, state=state)
+    return canonical(record)
+
+
+def transcript(records):
+    return [comparable(record) for record in records]
+
+
+def contains(record, expected):
+    """The expected subrecord: every listed field and nested field matches."""
+    if isinstance(expected, dict):
+        return isinstance(record, dict) and all(
+            key in record and contains(record[key], value) for key, value in expected.items())
+    if isinstance(expected, list):
+        return (isinstance(record, list) and len(record) == len(expected)
+                and all(contains(a, b) for a, b in zip(record, expected)))
+    return record == expected
+
+
+def decode_of(record):
+    packet = record.get('packet') or {}
+    return packet
 
 
 def analyse(per, names, perm_level):
-    """One row per case; permission-0 rows also say whether the state moved."""
+    """One row per case with its declared ingress, preconditions and postcondition."""
     rows = []
     for name in names:
-        row = {'name': name, 'id': PACKETS.index(name), 'decoder_only': name in DECODER_ONLY}
+        kind = 'codec-smoke' if name in SMOKE else 'behavioural'
+        row = {'name': name, 'id': PACKETS.index(name), 'kind': kind,
+               'expected': expected_outcome(name, perm_level)}
         java = per[name].get('java')
         sun = per[name].get('sunrise')
         if java is None or sun is None:
@@ -615,47 +884,95 @@ def analyse(per, names, perm_level):
             rows.append(row)
             continue
         marker = f'#packet_inject {name}'
-
-        def at(records):
-            return next((i for i, r in enumerate(records) if r.get('cmd') == marker), None)
-
-        jidx, sidx = at(java), at(sun)
-        jpacket = java[jidx].get('packet', {}) if jidx is not None else {}
-        spacket = sun[sidx].get('packet', {}) if sidx is not None else {}
+        jidx = [i for i, r in enumerate(java) if r.get('cmd') == marker]
+        sidx = [i for i, r in enumerate(sun) if r.get('cmd') == marker]
+        row['marker'] = len(jidx) == 1 and len(sidx) == 1
+        jidx = jidx[0] if len(jidx) == 1 else None
+        sidx = sidx[0] if len(sidx) == 1 else None
+        if jidx is None or sidx is None:
+            row['cross_engine'] = False
+            rows.append(row)
+            continue
+        jpacket = decode_of(java[jidx])
+        spacket = decode_of(sun[sidx])
+        expected = row['expected']
         row['java_decode'] = jpacket.get('decode')
         row['sunrise_decode'] = spacket.get('decode')
+        row['java_delivered'] = jpacket.get('delivered') or (
+            'none' if row['java_decode'] == 'skipped' else 'hub')
+        row['sunrise_delivered'] = spacket.get('delivered') or (
+            'none' if row['sunrise_decode'] == 'skipped' else 'hub')
         row['java_kicked'] = bool(jpacket.get('kicked'))
         row['sunrise_kicked'] = bool(spacket.get('kicked'))
-        row['java_replies'] = jpacket.get('replies', [])
-        row['privileged'] = name in PRIVILEGED
-        row['state_observable'] = name not in REPLY_ONLY
-        row['witness'] = name not in NO_WITNESS
-        row['java_no_side_effect'] = (
-            jidx is not None and comparable(java[:jidx]) == comparable(java[jidx + 1:]))
-        row['sunrise_no_side_effect'] = (
-            sidx is not None and comparable(sun[:sidx]) == comparable(sun[sidx + 1:]))
-        row['no_state_change'] = bool(row['java_no_side_effect']
-                                      and row['sunrise_no_side_effect'])
-        row['witness_ok'] = name not in POSITIVE_WITNESS or (
-            not row['java_no_side_effect'] and not row['sunrise_no_side_effect'])
-        if row['decoder_only']:
-            # A decoder case has to decode; its reply/kick is reported, not compared.
-            expected_skip = perm_level == 0 and name in DECODE_SKIP_AT_PERM0
-            decoded = ((row['java_decode'] == 'skipped') if expected_skip
-                       else (row['java_decode'] == 'ok')) and row['sunrise_decode'] == 'ok'
-            # A reply-only case needs Java's captured reply as its positive witness.
-            row['reply_witness'] = (name not in REPLY_WITNESS or perm_level == 0
-                                    or bool(row['java_replies']))
-            row['cross_engine'] = decoded and row['reply_witness']
-        elif perm_level == 0 and name in DECODE_SKIP_AT_PERM0:
-            # Vanilla skips this packet at decode; Sunrise decodes and the handler ignores it.
-            row['cross_engine'] = (
-                row['java_decode'] == 'skipped' and row['sunrise_decode'] == 'ok'
-                and jidx is not None and sidx is not None
-                and comparable(java[:jidx]) == comparable(sun[:sidx])
-                and comparable(java[jidx + 1:]) == comparable(sun[sidx + 1:]))
+        row['outcome_ok'] = (
+            row['java_decode'] == expected['java'] and row['sunrise_decode'] == expected['sunrise']
+            and row['java_delivered'] == expected['java_delivered']
+            and row['sunrise_delivered'] == expected['sunrise_delivered']
+            and row['java_kicked'] == expected['kicked']
+            and row['sunrise_kicked'] == expected['kicked'])
+        order = LAYOUT[name]['order']
+        row['records'] = len(order) == len(java) == len(sun)
+        pre_labels, post_labels = LAYOUT[name]['pre'], LAYOUT[name]['post']
+        pre = {'java': {}, 'sunrise': {}}
+        post = {'java': {}, 'sunrise': {}}
+        if row['records']:
+            for engine, records in (('java', java), ('sunrise', sun)):
+                seen_pre = seen_post = 0
+                for (phase, label), record in zip(order, records):
+                    if phase == 'pre':
+                        pre[engine][label] = record
+                        seen_pre += 1
+                    elif phase == 'post':
+                        post[engine][label] = record
+                        seen_post += 1
+                row[f'{engine}_pre_count'] = seen_pre == len(pre_labels)
+                row[f'{engine}_post_count'] = seen_post == len(post_labels)
+        row['preconditions'] = row['records'] and all(
+            exists(pre[e], label, expected_value)
+            for label, expected_value in CASES[name].get('preconditions', {}).items()
+            for e in ('java', 'sunrise'))
+        expected_post = CASES[name].get('post', {}).get(perm_level, {})
+        row['post'] = row['records'] and all(
+            exists(post[e], label, expected_value)
+            for label, expected_value in expected_post.items()
+            for e in ('java', 'sunrise'))
+        changed = {'java': [], 'sunrise': []}
+        for engine in changed:
+            for label in pre_labels:
+                if label in post_labels and comparable(pre[engine][label]) != comparable(post[engine][label]):
+                    changed[engine].append(label)
+        row['changed'] = changed
+        witness = witness_for(name, perm_level)
+        row['witness'] = witness
+        row['witness_ok'] = all(
+            label in changed['java'] and label in changed['sunrise'] for label in witness)
+        row['refusal_ok'] = bool(witness) or (
+            not changed['java'] and not changed['sunrise'])
+        expected_reply = reply_for(name, perm_level)
+        if expected_reply is not None or (name in CASES and 'reply' in CASES[name]):
+            java_replies = [normalize_reply(r) for r in jpacket.get('replies', [])]
+            sunrise_replies = spacket.get('replies', [])
+            row['java_replies'] = java_replies
+            row['sunrise_replies'] = sunrise_replies
+            if expected_reply is None:
+                row['reply_ok'] = (expected_reply not in java_replies
+                                   and expected_reply not in sunrise_replies
+                                   and 'disconnect' not in java_replies
+                                   and 'disconnect' not in sunrise_replies)
+            else:
+                row['reply_ok'] = (expected_reply in java_replies
+                                   and expected_reply in sunrise_replies)
         else:
-            row['cross_engine'] = comparable(java) == comparable(sun)
+            row['reply_ok'] = True
+        if perm_level == 0 and name in DECODE_SKIP_AT_PERM0:
+            # The engines' marker records differ on purpose (skip vs delivered); the rest must match.
+            same = (transcript(java[:jidx]) == transcript(sun[:sidx])
+                    and transcript(java[jidx + 1:]) == transcript(sun[sidx + 1:]))
+        else:
+            same = transcript(java) == transcript(sun)
+        row['cross_engine'] = (row['marker'] and row['outcome_ok'] and row['records']
+                               and row['preconditions'] and row['post'] and row['reply_ok']
+                               and same and row['witness_ok'] and row['refusal_ok'])
         if not row['cross_engine']:
             row['java'] = java
             row['sunrise'] = sun
@@ -663,21 +980,26 @@ def analyse(per, names, perm_level):
     return rows
 
 
+def exists(records, label, expected):
+    return label in records and contains(records[label], expected)
+
+
 def neutrality(binary, perm_level=0):
     """Alone == Batched == Shuffled for the permission-0 privileged sample."""
+    sample = [n for n in sorted(PRIVILEGED) if n in CASES and n not in SMOKE]
     modes = {'alone': {}, 'batched': {}, 'shuffled': {}}
-    for name in NEUTRALITY_SAMPLE:
+    for name in sample:
         result = run([group(name, perm_level)], f'neutral-alone-{name}', binary)
         modes['alone'][name] = result['cases'][name]
-    batched = run([group(n, perm_level) for n in NEUTRALITY_SAMPLE], 'neutral-batched', binary)
+    batched = run([group(n, perm_level) for n in sample], 'neutral-batched', binary)
     modes['batched'] = batched['cases']
-    order = list(NEUTRALITY_SAMPLE)
+    order = list(sample)
     random.Random(0).shuffle(order)
     shuffled = run([group(n, perm_level) for n in order], 'neutral-shuffled', binary)
     modes['shuffled'] = shuffled['cases']
     rows = []
     identical = True
-    for name in NEUTRALITY_SAMPLE:
+    for name in sample:
         per_mode = {mode: {engine: [canonical(r) for r in modes[mode][name][engine]]
                            for engine in ('java', 'sunrise')}
                     for mode in modes}
@@ -685,7 +1007,7 @@ def neutrality(binary, perm_level=0):
                    for e in ('java', 'sunrise'))
         identical = identical and same
         rows.append({'name': name, 'same': same, 'modes': per_mode})
-    return {'perm_level': perm_level, 'sample': NEUTRALITY_SAMPLE,
+    return {'perm_level': perm_level, 'sample': sample,
             'shuffled_order': order, 'identical': identical, 'rows': rows}
 
 
@@ -697,8 +1019,11 @@ def run_matrix(names, binary, perm_level):
     isolated = []
     batch_failed = False
     # Movement, the teleport ack and the anvil rename run alone, after their own clean setup.
+    # The spectator teleport also moves the live client's flight state, so it gets its own run.
     movement = [n for n in names
-                if n.startswith('move_') or n in ('accept_teleportation', 'rename_item')]
+                if n.startswith('move_')
+                or n in ('accept_teleportation', 'player_abilities', 'rename_item',
+                         'teleport_to_entity')]
     batched_names = [n for n in names if n not in movement]
     try:
         result = run([group(n, perm_level) for n in batched_names], f'batched{suffix}', binary)
@@ -716,30 +1041,17 @@ def run_matrix(names, binary, perm_level):
         seconds = round(time.monotonic() - started, 2)
 
     rows = analyse(per, names, perm_level)
-    behavioural = [r for r in rows if not r['decoder_only']]
+    behavioural = [r for r in rows if r['kind'] == 'behavioural']
+    smoke = [r for r in rows if r['kind'] == 'codec-smoke']
     new_diffs = [r['name'] for r in behavioural if not r.get('cross_engine')]
-    decoder_diffs = [r['name'] for r in rows if r['decoder_only'] and not r.get('cross_engine')]
-    side_effect_mismatch = sorted(
-        r['name'] for r in rows if r.get('privileged')
-        and r.get('java_no_side_effect') != r.get('sunrise_no_side_effect'))
-    witness_failures = sorted(
-        r['name'] for r in rows
-        if perm_level == 4 and not r.get('witness_ok', True))
-    witnessed = [r for r in rows if r.get('privileged') and r.get('state_observable')
-                 and r.get('witness')]
-    # A positive control: perm-4 shows the state change on both engines, perm-0 no side effect.
+    smoke_diffs = [r['name'] for r in smoke if not r.get('cross_engine')]
+    privileged = [r for r in behavioural if r['name'] in PRIVILEGED]
     if perm_level == 0:
-        permission_failures = sorted(
-            r['name'] for r in witnessed
-            if not (r.get('java_no_side_effect') and r.get('sunrise_no_side_effect')))
         applied = []
-        refused = [r['name'] for r in witnessed if r.get('no_state_change')]
+        refused = [r['name'] for r in privileged if r.get('cross_engine')
+                   and not r['changed']['java'] and not r['changed']['sunrise']]
     else:
-        permission_failures = sorted(
-            r['name'] for r in witnessed
-            if r.get('java_no_side_effect') or r.get('sunrise_no_side_effect'))
-        applied = [r['name'] for r in witnessed
-                   if not r.get('java_no_side_effect') and not r.get('sunrise_no_side_effect')]
+        applied = [r['name'] for r in privileged if r.get('cross_engine')]
         refused = []
     binary_path = binary or default_binary()
     try:
@@ -754,43 +1066,39 @@ def run_matrix(names, binary, perm_level):
     except Exception as error:  # noqa: BLE001 - provenance is reported, not a hidden pass
         provenance = {'error': str(error)[:400]}
     report = {
-        'domain': 'packets', 'perm_level': perm_level,
+        'domain': 'packets', 'perm_level': perm_level, 'head': head(),
         'inventory': len(PACKETS), 'injected': len(names),
-        'excluded': EXCLUDED, 'decoder_only': DECODER_ONLY, 'seconds': seconds,
+        'excluded': EXCLUDED,
+        'behavioural': [n for n in names if n not in SMOKE],
+        'codec_smoke': {n: SMOKE[n] for n in names if n in SMOKE},
+        'seconds': seconds,
         'provenance': provenance,
         'decode_ok': {'java': sum(1 for r in rows if r.get('java_decode') == 'ok'),
                       'sunrise': sum(1 for r in rows if r.get('sunrise_decode') == 'ok')},
-        'cross_engine_ok': sum(1 for r in behavioural if r.get('cross_engine')),
-        'decoder_ok': sum(1 for r in rows if r['decoder_only'] and r.get('cross_engine')),
-        'new_diffs': new_diffs, 'decoder_diffs': decoder_diffs, 'isolated': isolated,
-        'batch_failed': batch_failed, 'permission_failures': permission_failures,
-        'witness_failures': witness_failures, 'rows': rows,
+        'behavioural_ok': sum(1 for r in behavioural if r.get('cross_engine')),
+        'smoke_ok': sum(1 for r in smoke if r.get('cross_engine')),
+        'new_diffs': new_diffs, 'smoke_diffs': smoke_diffs, 'isolated': isolated,
+        'batch_failed': batch_failed,
+        'witness_failures': sorted(r['name'] for r in behavioural
+                                   if not r.get('witness_ok') or not r.get('refusal_ok')),
+        'rows': rows,
     }
     report['privileged'] = sorted(PRIVILEGED)
-    report['privileged_no_witness'] = sorted(NO_WITNESS & PRIVILEGED)
-    report['no_state_change'] = sum(1 for r in rows if r.get('no_state_change'))
-    report['privileged_reply_only'] = sorted(REPLY_ONLY)
-    report['privileged_refused'] = refused
     report['privileged_applied'] = applied
-    report['side_effect_mismatch'] = side_effect_mismatch
+    report['privileged_refused'] = refused
     report_path = scratch(f'report-perm{perm_level}') / f'packet-report-perm{perm_level}.json'
     report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
-    print(json.dumps({k: report[k] for k in ('perm_level', 'inventory', 'injected',
-                                             'seconds', 'decode_ok', 'cross_engine_ok',
-                                             'decoder_ok', 'new_diffs', 'decoder_diffs',
+    print(json.dumps({k: report[k] for k in ('perm_level', 'head', 'inventory', 'injected',
+                                             'seconds', 'decode_ok', 'behavioural_ok',
+                                             'smoke_ok', 'new_diffs', 'smoke_diffs',
                                              'isolated', 'batch_failed',
-                                             'permission_failures', 'witness_failures')}, indent=2))
-    print(json.dumps({k: report[k] for k in ('no_state_change',
-                                             'privileged_refused',
-                                             'privileged_applied',
-                                             'privileged_reply_only',
-                                             'privileged_no_witness',
-                                             'side_effect_mismatch')}, indent=2))
+                                             'witness_failures')}, indent=2))
+    print(json.dumps({k: report[k] for k in ('privileged_applied', 'privileged_refused')},
+                     indent=2))
     for row in rows:
         if not row.get('cross_engine'):
             print('DIFF', row['name'], json.dumps(row, ensure_ascii=False)[:900])
-    ok = not (new_diffs or decoder_diffs or isolated or batch_failed
-              or permission_failures or side_effect_mismatch or witness_failures)
+    ok = not (new_diffs or smoke_diffs or isolated or batch_failed or report['witness_failures'])
     return ok, report_path
 
 
@@ -807,12 +1115,13 @@ def main(argv=None):
     parser.add_argument('--list', action='store_true')
     args = parser.parse_args(argv)
     if args.list:
-        print(f'{len(PACKETS)} inbound play packets; {len(CASES)} injected; '
-              f'{len(EXCLUDED)} excluded; {len(DECODER_ONLY)} decoder-only')
+        behavioural = [n for n in PACKETS if n in CASES and n not in SMOKE]
+        print(f'{len(PACKETS)} inbound play packets; {len(CASES)} injected '
+              f'({len(behavioural)} behavioural, {len(SMOKE)} codec-smoke); {len(EXCLUDED)} excluded')
         for name in PACKETS:
             print(f'{PACKETS.index(name):2d} {name:32s}',
                   'privileged' if name in PRIVILEGED else '',
-                  'decoder-only' if name in DECODER_ONLY else '',
+                  'codec-smoke' if name in SMOKE else '',
                   'excluded' if name in EXCLUDED else 'injected' if name in CASES else 'MISSING')
         return 0
     RUN.mkdir(parents=True, exist_ok=True)

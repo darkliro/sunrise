@@ -965,6 +965,56 @@ public final class VanillaCommandExecOracle {
                             out.append(gson.toJson(record)).append('\n');
                         } catch (ReflectiveOperationException e) {throw new IllegalStateException(e);}
                     }
+                    case "player_reset" -> {
+                        player.setShiftKeyDown(false);
+                        player.setSprinting(false);
+                        player.getAbilities().flying=false;
+                        player.getInventory().setSelectedSlot(0);
+                    }
+                    case "player_flags" -> {
+                        JsonObject state=new JsonObject();
+                        state.addProperty("game_mode",player.gameMode().getId());
+                        var abilities=player.getAbilities();
+                        state.addProperty("instabuild",abilities.instabuild);
+                        state.addProperty("may_fly",abilities.mayfly);
+                        state.addProperty("flying",abilities.flying);
+                        state.addProperty("sneaking",player.isShiftKeyDown());
+                        state.addProperty("sprinting",player.isSprinting());
+                        JsonObject record=new JsonObject();record.addProperty("cmd","#player_flags "+op.get("label").getAsString());
+                        record.add("messages",new JsonArray());record.add("results",new JsonArray());record.add("state",state);
+                        out.append(gson.toJson(record)).append('\n');
+                    }
+                    case "teleport_state" -> {
+                        try {
+                            var field=net.minecraft.server.network.ServerGamePacketListenerImpl.class
+                                .getDeclaredField("awaitingPositionFromClient");
+                            field.setAccessible(true);
+                            var awaiting=(net.minecraft.world.phys.Vec3)field.get(player.connection);
+                            JsonObject state=new JsonObject();state.addProperty("awaiting",awaiting!=null);
+                            var at=awaiting!=null?awaiting:player.position();
+                            JsonArray position=new JsonArray();position.add(at.x);position.add(at.y);position.add(at.z);
+                            state.add("position",position);
+                            JsonObject record=new JsonObject();record.addProperty("cmd","#teleport_state "+op.get("label").getAsString());
+                            record.add("messages",new JsonArray());record.add("results",new JsonArray());record.add("state",state);
+                            out.append(gson.toJson(record)).append('\n');
+                        } catch (ReflectiveOperationException e) {throw new IllegalStateException(e);}
+                    }
+                    case "movement_state" -> {
+                        try {
+                            var field=net.minecraft.server.network.ServerGamePacketListenerImpl.class
+                                .getDeclaredField("receivedPositionThisTick");
+                            field.setAccessible(true);
+                            var known=player.getKnownMovement();
+                            JsonObject state=new JsonObject();
+                            JsonArray movement=new JsonArray();movement.add(known.x);movement.add(known.y);movement.add(known.z);
+                            state.add("known_movement",movement);
+                            state.addProperty("received_position",field.getBoolean(player.connection));
+                            state.addProperty("on_ground",player.onGround());
+                            JsonObject record=new JsonObject();record.addProperty("cmd","#movement_state "+op.get("label").getAsString());
+                            record.add("messages",new JsonArray());record.add("results",new JsonArray());record.add("state",state);
+                            out.append(gson.toJson(record)).append('\n');
+                        } catch (ReflectiveOperationException e) {throw new IllegalStateException(e);}
+                    }
                     case "tick" -> {
                         int n = op.has("n") ? op.get("n").getAsInt() : 1;
                         // The ordinary harness budget defers chunk I/O. An unload
@@ -1265,6 +1315,21 @@ public final class VanillaCommandExecOracle {
                                     lastTeleportId[0], player.getX(), player.getY(), player.getZ(),
                                     player.getYRot(), player.getXRot()));
                             lastTeleportId[0] = -1;
+                        } else {
+                            // A challenge whose packet was not captured (a login or a command teleport before
+                            // the id was noted) still blocks the handlers; drop it and bump its id.
+                            try {
+                                var position = net.minecraft.server.network.ServerGamePacketListenerImpl.class
+                                    .getDeclaredField("awaitingPositionFromClient");
+                                position.setAccessible(true);
+                                position.set(player.connection, null);
+                                var id = net.minecraft.server.network.ServerGamePacketListenerImpl.class
+                                    .getDeclaredField("awaitingTeleport");
+                                id.setAccessible(true);
+                                id.setInt(player.connection, id.getInt(player.connection) + 1);
+                            } catch (ReflectiveOperationException error) {
+                                throw new IllegalStateException(error);
+                            }
                         }
                     }
                     case "lock_state" -> {
@@ -1466,103 +1531,105 @@ public final class VanillaCommandExecOracle {
                                 int id = op.get("id").getAsInt();
                                 io.netty.buffer.ByteBuf framed = io.netty.buffer.Unpooled.buffer();
                                 try {
-                                writeVarInt(framed, id);
-                                if ((op.has("owner_id_prefix") && op.get("owner_id_prefix").getAsBoolean())
-                                        || (op.has("entity_uuid") && targetIdVarint < 0)) {
-                                    writeVarInt(framed, targetId);
-                                }
-                                framed.writeBytes(payload);
-                                net.minecraft.network.FriendlyByteBuf friendly = new net.minecraft.network.FriendlyByteBuf(framed);
-                                // The listener's real decode predicates: lowered permissions and the survival instabuild bit.
-                                boolean infinite = player.hasInfiniteMaterials();
-                                boolean commandBlocks = player.canUseGameMasterBlocks();
-                                var protocol = net.minecraft.network.protocol.game.GameProtocols.SERVERBOUND_TEMPLATE
-                                    .bind(b -> new net.minecraft.network.RegistryFriendlyByteBuf(
-                                              b, player.level().registryAccess()),
-                                          new net.minecraft.network.protocol.game.GameProtocols.Context() {
-                                              public boolean hasInfiniteMaterials() { return infinite; }
-                                              public boolean canUseCommandBlocks() { return commandBlocks; }
-                                          });
-                                net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener> packet = null;
-                                try {
-                                    @SuppressWarnings("unchecked")
-                                    net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener> decoded =
-                                        (net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener>)
-                                            (net.minecraft.network.protocol.Packet<?>) protocol.codec().decode(friendly);
-                                    packet = decoded;
-                                } catch (net.minecraft.network.SkipPacketDecoderException skipped) {
-                                    skip = true;
-                                    packetRecord.addProperty("decode", "skipped");
-                                    packetRecord.addProperty("skipped", skipped.getMessage());
-                                } catch (RuntimeException error) {
-                                    packetRecord.addProperty("decode", "error");
-                                    packetRecord.addProperty("error", error.toString());
-                                }
-                                if (packet != null && friendly.isReadable()) {
-                                    // PacketDecoder.decode: any unread body byte makes the packet too large.
-                                    packetRecord.addProperty("decode", "error");
-                                    packetRecord.addProperty("error", "packet " + id
-                                        + " was larger than expected: " + friendly.readableBytes()
-                                        + " extra bytes");
-                                    packet = null;
-                                }
-                                if (packet != null) {
-                                    packetRecord.addProperty("decode", "ok");
-                                    outboundPackets.clear();
-                                    if (op.has("decode_only") && op.get("decode_only").getAsBoolean()) {
-                                        packetRecord.addProperty("delivered", "decoder-only");
-                                    } else {
-                                        try {
-                                            packet.handle(player.connection);
-                                        } catch (RuntimeException error) {
-                                            packetRecord.addProperty("handle_error", error.toString());
-                                        }
-                                        try {
-                                            channel.runPendingTasks();
-                                            channel.flushOutbound();
-                                        } catch (Exception error) {
-                                            packetRecord.addProperty("channel_error", error.toString());
-                                        }
-                                        for (String sent : outboundPackets) replies.add(sent);
-                                        packetRecord.addProperty("kicked", outboundPackets.contains("ClientboundDisconnectPacket"));
+                                    writeVarInt(framed, id);
+                                    if ((op.has("owner_id_prefix") && op.get("owner_id_prefix").getAsBoolean())
+                                            || (op.has("entity_uuid") && targetIdVarint < 0)) {
+                                        writeVarInt(framed, targetId);
                                     }
-                                }
+                                    framed.writeBytes(payload);
+                                    net.minecraft.network.FriendlyByteBuf friendly =
+                                        new net.minecraft.network.FriendlyByteBuf(framed);
+                                    // The listener's real decode predicates: lowered permissions and the survival instabuild bit.
+                                    boolean infinite = player.hasInfiniteMaterials();
+                                    boolean commandBlocks = player.canUseGameMasterBlocks();
+                                    var protocol = net.minecraft.network.protocol.game.GameProtocols.SERVERBOUND_TEMPLATE
+                                        .bind(b -> new net.minecraft.network.RegistryFriendlyByteBuf(
+                                                  b, player.level().registryAccess()),
+                                              new net.minecraft.network.protocol.game.GameProtocols.Context() {
+                                                  public boolean hasInfiniteMaterials() { return infinite; }
+                                                  public boolean canUseCommandBlocks() { return commandBlocks; }
+                                              });
+                                    net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener> packet = null;
+                                    try {
+                                        @SuppressWarnings("unchecked")
+                                        net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener> decoded =
+                                            (net.minecraft.network.protocol.Packet<net.minecraft.network.protocol.game.ServerGamePacketListener>)
+                                                (net.minecraft.network.protocol.Packet<?>) protocol.codec().decode(friendly);
+                                        packet = decoded;
+                                    } catch (net.minecraft.network.SkipPacketDecoderException skipped) {
+                                        skip = true;
+                                        packetRecord.addProperty("decode", "skipped");
+                                        packetRecord.addProperty("skipped", skipped.getMessage());
+                                    } catch (RuntimeException error) {
+                                        packetRecord.addProperty("decode", "error");
+                                        packetRecord.addProperty("error", error.toString());
+                                    }
+                                    if (packet != null && friendly.isReadable()) {
+                                        // PacketDecoder.decode: any unread body byte makes the packet too large.
+                                        packetRecord.addProperty("decode", "error");
+                                        packetRecord.addProperty("error", "packet " + id
+                                            + " was larger than expected: " + friendly.readableBytes()
+                                            + " extra bytes");
+                                        packet = null;
+                                    }
+                                    if (packet != null) {
+                                        packetRecord.addProperty("decode", "ok");
+                                        outboundPackets.clear();
+                                        if (op.has("decode_only") && op.get("decode_only").getAsBoolean()) {
+                                            packetRecord.addProperty("delivered", "decoder-only");
+                                        } else {
+                                            try {
+                                                packet.handle(player.connection);
+                                            } catch (RuntimeException error) {
+                                                packetRecord.addProperty("handle_error", error.toString());
+                                            }
+                                            try {
+                                                channel.runPendingTasks();
+                                                channel.flushOutbound();
+                                            } catch (Exception error) {
+                                                packetRecord.addProperty("channel_error", error.toString());
+                                            }
+                                            for (String sent : outboundPackets) replies.add(sent);
+                                            packetRecord.addProperty("kicked",
+                                                outboundPackets.contains("ClientboundDisconnectPacket"));
+                                        }
+                                    }
                                 } finally {
                                     framed.release();
                                 }
                             } else {
-                            switch (name) {
-                                case "punch" -> player.connection.handlePunch(
-                                    net.minecraft.network.protocol.game.ServerboundPunchPacket.INSTANCE);
-                                case "set_carried_item" -> player.connection.handleSetCarriedItem(
-                                    net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket.STREAM_CODEC.decode(
-                                        new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
-                                case "player_command" -> player.connection.handlePlayerCommand(
-                                    net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.STREAM_CODEC.decode(
-                                        new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
-                                case "player_input" -> player.connection.handlePlayerInput(
-                                    net.minecraft.network.protocol.game.ServerboundPlayerInputPacket.STREAM_CODEC.decode(
-                                        new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
-                                case "move_player_pos" -> player.connection.handleMovePlayer(
-                                    net.minecraft.network.protocol.game.ServerboundMovePlayerPacket.Pos.STREAM_CODEC.decode(
-                                        new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
-                                case "pick_item_from_block" -> player.connection.handlePickItemFromBlock(
-                                    net.minecraft.network.protocol.game.ServerboundPickItemFromBlockPacket.STREAM_CODEC.decode(
-                                        io.netty.buffer.Unpooled.wrappedBuffer(payload)));
-                                case "change_difficulty" -> player.connection.handleChangeDifficulty(
-                                    net.minecraft.network.protocol.game.ServerboundChangeDifficultyPacket.STREAM_CODEC.decode(
-                                        io.netty.buffer.Unpooled.wrappedBuffer(payload)));
-                                case "use_item_on" -> player.connection.handleUseItemOn(
-                                    net.minecraft.network.protocol.game.ServerboundUseItemOnPacket.STREAM_CODEC.decode(
-                                        new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
-                                default -> throw new IllegalStateException("packet_inject: unknown name " + name);
-                            }
-                            packetRecord.addProperty("decode", "ok");
-                            outboundPackets.clear();
-                            channel.runPendingTasks();
-                            channel.flushOutbound();
-                            for (String sent : outboundPackets) replies.add(sent);
-                            packetRecord.addProperty("kicked", outboundPackets.contains("ClientboundDisconnectPacket"));
+                                switch (name) {
+                                    case "punch" -> player.connection.handlePunch(
+                                        net.minecraft.network.protocol.game.ServerboundPunchPacket.INSTANCE);
+                                    case "set_carried_item" -> player.connection.handleSetCarriedItem(
+                                        net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket.STREAM_CODEC.decode(
+                                            new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
+                                    case "player_command" -> player.connection.handlePlayerCommand(
+                                        net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.STREAM_CODEC.decode(
+                                            new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
+                                    case "player_input" -> player.connection.handlePlayerInput(
+                                        net.minecraft.network.protocol.game.ServerboundPlayerInputPacket.STREAM_CODEC.decode(
+                                            new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
+                                    case "move_player_pos" -> player.connection.handleMovePlayer(
+                                        net.minecraft.network.protocol.game.ServerboundMovePlayerPacket.Pos.STREAM_CODEC.decode(
+                                            new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
+                                    case "pick_item_from_block" -> player.connection.handlePickItemFromBlock(
+                                        net.minecraft.network.protocol.game.ServerboundPickItemFromBlockPacket.STREAM_CODEC.decode(
+                                            io.netty.buffer.Unpooled.wrappedBuffer(payload)));
+                                    case "change_difficulty" -> player.connection.handleChangeDifficulty(
+                                        net.minecraft.network.protocol.game.ServerboundChangeDifficultyPacket.STREAM_CODEC.decode(
+                                            io.netty.buffer.Unpooled.wrappedBuffer(payload)));
+                                    case "use_item_on" -> player.connection.handleUseItemOn(
+                                        net.minecraft.network.protocol.game.ServerboundUseItemOnPacket.STREAM_CODEC.decode(
+                                            new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.wrappedBuffer(payload))));
+                                    default -> throw new IllegalStateException("packet_inject: unknown name " + name);
+                                }
+                                packetRecord.addProperty("decode", "ok");
+                                outboundPackets.clear();
+                                channel.runPendingTasks();
+                                channel.flushOutbound();
+                                for (String sent : outboundPackets) replies.add(sent);
+                                packetRecord.addProperty("kicked", outboundPackets.contains("ClientboundDisconnectPacket"));
                             }
                         } finally {
                             harnessPermissions = previous;
