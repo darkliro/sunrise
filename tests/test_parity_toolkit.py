@@ -723,14 +723,15 @@ class QuarantineTests(unittest.TestCase):
 
 
 class ReproRecheckTests(unittest.TestCase):
-    def write_repro(self, path, code, signature):
+    def write_repro(self, path, code, signature, failed_clusters=()):
         path.write_text(
             'import json, sys\n'
             'from pathlib import Path\n'
             'work = Path(sys.argv[sys.argv.index("--work-dir") + 1])\n'
             'work.mkdir(parents=True, exist_ok=True)\n'
             '(work / "turbo-report.json").write_text(json.dumps('
-            '{"results": [{"signatures": ' + repr(signature) + '}]}))\n'
+            '{"results": [{"signatures": ' + repr(signature) + '}], '
+            '"failed_clusters": ' + repr(list(failed_clusters)) + '}))\n'
             f'raise SystemExit({code})\n')
         path.chmod(0o755)
 
@@ -761,6 +762,48 @@ class ReproRecheckTests(unittest.TestCase):
             self.assertEqual(report['missing_from_matrices'], [])
             self.assertTrue(report['results'][0]['witness_matched'])
             self.assertFalse(report['ok'])
+
+    def test_a_still_failing_repro_lands_in_still_failing(self):
+        signature = [['messages', '/x', '[[["1b"]]]', '[[["1"]]]', '[]', '[]']]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            repro = tmp / 'repro.py'
+            self.write_repro(repro, 1, signature, ['entity:Still'])
+            entries = [{'id': 'entity:Still', 'repro': str(repro), 'signature': signature}]
+            path = tmp / 'quarantine.json'
+            path.write_text(json.dumps(entries))
+            with mock.patch.object(driver, 'QUARANTINE', path), \
+                    mock.patch.object(driver, 'RECHECK_REPORT', tmp / 'r.json'):
+                report = driver.recheck_quarantine({'domain': 'test', 'clusters': []},
+                                                   binary=self.binary(tmp),
+                                                   work_dir=tmp / 'work', quiet=True)
+            self.assertEqual(report['still_failing'], ['entity:Still'])
+            self.assertEqual(report['incomplete_reports'], [])
+            self.assertEqual(report['fixed'], [])
+            self.assertTrue(report['results'][0]['report_valid'])
+            self.assertTrue(report['results'][0]['failed'])
+            self.assertFalse(report['ok'])
+
+    def test_a_clean_exit_with_failed_clusters_is_not_promoted(self):
+        signature = [['messages', '/x', '[[["1b"]]]', '[[["1"]]]', '[]', '[]']]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            repro = tmp / 'repro.py'
+            self.write_repro(repro, 0, [], ['entity:Still'])
+            entries = [{'id': 'entity:Still', 'repro': str(repro), 'signature': signature}]
+            path = tmp / 'quarantine.json'
+            path.write_text(json.dumps(entries))
+            with mock.patch.object(driver, 'QUARANTINE', path), \
+                    mock.patch.object(driver, 'RECHECK_REPORT', tmp / 'r.json'):
+                report = driver.recheck_quarantine({'domain': 'test', 'clusters': []},
+                                                   binary=self.binary(tmp),
+                                                   auto_unquarantine=True,
+                                                   work_dir=tmp / 'work', quiet=True)
+            self.assertEqual(report['fixed'], [])
+            self.assertEqual(report['still_failing'], ['entity:Still'])
+            self.assertEqual(report['incomplete_reports'], [])
+            self.assertFalse(report['ok'])
+            self.assertEqual(len(json.loads(path.read_text())), 1)
 
     def test_named_repro_that_now_passes_is_promoted(self):
         signature = [['messages', '/x', '[[["1b"]]]', '[[["1"]]]', '[]', '[]']]

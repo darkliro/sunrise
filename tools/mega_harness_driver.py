@@ -1148,8 +1148,8 @@ def _run_repro_witness(path, binary, base, work, timeout):
                          '--work-dir', str(run_dir)], str(base), env, timeout)
     log = proc.stdout + '\n---stderr---\n' + proc.stderr
     if proc.timed_out:
-        return 124, [], log + f'\n---timeout after {timeout}s---', False
-    signatures, report_ok = [], False
+        return 124, [], log + f'\n---timeout after {timeout}s---', False, False
+    signatures, report_valid, failed = [], False, False
     report_path = run_dir / 'turbo-report.json'
     if report_path.is_file():
         try:
@@ -1161,10 +1161,10 @@ def _run_repro_witness(path, binary, base, work, timeout):
             signatures = [list(signature) for row in rows
                           for signature in row.get('signatures', ())]
             preamble = report.get('preamble') or {}
-            report_ok = (bool(rows) and not preamble.get('mismatches')
-                         and not report.get('unattributed')
-                         and not report.get('failed_clusters'))
-    return proc.returncode, signatures, log, report_ok
+            report_valid = (bool(rows) and not preamble.get('mismatches')
+                            and not report.get('unattributed'))
+            failed = bool(report.get('failed_clusters'))
+    return proc.returncode, signatures, log, report_valid, failed
 
 
 def _entry_witness(entry):
@@ -1204,19 +1204,19 @@ def recheck_quarantine(matrix=None, binary=None, root=None, auto_unquarantine=Fa
             if not repro.is_file():
                 missing_repros.append(entry['id'])
                 continue
-            code, signatures, log, report_ok = _run_repro_witness(repro, binary, base,
-                                                                  work_base, timeout)
+            code, signatures, log, report_valid, failed = _run_repro_witness(
+                repro, binary, base, work_base, timeout)
             witness = _entry_witness(entry)
             produced = {tuple(signature) for signature in signatures}
             matched = bool(witness) and witness <= produced
             results.append({'cluster': entry['id'], 'repro': str(repro), 'exit': code,
-                            'signatures': signatures, 'report_ok': report_ok,
-                            'witness_matched': matched, 'log': _tail(log)})
+                            'signatures': signatures, 'report_valid': report_valid,
+                            'failed': failed, 'witness_matched': matched, 'log': _tail(log)})
             if not witness:
                 missing_witness.append(entry['id'])
-            elif not report_ok:
+            elif not report_valid:
                 incomplete_reports.append(entry['id'])
-            elif matched or code != 0:
+            elif matched or code != 0 or failed:
                 still.append(entry['id'])
             else:
                 fixed.append(entry['id'])
