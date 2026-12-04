@@ -1,31 +1,5 @@
 #!/usr/bin/env python3
-"""One-boot multi-scene render/HUD capture on Xvfb, compared exactly pixel for pixel.
-
-Boots the graphical client once, builds a frozen scene, then teleports / re-times / opens and closes UI
-for every scene, capturing a PNG per scene through the game's control socket.  SUNRISE_STILL=1 freezes
-the frame clock.  Every camera stands on a block this tool built: a camera that is falling, floating or
-swimming draws a different frame a tick later.
-
-Between scenes the driver runs `render-clocks snap`, which pins the clocks a frozen frame draws with to
-the level's time (`/time set`) and clears particles and toasts of the previous scene.  The driver prints
-the clocks it pinned with RENDER_HUD_CLOCKS=1.  This call site is the seam #7989's capture-scoped
-`render-clocks snap` is rebased onto.
-
-Neutrality: each sampled scene is captured three ways - alone (one fresh boot per sampled scene),
-batched (the sampled scenes in one boot, declared order) and shuffled (the same boot with the order
-reversed) - and the three PNGs of a scene must be byte-identical.  There is no pixel budget: the
-comparison is the exact one `tools/test_frame_identity_parity.py` uses (`compare`), and a difference
-writes its diff image (both captures, differing pixels in red).  `tools/test_render_hud_parity.py`
-proves the comparator fails a 24-step shift of every pixel and passes byte-identical captures.  The
-report also records each mode's wall time; the driver makes no speedup claim.
-
-The same comparator reads a PNG captured outside the game, so a vanilla 26.3 window can be compared with
-a Sunrise capture through it: `tools/render_vanilla_capture.py` writes that PNG from an X window
-(`XGetImage`, no ImageMagick, no xdotool).
-
-Usage: python3 tools/render_hud_mega.py [--sample 6] [--scenes a,b]
-       [--display :77] [--binary PATH] [--keep]
-"""
+"""Boot the client once per scene set on a private Xvfb and compare every capture exactly."""
 from __future__ import annotations
 
 import argparse
@@ -33,15 +7,18 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import lab  # noqa: E402
+from tools.render_vanilla_capture import CaptureError, PrivateDisplay  # noqa: E402
 from tools.test_frame_identity_parity import compare, read_png  # noqa: E402
 
 RUN = ROOT / '.local' / 'render-hud'
@@ -73,6 +50,8 @@ SCENES = {
 # 🤖 Agent: The screen a scene's ui leaves open, as `status` names it; the creative world's inventory is `creative`.
 SCREENS = {(): 'playing', ('chat',): 'playing', ('pause',): 'paused', ('creative',): 'creative',
            ('chat_screen',): 'chat', ('options',): 'options'}
+# 🤖 Agent: weather -> (rain, thunder), the levels a snap reaches after the scene's weather command.
+WEATHER = {'clear': (0.0, 0.0), 'rain': (1.0, 0.0)}
 
 
 class Ctl:
@@ -121,6 +100,9 @@ class Session:
         self.ctl = None
         env = lab.game_env(SUNRISE_STILL='1')
         env['DISPLAY'] = display
+        # 🤖 Agent: A child on this private X display must not reach the session's Wayland or X authority.
+        for key in ('WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'XAUTHORITY'):
+            env.pop(key, None)
         try:
             self.socket_dir = Path(tempfile.mkdtemp(prefix='hud-ctl-'))
             self.socket = self.socket_dir / 'control.sock'
@@ -140,42 +122,53 @@ class Session:
         self.started = time.monotonic()
 
     def connect(self, timeout=240):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 tail = self.log_path.read_text(errors='replace')[-1500:]
                 raise RuntimeError(f'{self.label}: client exited: {tail}')
             if self.socket.exists():
                 try:
                     self.ctl = Ctl(self.socket)
-                    self.ensure_world()
+                    self.ensure_world(deadline)
                     return
                 except OSError:
-                    pass
-            time.sleep(0.3)
-        raise RuntimeError(f'{self.label}: no control socket')
+                    if self.ctl is not None:
+                        self.ctl.close()
+                    self.ctl = None
+            time.sleep(min(0.3, max(0.0, deadline - time.monotonic())))
+        raise RuntimeError(f'{self.label}: no control socket after {timeout}s')
 
-    def ensure_world(self):
+    def ensure_world(self, deadline):
+        """Wait for the world under the boot screen, then open the creative world, before `deadline`."""
+        status = {}
         for _ in range(40):
+            if time.monotonic() >= deadline:
+                break
             status = self.checked('status', 60)
             if status.get('chunks', 0) > 0:
-                self.wait_ready()
+                self.wait_ready(deadline)
                 return
             if status.get('pause_menu'):
                 self.checked('close')
             self.wait_ticks(20)
-        self.checked('open hud 7 creative', 180)
+        if time.monotonic() < deadline:
+            self.checked('open hud 7 creative', 180)
         for _ in range(600):
+            if time.monotonic() >= deadline:
+                break
             status = self.checked('status', 60)
             if status.get('chunks', 0) > 0:
-                self.wait_ready()
+                self.wait_ready(deadline)
                 return
             self.wait_ticks(20)
         raise RuntimeError(f'{self.label}: world never loaded: {status.get("chunks")} chunks')
 
-    def wait_ready(self, timeout=300):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+    def wait_ready(self, deadline=None, timeout=300):
+        end = time.monotonic() + timeout
+        if deadline is not None:
+            end = min(end, deadline)
+        while time.monotonic() < end:
             status = self.checked('status', 60)
             if (status.get('player') is not None and status.get('pending_chunks') == 0
                     and (status.get('server') or {}).get('loaded') is not False):
@@ -233,13 +226,9 @@ class Session:
         # 🤖 Agent: The file was removed before the request, so an older PNG at this path can never pass as this shot.
         if stat.st_mtime_ns < int((requested - 2) * 1e9):
             raise RuntimeError(f'{self.label}: screenshot {path} predates the request: mtime {stat.st_mtime_ns}')
-        try:
-            width, height, _, _, _ = read_png(path)
-        except ValueError as error:
-            raise RuntimeError(f'{self.label}: screenshot {path}: {error}') from error
-        if (width, height) != SIZE:
-            raise RuntimeError(f'{self.label}: screenshot {path} is {width}x{height}, '
-                               f'the window is {SIZE[0]}x{SIZE[1]}')
+        problem = frame_problem(path)
+        if problem:
+            raise RuntimeError(f'{self.label}: screenshot {problem}')
         return reply
 
     def snap(self):
@@ -256,6 +245,8 @@ class Session:
                 'sky_darken': reply.get('sky_darken'),
                 'rain': reply.get('rain'),
                 'rain_level': reply.get('rain_level'),
+                'thunder': reply.get('thunder'),
+                'thunder_level': reply.get('thunder_level'),
                 'remote_clocks': reply.get('remote_clocks'),
             }), flush=True)
         return reply
@@ -282,33 +273,47 @@ class Session:
             problems.append(f'time {status.get("day_time")}, scene asks for {day_time}')
         if status.get('screen') != SCREENS[ui]:
             problems.append(f'screen {status.get("screen")}, scene asks for {SCREENS[ui]}')
-        target = 1.0 if weather == 'rain' else 0.0
-        if snap.get('rain_level') != [target, target]:
-            problems.append(f'rain levels {snap.get("rain_level")}, scene asks for [{target}, {target}]')
-        if snap.get('rain') != target:
-            problems.append(f'rain level {snap.get("rain")}, scene asks for {target}')
+        rain_target, thunder_target = WEATHER[weather]
+        if snap.get('rain') != rain_target:
+            problems.append(f'rain level {snap.get("rain")}, scene asks for {rain_target}')
+        if snap.get('rain_level') != [rain_target, rain_target]:
+            problems.append(f'rain levels {snap.get("rain_level")}, scene asks for [{rain_target}, {rain_target}]')
+        if snap.get('thunder') != thunder_target:
+            problems.append(f'thunder level {snap.get("thunder")}, scene asks for {thunder_target}')
+        if snap.get('thunder_level') != [thunder_target, thunder_target]:
+            problems.append(f'thunder levels {snap.get("thunder_level")}, '
+                            f'scene asks for [{thunder_target}, {thunder_target}]')
         if problems:
             raise RuntimeError(f'{self.label}: {scene} is not the scene it claims: ' + '; '.join(problems))
         return status
 
     def close(self):
+        """Reap the client and remove the socket folder, whatever its shutdown reply was."""
         try:
             if self.ctl:
-                self.ctl('quit', 120)
-        except (OSError, RuntimeError):
-            pass
-        try:
-            self.process.wait(60)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-        if self.ctl:
-            self.ctl.close()
-        self.log.close()
-        shutil.rmtree(self.socket_dir, ignore_errors=True)
+                try:
+                    self.ctl('quit', 120)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                try:
+                    self.ctl.close()
+                except OSError:
+                    pass
+                self.ctl = None
+            if self.process is not None:
+                try:
+                    self.process.wait(60)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+        finally:
+            if self.log is not None:
+                self.log.close()
+            if self.socket_dir is not None:
+                shutil.rmtree(self.socket_dir, ignore_errors=True)
 
 
-def resolve_scenes(raw, sample: int):
+def resolve_scenes(raw, sample: int | None):
     """The sampled scene names, or a ValueError naming what is unknown, duplicated or empty."""
     names = list(SCENES) if raw is None else [name.strip() for name in raw.split(',')]
     if not names or any(not name for name in names):
@@ -319,6 +324,8 @@ def resolve_scenes(raw, sample: int):
     unknown = [name for name in names if name not in SCENES]
     if unknown:
         raise ValueError(f'unknown scenes: {", ".join(unknown)} (known: {", ".join(SCENES)})')
+    if sample is None:
+        sample = len(names)
     if sample < 1:
         raise ValueError(f'--sample {sample}: at least one scene is needed')
     if sample > len(names):
@@ -413,10 +420,32 @@ def shoot(session: Session, out: Path, scene: str):
     session.wait_ticks(60)
 
 
+def frame_problem(path: Path):
+    """Why `path` is not a complete PNG frame of SIZE, or None."""
+    try:
+        width, height, bpp, raw, _ = read_png(path)
+    except (OSError, ValueError, TypeError, KeyError, struct.error, zlib.error) as error:
+        return f'{path}: {error}'
+    if (width, height) != SIZE:
+        return f'{path} is {width}x{height}, not {SIZE[0]}x{SIZE[1]}'
+    stride = width * bpp + 1
+    if len(raw) != height * stride:
+        return f'{path}: {len(raw)} filtered bytes, a {width}x{height} frame has {height * stride}'
+    for y in range(height):
+        kind = raw[y * stride]
+        if kind > 4:
+            return f'{path}: scanline {y} has filter {kind}'
+    return None
+
+
 def compare_exact(a: Path, b: Path, diff: Path):
     """Exact comparison by frame_identity's comparator; a difference writes its diff image."""
-    if not a.is_file() or not b.is_file():
-        return {'ok': False, 'difference': f'missing capture: {a} or {b}'}
+    for path in (a, b):
+        if not path.is_file():
+            return {'ok': False, 'difference': f'missing capture: {path}'}
+        problem = frame_problem(path)
+        if problem:
+            return {'ok': False, 'difference': problem}
     diff.parent.mkdir(parents=True, exist_ok=True)
     problem = compare(a, b, diff)
     return {'ok': problem is None, 'difference': problem,
@@ -441,12 +470,27 @@ def run_scene_set(run_dir: Path, label: str, scenes, display: str):
         session.close()
 
 
+def diagnostic_tail(run_dir: Path, lines=20):
+    """The end of every client log a failed run left, so its reason outlives the folder's removal."""
+    found = []
+    for log_path in sorted((run_dir / 'games').glob('*/client.log')):
+        try:
+            tail = log_path.read_text(errors='replace').strip().splitlines()[-lines:]
+        except OSError:
+            continue
+        if tail:
+            found.append(f'{log_path}:\n' + '\n'.join('  ' + line for line in tail))
+    return '\n'.join(found)
+
+
 def main(argv=None):
     global BINARY
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--sample', type=int, default=6)
+    parser.add_argument('--sample', type=int, default=None,
+                        help='scenes to sample from the selected ones (default: every selected scene)')
     parser.add_argument('--scenes')
-    parser.add_argument('--display', default=os.environ.get('DISPLAY', ':77'))
+    parser.add_argument('--display', default=None,
+                        help="display number for this run's own Xvfb (default: Xvfb picks a free one)")
     parser.add_argument('--binary', type=Path, default=BINARY,
                         help='sunrise-client built with --profile fast (default: target/fast)')
     parser.add_argument('--keep', action='store_true')
@@ -455,54 +499,74 @@ def main(argv=None):
         sample = resolve_scenes(args.scenes, args.sample)
     except ValueError as error:
         parser.error(str(error))
-    BINARY = args.binary
+    BINARY = args.binary.expanduser().resolve()
+    if not BINARY.is_file():
+        parser.error(f'--binary {args.binary}: no such file')
     RUN.mkdir(parents=True, exist_ok=True)
-    # 🤖 Agent: A fresh run folder per invocation: two runs, or two people's runs, cannot share a game folder or shot.
-    run_dir = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'), dir=RUN))
-    report = {'display': args.display, 'size': SIZE, 'sample': sample,
-              'comparison': 'exact pixel equality (tools/test_frame_identity_parity.compare)', 'runs': {}}
+    try:
+        display = PrivateDisplay(args.display)
+    except CaptureError as error:
+        parser.error(str(error))
+    run_dir = None
+    try:
+        # 🤖 Agent: A fresh run folder per invocation: two runs, or two people's runs, cannot share a game folder or shot.
+        run_dir = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'), dir=RUN))
+        report = {'display': display.name, 'size': SIZE, 'sample': sample,
+                  'comparison': 'exact pixel equality (tools/test_frame_identity_parity.compare)', 'runs': {}}
 
-    batched = run_scene_set(run_dir, 'batched', sample, args.display)
-    shuffled = run_scene_set(run_dir, 'shuffled', list(reversed(sample)), args.display)
-    report['runs']['batched'] = batched
-    report['runs']['shuffled'] = shuffled
+        batched = run_scene_set(run_dir, 'batched', sample, display.name)
+        shuffled = run_scene_set(run_dir, 'shuffled', list(reversed(sample)), display.name)
+        report['runs']['batched'] = batched
+        report['runs']['shuffled'] = shuffled
 
-    alone, alone_seconds = {}, 0.0
-    for scene in sample:
-        started = time.monotonic()
-        run = run_scene_set(run_dir, f'alone-{scene}', [scene], args.display)
-        alone_seconds += time.monotonic() - started
-        alone[scene] = run['shots'][scene]
-    report['runs']['alone'] = {'boots': len(sample), 'seconds': round(alone_seconds, 2)}
+        alone, alone_seconds = {}, 0.0
+        for scene in sample:
+            started = time.monotonic()
+            run = run_scene_set(run_dir, f'alone-{scene}', [scene], display.name)
+            alone_seconds += time.monotonic() - started
+            alone[scene] = run['shots'][scene]
+        report['runs']['alone'] = {'boots': len(sample), 'seconds': round(alone_seconds, 2)}
 
-    neutrality = []
-    for scene in sample:
-        neutrality.append({
-            'scene': scene,
-            'alone': compare_exact(Path(batched['shots'][scene]), Path(alone[scene]),
-                                   run_dir / 'diff' / f'{scene}-alone.png'),
-            'shuffled': compare_exact(Path(batched['shots'][scene]), Path(shuffled['shots'][scene]),
-                                      run_dir / 'diff' / f'{scene}-shuffled.png'),
-        })
-    report['neutrality'] = neutrality
-    report['neutral'] = all(row['alone']['ok'] and row['shuffled']['ok'] for row in neutrality)
-    report_path = run_dir / 'render-report.json'
-    report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
-    keep = args.keep or not report['neutral']
+        neutrality = []
+        for scene in sample:
+            neutrality.append({
+                'scene': scene,
+                'alone': compare_exact(Path(batched['shots'][scene]), Path(alone[scene]),
+                                       run_dir / 'diff' / f'{scene}-alone.png'),
+                'shuffled': compare_exact(Path(batched['shots'][scene]), Path(shuffled['shots'][scene]),
+                                          run_dir / 'diff' / f'{scene}-shuffled.png'),
+            })
+        report['neutrality'] = neutrality
+        report['neutral'] = all(row['alone']['ok'] and row['shuffled']['ok'] for row in neutrality)
+        report_path = run_dir / 'render-report.json'
+        report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+        keep = args.keep or not report['neutral']
 
-    print(json.dumps({'neutral': report['neutral'], 'scenes': sample,
-                      'report': str(report_path) if keep else None,
-                      'batched_seconds': batched['seconds'], 'alone_seconds': report['runs']['alone']['seconds']},
-                     indent=2))
-    for row in neutrality:
-        for mode in ('alone', 'shuffled'):
-            result = row[mode]
-            print(row['scene'], mode, 'identical' if result['ok'] else f'differs: {result["difference"]}')
-    if keep:
-        print('captures, report and diff images in', run_dir)
-    else:
-        shutil.rmtree(run_dir, ignore_errors=True)
-    return 0 if report['neutral'] else 1
+        print(json.dumps({'neutral': report['neutral'], 'scenes': sample,
+                          'report': str(report_path) if keep else None,
+                          'batched_seconds': batched['seconds'], 'alone_seconds': report['runs']['alone']['seconds']},
+                         indent=2))
+        for row in neutrality:
+            for mode in ('alone', 'shuffled'):
+                result = row[mode]
+                print(row['scene'], mode, 'identical' if result['ok'] else f'differs: {result["difference"]}')
+        if keep:
+            print('captures, report and diff images in', run_dir)
+        else:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        return 0 if report['neutral'] else 1
+    except BaseException:
+        tail = diagnostic_tail(run_dir) if run_dir is not None else ''
+        if tail:
+            print(tail, file=sys.stderr)
+        if run_dir is not None:
+            if args.keep:
+                print('run folder kept at', run_dir, file=sys.stderr)
+            else:
+                shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+    finally:
+        display.close()
 
 
 if __name__ == '__main__':

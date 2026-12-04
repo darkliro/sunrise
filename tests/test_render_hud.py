@@ -1,5 +1,6 @@
 """tools/render_hud_mega.py and tools/render_vanilla_capture.py: their offline proofs (no game, no display)."""
 
+import io
 import os
 import tempfile
 import time
@@ -17,6 +18,16 @@ class ComparerTests(unittest.TestCase):
 
     def test_scene_selection_refuses_unknown_duplicate_empty_and_zero(self):
         self.assertEqual(test_render_hud_parity.scene_problems(), [])
+
+    def test_empty_and_truncated_frames_are_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(test_render_hud_parity.frame_problems(Path(folder)), [])
+
+    def test_the_default_run_cannot_skip_a_scene(self):
+        self.assertEqual(test_render_hud_parity.scene_problems(), [])
+
+    def test_the_desktop_display_is_refused(self):
+        self.assertEqual(test_render_hud_parity.isolation_problems(), [])
 
 
 class FakeCtl:
@@ -69,7 +80,8 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(render_hud_mega.SCREENS[ui], 'creative')
         status = {'dimension': f'minecraft:{where}', 'player': {'position': [x, y, z]},
                   'yaw': float(yaw), 'pitch': float(pitch), 'day_time': day_time, 'screen': 'creative'}
-        fake_session(lambda line: status).verify_scene('inventory', {'rain_level': [0.0, 0.0], 'rain': 0.0})
+        fake_session(lambda line: status).verify_scene(
+            'inventory', {'rain_level': [0.0, 0.0], 'rain': 0.0, 'thunder': 0.0, 'thunder_level': [0.0, 0.0]})
 
     def test_a_screenshot_is_new_and_its_size_is_checked(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -105,7 +117,7 @@ class DriverTests(unittest.TestCase):
         status = {'dimension': f'minecraft:{where}', 'player': {'position': [x, y, z]},
                   'yaw': float(yaw), 'pitch': float(pitch), 'day_time': day_time,
                   'screen': render_hud_mega.SCREENS[ui]}
-        snap = {'rain_level': [0.0, 0.0], 'rain': 0.0}
+        snap = {'rain_level': [0.0, 0.0], 'rain': 0.0, 'thunder': 0.0, 'thunder_level': [0.0, 0.0]}
         session = fake_session(lambda line: status)
         self.assertEqual(session.verify_scene('day_water', snap), status)
         for key, value, word in (('dimension', 'minecraft:the_end', 'dimension'),
@@ -116,6 +128,36 @@ class DriverTests(unittest.TestCase):
                 fake_session(lambda line: wrong).verify_scene('day_water', snap)
         with self.assertRaisesRegex(RuntimeError, 'rain levels'):
             fake_session(lambda line: status).verify_scene('day_water', {'rain_level': [1.0, 1.0]})
+        with self.assertRaisesRegex(RuntimeError, 'thunder levels'):
+            fake_session(lambda line: status).verify_scene(
+                'day_water', dict(snap, thunder_level=[1.0, 1.0]))
+
+    def test_close_reaps_a_client_whose_quit_reply_is_not_json(self):
+        class BadCtl:
+            def __call__(self, line, timeout=300):
+                raise ValueError('Expecting value')
+            def close(self):
+                pass
+
+        class Process:
+            def __init__(self):
+                self.waits, self.kills = 0, 0
+            def wait(self, timeout=None):
+                self.waits += 1
+                return 0
+            def kill(self):
+                self.kills += 1
+
+        with tempfile.TemporaryDirectory() as folder:
+            session = object.__new__(render_hud_mega.Session)
+            session.ctl, session.process = BadCtl(), Process()
+            session.log = io.StringIO()
+            session.socket_dir = Path(folder) / 'socket-dir'
+            session.socket_dir.mkdir()
+            session.close()
+            self.assertFalse(session.socket_dir.exists())
+            self.assertEqual(session.process.waits, 1)
+            self.assertTrue(session.log.closed)
 
 
 class CaptureTests(unittest.TestCase):

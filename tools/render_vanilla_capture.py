@@ -1,29 +1,17 @@
 #!/usr/bin/env python3
-"""Capture a game window on an X display as a PNG, for engines without a control socket.
-
-A Sunrise build writes its own PNG over the control socket (`screenshot PATH`).  Vanilla 26.3 has no
-such socket, so its frame is read from the X server instead and written here, in the same PNG form
-`tools/render_hud_mega.py` reads: the two captures then go through one exact comparator.
-
-  python3 tools/render_vanilla_capture.py --display :78 --size 854x480 --out shot.png
-  python3 tools/render_vanilla_capture.py --display :78 --window 0x400003 --out shot.png
-  python3 tools/render_vanilla_capture.py :78 shot.png          # display, out, size 854x480
-
-Meant for a virtual screen (`Xvfb :78 -screen 0 1280x1024x24`) with `tools/vanilla_client.py`
-running on it.  Without `--window`, exactly one mapped top-level window of the requested size is
-captured; none, or several, fails with their ids and sizes instead of picking one.  Without `--out`,
-the PNG goes to a fresh private temporary folder and its path is printed.  Pixels are decoded from
-the `XImage`'s own `bits_per_pixel`, byte order and red/green/blue masks; the helper touches window
-attributes, the tree and the image only after installing an X error handler, and frees the tree and
-the image on every path.  Uses only libX11 through ctypes, so it needs no ImageMagick, xwd or xdotool.
-"""
+"""Capture a window on a verified private Xvfb display as a PNG for one exact comparator."""
 import argparse
 import ctypes
 import ctypes.util
 import os
+import re
+import select
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from pathlib import Path
 
@@ -133,9 +121,128 @@ def decode(raw, width, height, stride, bits_per_pixel, byte_order, red, green, b
     return bytes(out)
 
 
+def display_number(name: str) -> int:
+    """A local `:N` display's number; `:0`, a host name and a non-numeric value are refused."""
+    match = re.fullmatch(r':(\d+)', name.strip())
+    if match is None:
+        raise CaptureError(f'display {name!r}: a local virtual display such as :78 is required')
+    number = int(match.group(1))
+    if number == 0:
+        raise CaptureError('display :0 is the desktop; start a private Xvfb and pass its display')
+    return number
+
+
+def verify_private_display(name: str) -> str:
+    """`name`, after proving a local Xvfb owns its socket and lock; anything else is refused."""
+    number = display_number(name)
+    socket_path = Path(f'/tmp/.X11-unix/X{number}')
+    lock_path = Path(f'/tmp/.X{number}-lock')
+    if not socket_path.exists() or not lock_path.is_file():
+        raise CaptureError(f'display {name}: no X socket and lock; start it with Xvfb -displayfd')
+    try:
+        pid = int(lock_path.read_text().split()[0])
+        owner = Path(f'/proc/{pid}/comm').read_text().strip()
+    except (OSError, ValueError, IndexError) as error:
+        raise CaptureError(f'display {name}: cannot read its owning process: {error}') from error
+    if owner != 'Xvfb':
+        raise CaptureError(f'display {name} is owned by {owner}, not Xvfb; use a private Xvfb')
+    return name
+
+
+class PrivateDisplay:
+    """An Xvfb this process starts, on `requested`'s number or one Xvfb picks; never a desktop display."""
+
+    def __init__(self, requested: str | None = None, screen: str = '1280x1024x24'):
+        self.process = None
+        self.name = None
+        if requested is None:
+            self._start_chosen(screen)
+        else:
+            self._start_number(display_number(requested), screen)
+
+    def _start_number(self, number: int, screen: str):
+        name = f':{number}'
+        if Path(f'/tmp/.X{number}-lock').exists() or Path(f'/tmp/.X11-unix/X{number}').exists():
+            raise CaptureError(f'display {name} is already in use; omit --display to let Xvfb pick one')
+        try:
+            self.process = subprocess.Popen(
+                ['Xvfb', name, '-screen', '0', screen, '-nolisten', 'tcp', '+extension', 'GLX', '-noreset'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        except OSError as error:
+            raise CaptureError(f'Xvfb could not start: {error}') from error
+        self._wait_for_number(number, name)
+
+    def _wait_for_number(self, number: int, name: str):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                break
+            if Path(f'/tmp/.X11-unix/X{number}').exists():
+                self.name = name
+                return
+            time.sleep(0.05)
+        self.close()
+        raise CaptureError(f'Xvfb did not report a ready display {name} within 30 seconds')
+
+    def _start_chosen(self, screen: str):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, 'rb', buffering=0) as ready, os.fdopen(write_fd, 'wb') as notify:
+            try:
+                self.process = subprocess.Popen(
+                    ['Xvfb', '-displayfd', str(notify.fileno()), '-screen', '0', screen,
+                     '-nolisten', 'tcp', '+extension', 'GLX', '-noreset'],
+                    pass_fds=(notify.fileno(),), stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+            except OSError as error:
+                raise CaptureError(f'Xvfb could not start: {error}') from error
+            notify.close()
+            try:
+                if not select.select([ready], [], [], 30)[0]:
+                    raise CaptureError('Xvfb did not report a ready display within 30 seconds')
+                number = ready.readline().strip()
+                if not number.isdigit():
+                    raise CaptureError('Xvfb exited without reporting a ready display')
+                self.name = ':' + number.decode('ascii')
+            except BaseException:
+                self.close()
+                raise
+        if self.name == ':0':
+            self.close()
+            self._start_any_above_zero(screen)
+
+    def _start_any_above_zero(self, screen: str):
+        for number in range(1, 200):
+            if Path(f'/tmp/.X{number}-lock').exists() or Path(f'/tmp/.X11-unix/X{number}').exists():
+                continue
+            try:
+                self._start_number(number, screen)
+                return
+            except CaptureError:
+                continue
+        raise CaptureError('Xvfb could not start on any display above :0')
+
+    def close(self):
+        process, self.process = self.process, None
+        if process is None:
+            return
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
 class X:
     def __init__(self, display: str):
-        self.lib = ctypes.CDLL(ctypes.util.find_library('X11'))
+        display = verify_private_display(display)
+        library = ctypes.util.find_library('X11')
+        if not library:
+            raise CaptureError('libX11 was not found; install the X11 client library')
+        try:
+            self.lib = ctypes.CDLL(library)
+        except OSError as error:
+            raise CaptureError(f'libX11 could not be loaded: {error}') from error
         lib = self.lib
         lib.XOpenDisplay.restype = ctypes.c_void_p
         lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
@@ -308,6 +415,8 @@ def capture(display: str, out: Path, size, window: int | None = None) -> Path:
         rgb, width, height = x.grab(chosen)
     finally:
         x.close()
+    if size is not None and (width, height) != tuple(size):
+        raise CaptureError(f'captured {width}x{height}, --size asks for {size[0]}x{size[1]}')
     write_png(out, rgb, width, height)
     return out
 
@@ -324,11 +433,14 @@ def main(argv=None):
                         help='window id (0x… or decimal), instead of finding it by size')
     args = parser.parse_args(argv)
     display = args.display_opt or args.display or ':78'
-    size = parse_size(args.size) if args.size is not None else (None if args.window is not None else (854, 480))
+    out, allocated = None, args.out is None and args.path is None
     try:
+        size = parse_size(args.size) if args.size is not None else (None if args.window is not None else (854, 480))
         out = output_path(args.out or (Path(args.path) if args.path else None))
         print(capture(display, out, size, args.window))
-    except CaptureError as error:
+    except (CaptureError, OSError) as error:
+        if allocated and out is not None:
+            shutil.rmtree(out.parent, ignore_errors=True)
         print(error, file=sys.stderr)
         return 2
     return 0

@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
-"""Offline proof of the render-HUD tools' comparison and X11 capture: no game, no display, no GPU.
-
-The driver's comparison is `tools/test_frame_identity_parity.py`'s exact `compare`: byte-identical
-captures must pass and a 24-step shift of every pixel must fail with a diff image.  The driver must
-refuse unknown, duplicate and empty scene names and a sample of zero.  The X11 helper must decode the
-`XImage` it is handed from that image's own bits per pixel, byte order and channel masks, and must
-allocate its output path rather than sharing a fixed one.
-
-Run by tools/parity.py (it globs tools/test_*_parity.py) and by tests/test_render_hud.py:
-
-    python3 tools/test_render_hud_parity.py
-"""
+"""Offline checks for the render-HUD driver and X11 capture: no game, no display, no GPU."""
+import shutil
 import struct
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,8 +45,67 @@ def comparison_problems(folder, size=(854, 480)):
     return problems
 
 
+def frame_problems(folder):
+    """A complete frame passes, while empty or truncated IDAT pairs are refused before comparison."""
+    folder = Path(folder)
+    width, height = render_hud_mega.SIZE
+    problems = []
+    good = folder / 'good.png'
+    write_png(good, width, height, picture(width, height))
+    if render_hud_mega.frame_problem(good) is not None:
+        problems.append(f'a complete frame was refused: {render_hud_mega.frame_problem(good)}')
+
+    def raw_png(path, idat):
+        def chunk(kind, body):
+            return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body) & 0xFFFFFFFF)
+        path.write_bytes(b'\x89PNG\r\n\x1a\n'
+                         + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+                         + (b'' if idat is None else chunk(b'IDAT', idat)) + chunk(b'IEND', b''))
+
+    empty_a, empty_b = folder / 'empty-a.png', folder / 'empty-b.png'
+    raw_png(empty_a, zlib.compress(b''))
+    raw_png(empty_b, zlib.compress(b''))
+    short = folder / 'short.png'
+    raw_png(short, zlib.compress(b'\0' * (width * 3 + 1) * (height - 1)))
+    missing = folder / 'missing-idat.png'
+    raw_png(missing, None)
+    for path in (empty_a, short, missing):
+        if render_hud_mega.frame_problem(path) is None:
+            problems.append(f'{path.name} passed frame validation')
+    result = render_hud_mega.compare_exact(empty_a, empty_b, folder / 'diff-empty.png')
+    if result['ok']:
+        problems.append('two empty frames compared as identical')
+    return problems
+
+
+def isolation_problems():
+    """Both entry points refuse the desktop display; only a local Xvfb-owned display is accepted."""
+    problems = []
+    for name in (':0', 'localhost:1', '77'):
+        try:
+            render_vanilla_capture.display_number(name)
+        except render_vanilla_capture.CaptureError:
+            continue
+        problems.append(f'display {name!r} was accepted')
+    if render_vanilla_capture.display_number(':78') != 78:
+        problems.append('display :78 did not parse to 78')
+    try:
+        render_vanilla_capture.PrivateDisplay(':0')
+    except render_vanilla_capture.CaptureError:
+        pass
+    else:
+        problems.append('the driver accepted --display :0')
+    try:
+        render_vanilla_capture.verify_private_display(':0')
+    except render_vanilla_capture.CaptureError:
+        pass
+    else:
+        problems.append('the helper verified display :0')
+    return problems
+
+
 def scene_problems():
-    """The scene set refuses unknown, duplicate and empty names, and a sample of zero or more than selected."""
+    """The scene set refuses unknown, duplicate and empty names, and defaults to every scene."""
     problems = []
     refused = {'unknown': ('nope', 1), 'duplicate': ('day_water,day_water', 2), 'empty': ('', 1),
                'sample zero': (None, 0), 'sample above the selection': ('day_water', 2)}
@@ -72,6 +122,12 @@ def scene_problems():
         problems.append(f'--sample 6 selected a scene twice: {sample}')
     if any(name not in render_hud_mega.SCENES for name in sample):
         problems.append(f'--sample 6 selected an unknown scene: {sample}')
+    default = render_hud_mega.resolve_scenes(None, None)
+    if default != list(render_hud_mega.SCENES):
+        problems.append(f'the default sample is not every scene: {default}')
+    for scene in ('night_lights', 'menu'):
+        if scene not in default:
+            problems.append(f'the default sample skips {scene}')
     return problems
 
 
@@ -110,8 +166,13 @@ def output_problems():
     with tempfile.TemporaryDirectory(prefix='hud-capture-') as folder:
         folder = Path(folder)
         allocated = render_vanilla_capture.output_path(None)
-        if allocated.name != 'capture.png' or not allocated.parent.name.startswith('sunrise-vanilla-capture-'):
-            problems.append(f'the allocated output is {allocated}')
+        try:
+            if allocated.name != 'capture.png' or not allocated.parent.name.startswith('sunrise-vanilla-capture-'):
+                problems.append(f'the allocated output is {allocated}')
+        finally:
+            shutil.rmtree(allocated.parent, ignore_errors=True)
+        if allocated.parent.exists():
+            problems.append(f'the allocated output folder {allocated.parent} was left behind')
         target = folder / 'target.png'
         target.write_bytes(b'')
         link = folder / 'link.png'
@@ -128,15 +189,15 @@ def output_problems():
 def problems(size=(854, 480)):
     """Everything this proof checks, as sentences; empty means it passed."""
     with tempfile.TemporaryDirectory(prefix='hud-parity-') as folder:
-        found = comparison_problems(folder, size)
-    return found + scene_problems() + decode_problems() + output_problems()
+        found = comparison_problems(folder, size) + frame_problems(folder)
+    return found + scene_problems() + decode_problems() + output_problems() + isolation_problems()
 
 
 def main():
     found = problems()
     for problem in found:
         print(problem)
-    print('render_hud: exact comparison, scene set and X11 decode checks passed' if not found
+    print('render_hud: comparison, frame, scene, display, decode and output checks passed' if not found
           else f'render_hud: {len(found)} problems')
     return 1 if found else 0
 
