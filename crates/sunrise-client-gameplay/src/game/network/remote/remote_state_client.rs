@@ -2,8 +2,20 @@ use super::*;
 
 impl Remote {
     pub(in crate::game) fn clock_time(&self, id: Option<i32>) -> i64 {
-        id.and_then(|id| self.clocks.get(&id))
-            .map_or(0, |c| c.total_ticks)
+        let Some(id) = id.filter(|&id| self.registries.name("minecraft:world_clock", id).is_some())
+        else {
+            return 0;
+        };
+        self.clocks
+            .borrow_mut()
+            .entry(id)
+            .or_insert(play::ClockState {
+                clock: id,
+                total_ticks: 0,
+                partial_tick: 0.0,
+                rate: 1.0,
+            })
+            .total_ticks
     }
     /// The profile of the player entity `id`: this window's own player, or
     /// another one by the UUID it was added with and its profile name.
@@ -18,8 +30,7 @@ impl Remote {
     pub(in crate::game) fn listed_player_count(&self) -> usize {
         self.listed.len()
     }
-    /// `ClientClockManager.getTotalTicks`: the synchronized clock's total, 0 for a clock the
-    /// registry has no holder for. A holder that exists but has not been updated yet is 0 too.
+    /// `ClientClockManager.getTotalTicks`: the clock's total, creating its zero instance on first read.
     pub(in crate::game) fn named_clock_time(&self, clock: &str) -> i64 {
         self.clock_time(self.registries.id("minecraft:world_clock", clock))
     }
@@ -70,9 +81,7 @@ impl Remote {
             .find(|(_, u)| **u == uuid)
             .map(|(id, _)| *id as u32)
     }
-    /// Resolve registry keys only when registries or the dimension change. `ClientClockManager`
-    /// holds one clock per synchronized `minecraft:world_clock`, each starting at zero ticks and
-    /// rate 1 until its state arrives, so a clock read before then is 0, not the level's time.
+    /// Resolve registry keys on registry or dimension changes; a clock instance appears on its first read or update.
     pub(in crate::game::client_side) fn resolve_clocks(&mut self) {
         self.overworld_clock = self
             .registries
@@ -82,14 +91,6 @@ impl Remote {
             .default_clock
             .as_deref()
             .and_then(|name| self.registries.id("minecraft:world_clock", name));
-        for id in 0..self.registries.len("minecraft:world_clock") as i32 {
-            self.clocks.entry(id).or_insert(play::ClockState {
-                clock: id,
-                total_ticks: 0,
-                partial_tick: 0.0,
-                rate: 1.0,
-            });
-        }
     }
     pub(in crate::game::client_side) fn set_tracked_position(
         &mut self,

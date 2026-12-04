@@ -28,10 +28,11 @@ impl ServerGame<'_> {
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
-        for (name, total, rate) in snap.others {
-            host.hub.set_clock_state(&name, total, rate);
+        for (name, total, partial, rate) in snap.others {
+            host.hub.set_clock_state(&name, total, partial, rate);
         }
         host.hub.overworld_day = snap.overworld_day;
+        host.hub.overworld_partial = snap.overworld_partial;
         host.hub.level_clock = snap.level_clock;
     }
     /// Commands the game issues itself (the server console, harnesses, the

@@ -1122,7 +1122,7 @@ impl crate::game::ClientGame<'_> {
             player_type: init.player_type,
             synced: vec![None; CREATIVE_SYNCED],
             decode_errors: 0,
-            clocks: HashMap::new(),
+            clocks: Default::default(),
             default_clock: None,
             overworld_clock: None,
             clock_game_time: 0,

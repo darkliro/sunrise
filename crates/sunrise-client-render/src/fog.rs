@@ -71,10 +71,7 @@ impl Default for FogState {
     }
 }
 impl FogState {
-    /// The flicker a frozen scene starts from: no walk behind it and the same stream ahead, so a
-    /// scene's lightmap does not depend on the ticks that ran before it (`render-clocks snap`).
-    /// The stream is fixed, not `RandomSource.create()`: its seeds step a process-wide counter,
-    /// so two runs that drew different numbers of randoms would still differ.
+    /// A frozen scene's flicker starts from nothing on a fixed stream (not `RandomSource.create()`), so its lightmap depends on no earlier tick.
     pub fn reset_flicker(&mut self) {
         self.block_light_flicker = 0.0;
         self.flicker_random = LegacyRandom::new(0);
@@ -901,8 +898,7 @@ mod tests {
             (0.1f32 + (0.5f32 - 0.1) * 1.0 * 0.2).to_bits()
         );
     }
-    /// A frozen scene's flicker starts from nothing and repeats the same walk, however many
-    /// ticks drew before it (`render-clocks snap`).
+    /// A frozen scene's flicker starts from nothing and repeats the same walk, however many ticks drew before it.
     #[test]
     fn a_reset_flicker_repeats_its_stream() {
         let mut walked = FogState::default();

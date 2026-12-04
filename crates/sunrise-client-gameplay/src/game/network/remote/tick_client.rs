@@ -83,13 +83,13 @@ impl crate::game::ClientGame<'_> {
     /// `ClientClockManager.tick`: the clock moves on by the game time that
     /// passed since its last tick, at its rate. A game time the server sets
     /// forward (its sync every second) moves the clock with it.
-    pub(in crate::game::client_side) fn remote_clock_tick(&mut self) {
+    pub(in crate::game) fn remote_clock_tick(&mut self) {
         let Some(r) = self.client.remote.as_mut() else {
             return;
         };
         let delta = self.common.world.game_time - r.clock_game_time;
         r.clock_game_time = self.common.world.game_time;
-        for clock in r.clocks.values_mut() {
+        for clock in r.clocks.get_mut().values_mut() {
             let _ = client_level_tick::advance_clock(clock, delta);
         }
         self.common.world.day_time = r.clock_time(r.default_clock);

@@ -563,8 +563,9 @@ pub struct Remote {
     /// slot updates (`creative_sync_stacks`).
     pub synced: Vec<Option<ItemStack>>,
     pub(in crate::game) decode_errors: u32,
-    /// Connection-owned `ClientClockManager` state, retained across dimensions.
-    pub(in crate::game) clocks: HashMap<i32, play::ClockState>,
+    /// Connection-owned `ClientClockManager` state, retained across dimensions; a clock exists
+    /// from its first read or update.
+    pub(in crate::game) clocks: std::cell::RefCell<HashMap<i32, play::ClockState>>,
     pub(in crate::game) default_clock: Option<i32>,
     pub(in crate::game) overworld_clock: Option<i32>,
     pub(in crate::game) clock_game_time: i64,

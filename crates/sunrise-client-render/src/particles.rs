@@ -1099,6 +1099,31 @@ fn below_half_pixel(radius: f64, distance_squared: f64, pixel_focal_length: f32)
         && projected_limit * projected_limit < distance_squared
 }
 
+/// The live and queued particles `ParticleEngine::take_live` takes out, in draw order.
+#[derive(Default)]
+pub struct LiveParticles {
+    particles: Vec<Particle>,
+    groups: Vec<Vec<Particle>>,
+    pending: Vec<PendingParticle>,
+    starters: Vec<Starter>,
+    elder_guardians: Vec<i32>,
+    emitters: Vec<TrackingEmitter>,
+}
+
+impl LiveParticles {
+    /// Keep `later`, made during the capture, after the state already saved.
+    pub fn absorb(&mut self, mut later: Self) {
+        self.particles.append(&mut later.particles);
+        for (saved, later) in self.groups.iter_mut().zip(later.groups) {
+            saved.extend(later);
+        }
+        self.pending.append(&mut later.pending);
+        self.starters.append(&mut later.starters);
+        self.elder_guardians.append(&mut later.elder_guardians);
+        self.emitters.append(&mut later.emitters);
+    }
+}
+
 impl ParticleEngine {
     /// Build the particle tables without loading any presentation resources.
     pub fn without_sprites() -> Self {
@@ -1439,6 +1464,41 @@ impl ParticleEngine {
     /// apparitions (`ELDER_GUARDIANS`). Queued particles and tracking emitters are not counted.
     pub fn group_count(&self) -> usize {
         self.len() + self.starters.len() + self.elder_guardians.len()
+    }
+    /// Take the live particles out for a capture; `restore_live` puts them back.
+    pub fn take_live(&mut self) -> LiveParticles {
+        // The packs' GPU records quote the CPU particles, so they go with them.
+        self.polytone_gpu.clear();
+        LiveParticles {
+            particles: std::mem::take(&mut self.particles),
+            groups: self
+                .groups
+                .iter_mut()
+                .map(|group| std::mem::take(&mut group.particles))
+                .collect(),
+            pending: std::mem::take(&mut self.pending),
+            starters: std::mem::take(&mut self.starters),
+            elder_guardians: std::mem::take(&mut self.elder_guardians),
+            emitters: std::mem::take(&mut self.emitters),
+        }
+    }
+    /// Put the particles `take_live` took back in front of any that appeared since.
+    pub fn restore_live(&mut self, mut live: LiveParticles) {
+        live.particles.append(&mut self.particles);
+        self.particles = live.particles;
+        for (group, saved) in self.groups.iter_mut().zip(live.groups) {
+            let mut particles = saved;
+            particles.append(&mut group.particles);
+            group.particles = particles;
+        }
+        live.pending.append(&mut self.pending);
+        self.pending = live.pending;
+        live.starters.append(&mut self.starters);
+        self.starters = live.starters;
+        live.elder_guardians.append(&mut self.elder_guardians);
+        self.elder_guardians = live.elder_guardians;
+        live.emitters.append(&mut self.emitters);
+        self.emitters = live.emitters;
     }
     /// `ParticleEngine.clearParticles`, for the groups this engine holds: the live
     /// particles, firework starters, elder guardians, queued particles and tracking emitters,
@@ -5161,6 +5221,18 @@ mod tick_bench;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A capture takes the queued particles out and puts them back, ahead of any made since.
+    #[test]
+    fn a_capture_restores_the_particles_it_took() {
+        let mut engine = ParticleEngine::without_sprites();
+        engine.push(Particle::blank(ParticleType::Vibration, [0.0; 3]));
+        let saved = engine.take_live();
+        assert!(engine.pending.is_empty());
+        engine.push(Particle::blank(ParticleType::Vibration, [1.0; 3]));
+        engine.restore_live(saved);
+        assert_eq!(engine.pending.len(), 2);
+    }
 
     fn with_empty_particle_level(test: impl FnOnce(&ParticleLevel<'_>)) {
         use {

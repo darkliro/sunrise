@@ -1,12 +1,22 @@
-//! Vanilla 26.3 hands a client its world clocks at the boundary: `WORLD_CLOCK` syncs during
-//! configuration, `PlayerList.sendLevelInfo` sends `ServerClockManager.createFullSyncPacket`
-//! before the chunks, and `ClientboundSetTimePacket` updates `ClientClockManager`. A clock whose
-//! holder exists but whose state never arrived reads 0, never the level's day time.
-use crate::game::native_entity_refs::tests::with_client_game;
+//! Vanilla 26.3 syncs world clocks at the boundary (configuration, `sendLevelInfo`'s full sync, `ClientboundSetTimePacket`); a clock whose state never arrived reads 0, never the level's day time.
 use std::sync::Arc;
 use sunrise_gameplay_common::game::side_ops::world::WorldSideGameExt as _;
 use sunrise_protocol::connection::Pipe;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
+
+/// A client game booted from the exact prepared inputs the boundary reads.
+fn with_sync_game(test: impl FnOnce(&mut crate::game::ClientGame<'_>)) {
+    let root = crate::prepared_test_root::prepared_root(&[
+        sunrise_core::prepared_test_support::STREAMING_INPUTS,
+        sunrise_core::prepared_test_support::SERVER_INPUTS,
+        &["entity-models.json", "gameplay-facts.json"],
+    ]);
+    crate::game::native_entity_refs::tests::with_game_role_client(
+        root,
+        sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
+        test,
+    );
+}
 
 fn state(clock: i32, total_ticks: i64) -> play::ClockState {
     play::ClockState {
@@ -67,14 +77,13 @@ fn joined_to_the_end(game: &mut crate::game::ClientGame<'_>) {
     .unwrap();
 }
 
-/// A holder that has not been updated yet reads 0, not the level time another clock left, even
-/// when it is the clock the level's own day time follows.
+/// A holder that has not been updated yet reads 0, not the level time another clock left, even as the level's own clock.
 #[test]
+#[ignore = "daily"]
 fn an_unsynced_clock_reads_zero_not_the_levels_day_time() {
-    with_client_game(|game| {
+    with_sync_game(|game| {
         joined_to_the_end(game);
-        // The server's active clock is a pack's, whose state never reached this client, and the
-        // day time another level left is 18 000.
+        // The server's active clock is a pack's, whose state never reached this client.
         game.common.ui.active_clock = "demo:moon".into();
         game.common.world.day_time = 18_000;
         game.common.world.end_clock = 12_345;
@@ -90,11 +99,33 @@ fn an_unsynced_clock_reads_zero_not_the_levels_day_time() {
     });
 }
 
-/// The join's full sync gives every clock its own total, and a later `time set` on any one of
-/// them moves only that clock.
+/// A holder the update omits has no instance yet: its first lookup, long after it, still reads 0.
 #[test]
+#[ignore = "daily"]
+fn a_clock_omitted_from_an_update_reads_zero_on_first_lookup() {
+    with_sync_game(|game| {
+        joined_to_the_end(game);
+        game.handle_packet(C::SetTime(play::SetTime {
+            game_time: 100,
+            clocks: vec![state(0, 18_000), state(1, 6_000)],
+        }))
+        .unwrap();
+        // The clocks that exist advance with the client's game time; `demo:moon` was never read or updated.
+        game.common.world.game_time += 400;
+        game.remote_clock_tick();
+        assert_eq!(
+            game.side_remote_named_clock_time("minecraft:the_end"),
+            Some(6_400)
+        );
+        assert_eq!(game.side_remote_named_clock_time("demo:moon"), Some(0));
+    });
+}
+
+/// The join's full sync gives every clock its own total; a later `time set` moves only that clock.
+#[test]
+#[ignore = "daily"]
 fn the_full_sync_delivers_each_clock_and_a_change_moves_only_it() {
-    with_client_game(|game| {
+    with_sync_game(|game| {
         joined_to_the_end(game);
         game.handle_packet(C::SetTime(play::SetTime {
             game_time: 100,

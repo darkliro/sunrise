@@ -300,8 +300,7 @@ pub struct StepState {
     pub remaining: i32,
 }
 
-/// The animation time `FixedStep::animation_state` reads and `restore_animation_state` puts back
-/// (`render-clocks snap`).
+/// The animation time `FixedStep::animation_state` reads and `restore_animation_state` puts back.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnimationState {
     phase: f64,
@@ -480,8 +479,7 @@ impl FixedStep {
         self.animation_offset = state.offset;
         self.animation_level_ticks = state.level_ticks;
     }
-    /// Start a frozen capture's animation time at zero: a scene drawn after others must not draw
-    /// their phase, which `update_animation_phase(0)` alone keeps while frozen.
+    /// Start a frozen capture's animation time at zero, since `update_animation_phase(0)` keeps the phase while frozen.
     pub fn reset_animation_phase(&mut self) {
         self.animation_phase = 0.0;
         self.animation_offset = None;

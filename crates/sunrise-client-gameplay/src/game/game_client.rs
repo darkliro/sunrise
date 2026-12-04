@@ -2169,6 +2169,8 @@ impl crate::game::ClientGame<'_> {
                     if let Some(result) = &finished
                         && let Some(reply) = self.client.pending_screenshot.0.take()
                     {
+                        // The screenshot the control command asked for is the capture's end.
+                        self.restore_render_clock_snap();
                         let _ = reply.send(
                             match result {
                                 Ok([w, h]) => {

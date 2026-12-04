@@ -1094,9 +1094,7 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    /// The ticks the frame shows (animated textures, the HUD, a shader pack's clock): the
-    /// client's, or under `SUNRISE_STILL` (`FixedStep::still`) the world's game time, which
-    /// moves only while the world runs; `render-clocks snap` pins it.
+    /// The ticks the frame shows: the client's, or under `SUNRISE_STILL` the world's game time, which `render-clocks snap` pins.
     pub(in crate::game) fn visual_ticks(&self) -> u64 {
         if let Some(pinned) = self.client.frame_clock_pin {
             return pinned;

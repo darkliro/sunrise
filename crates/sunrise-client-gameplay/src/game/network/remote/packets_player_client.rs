@@ -194,7 +194,7 @@ impl crate::game::ClientGame<'_> {
             r.clear_attachments();
             r.viewed.clear();
             // A new ClientPacketListener owns a fresh clock manager.
-            r.clocks.clear();
+            r.clocks.get_mut().clear();
             r.clock_game_time = 0;
             self.common.world.game_time = 0;
         }

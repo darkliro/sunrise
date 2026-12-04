@@ -312,27 +312,12 @@ impl Hub {
         }
         // What this level's players were told stays with it.
         let leaving = LevelSync {
-            last_clock: self.last_clock,
-            last_rate: self.last_rate,
-            last_level_clock: self.last_level_clock,
             weather: self.weather,
-            clocks: std::mem::take(&mut self.last_clocks),
         };
         let entering = self.level_sync.remove(dimension).unwrap_or_default();
         self.level_sync
             .insert(std::mem::take(&mut self.config.dimension), leaving);
-        (
-            self.last_clock,
-            self.last_rate,
-            self.last_level_clock,
-            self.weather,
-        ) = (
-            entering.last_clock,
-            entering.last_rate,
-            entering.last_level_clock,
-            entering.weather,
-        );
-        self.last_clocks = entering.clocks;
+        self.weather = entering.weather;
         self.config.dimension = dimension.to_owned();
         self.dimension_type = self
             .sync

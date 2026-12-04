@@ -4,9 +4,12 @@ use sunrise_gameplay_common::world_clock::WorldClock;
 
 /// What the LAN hub's time packets carry, read from the clocks without touching the hub.
 pub struct HubClockSnapshot {
-    pub others: Vec<(String, i64, f32)>,
+    /// Each other clock's name, total, partial tick and guest rate.
+    pub others: Vec<(String, i64, f32, f32)>,
     pub overworld_day: Option<i64>,
-    pub level_clock: Option<(String, f32)>,
+    pub overworld_partial: f32,
+    /// The level clock's name, partial tick and guest rate.
+    pub level_clock: Option<(String, f32, f32)>,
 }
 
 impl crate::game::CommonGame<'_> {

@@ -52,6 +52,16 @@ pub(in crate::game) struct ToastSnapshot {
     drawn: Vec<[f32; 4]>,
 }
 
+impl ToastSnapshot {
+    /// Keep `later`, posted during the capture, after the toasts already saved.
+    pub(in crate::game) fn absorb(&mut self, mut later: Self) {
+        self.queued.append(&mut later.queued);
+        self.visible.append(&mut later.visible);
+        self.drawn.append(&mut later.drawn);
+        self.pending_mod.append(&mut later.pending_mod);
+    }
+}
+
 impl ToastManager {
     /// Take every toast out of the manager for a capture, keeping them for `restore`.
     pub(in crate::game) fn take(&mut self) -> ToastSnapshot {

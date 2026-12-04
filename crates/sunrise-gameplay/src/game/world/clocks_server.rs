@@ -61,11 +61,14 @@ impl crate::game::ServerGame<'_> {
                 0.0
             }
         };
-        let rate = guest_rate(self.common.command_clock_state(&active));
+        let active_state = *self.common.command_clock_state(&active);
+        let rate = guest_rate(&active_state);
+        let overworld_partial = self.common.ui.clock.partial;
         let end_total = self.common.command_clock_time("minecraft:the_end");
-        let others: Vec<(String, i64, f32)> = std::iter::once((
+        let others: Vec<(String, i64, f32, f32)> = std::iter::once((
             "minecraft:the_end".to_owned(),
             end_total,
+            self.common.ui.end_clock.partial,
             guest_rate(&self.common.ui.end_clock),
         ))
         .chain(
@@ -73,18 +76,21 @@ impl crate::game::ServerGame<'_> {
                 .ui
                 .command_clocks
                 .iter()
-                .map(|(name, (total, state))| (name.clone(), *total, guest_rate(state))),
+                .map(|(name, (total, state))| {
+                    (name.clone(), *total, state.partial, guest_rate(state))
+                }),
         )
-        .filter(|(name, _, _)| name.as_str() != active && name.as_str() != OVERWORLD_CLOCK)
+        .filter(|(name, _, _, _)| name.as_str() != active && name.as_str() != OVERWORLD_CLOCK)
         .collect();
         let (overworld_day, level_clock) = if active == OVERWORLD_CLOCK {
             (None, None)
         } else {
-            (Some(overworld), Some((active, rate)))
+            (Some(overworld), Some((active, active_state.partial, rate)))
         };
         HubClockSnapshot {
             others,
             overworld_day,
+            overworld_partial,
             level_clock,
         }
     }

@@ -220,7 +220,7 @@ impl crate::game::ClientGame<'_> {
                     .name("minecraft:world_clock", clock.clock)
                     .is_some()
                 {
-                    r.clocks.insert(clock.clock, clock);
+                    r.clocks.borrow_mut().insert(clock.clock, clock);
                 }
             }
             self.common.world.day_time = r.clock_time(r.default_clock);

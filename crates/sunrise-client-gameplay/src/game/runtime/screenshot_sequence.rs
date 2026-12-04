@@ -225,8 +225,10 @@ impl crate::game::ClientGame<'_> {
         )
     }
 
-    /// Ends the running sequence, if any, and sends its reply.
+    /// Ends the running sequence, if any, and sends its reply; the capture's snap ends with it.
     pub(in crate::game::client_side) fn end_screenshot_sequence(&mut self, outcome: Result<Value>) {
+        // The capture ends whether a frame finished, the camera changed, or cancel arrived.
+        self.restore_render_clock_snap();
         let Some(sequence) = self.client.screenshot_sequence.0.take() else {
             return;
         };
