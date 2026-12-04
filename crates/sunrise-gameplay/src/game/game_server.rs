@@ -1652,6 +1652,7 @@ impl crate::game::ServerGame<'_> {
                 && let Some((clock, target)) = self.sleep_finished_move()
             {
                 self.common.set_command_clock_time(&clock, target);
+                self.publish_clock(&clock);
             }
             // Level.isRaining: the rain level is above 0.2.
             if self

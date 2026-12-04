@@ -301,7 +301,7 @@ impl Hub {
         };
         let spawn = self.spawn_info(i, 0, ctx.sea_level);
         let mut runs = Runs::new(level);
-        runs.push(&self.time_packet(ctx.world, ctx.clock_rate).encode());
+        runs.push(&self.time_packet(ctx.world).encode());
         let state = weather::state(ctx.world, dimension);
         weather::send_updates(None, state, |packet| {
             runs.push(&packet.encode());
@@ -430,7 +430,7 @@ impl Hub {
         let state = weather::state(world, &dimension);
         let clocks = (self.guests[i].viewed.view(&dimension))
             .filter(|view| view.clock.changed(&clock))
-            .map(|_| self.time_packet(world, clock_rate).encode());
+            .map(|_| self.time_packet(world).encode());
         self.guests.update(i, |g| {
             let Some(view) = g.viewed.views.get_mut(&dimension) else {
                 return;

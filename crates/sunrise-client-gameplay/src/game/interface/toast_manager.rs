@@ -44,47 +44,7 @@ pub struct ToastManager {
     pub(in crate::game) drawn: Vec<[f32; 4]>,
 }
 
-/// The toasts `render-clocks snap` took out, put back when the capture ends.
-pub(in crate::game) struct ToastSnapshot {
-    pending_mod: Vec<mod_toasts::Pending>,
-    queued: VecDeque<Toast>,
-    visible: Vec<VisibleToast>,
-    drawn: Vec<[f32; 4]>,
-}
-
-impl ToastSnapshot {
-    /// Keep `later`, posted during the capture, after the toasts already saved.
-    pub(in crate::game) fn absorb(&mut self, mut later: Self) {
-        self.queued.append(&mut later.queued);
-        self.visible.append(&mut later.visible);
-        self.drawn.append(&mut later.drawn);
-        self.pending_mod.append(&mut later.pending_mod);
-    }
-}
-
 impl ToastManager {
-    /// Take every toast out of the manager for a capture, keeping them for `restore`.
-    pub(in crate::game) fn take(&mut self) -> ToastSnapshot {
-        ToastSnapshot {
-            pending_mod: std::mem::take(self.pending_mod.get_mut()),
-            queued: std::mem::take(&mut self.queued),
-            visible: std::mem::take(&mut self.visible),
-            drawn: std::mem::take(&mut self.drawn),
-        }
-    }
-
-    /// Put the toasts a snapshot took back in front of anything posted since.
-    pub(in crate::game) fn restore(&mut self, mut snapshot: ToastSnapshot) {
-        snapshot.queued.append(&mut self.queued);
-        self.queued = snapshot.queued;
-        snapshot.visible.append(&mut self.visible);
-        self.visible = snapshot.visible;
-        snapshot.drawn.append(&mut self.drawn);
-        self.drawn = snapshot.drawn;
-        snapshot.pending_mod.append(self.pending_mod.get_mut());
-        self.pending_mod = RefCell::new(snapshot.pending_mod);
-    }
-
     /// Mod `id` holds new toasts back, or lets them go. False, changing nothing, with no mod.
     pub(in crate::game) fn hold(&self, id: Option<&'static str>, held: bool) -> bool {
         let Some(id) = id else {

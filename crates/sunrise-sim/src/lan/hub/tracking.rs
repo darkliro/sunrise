@@ -503,107 +503,12 @@ impl Hub {
                 clocks: Vec::new(),
             }));
         }
-        self.send_clock_updates(world, ctx.clock_rate);
         self.sync_ticking(ctx.tick_rate, ctx.tick_frozen, ctx.tick_steps);
         let state = weather::state(world, &self.config.dimension);
         weather::send_updates(Some(self.weather), state, |packet| {
             self.broadcast_level(packet);
         });
         self.weather = state;
-    }
-
-    /// `modifyClock`: the clocks a command changed since the last pass, sent at once.
-    pub(in crate::lan) fn send_clock_updates(&mut self, world: &World, rate: f32) {
-        let clocks = self.pending_clock_updates(world, rate);
-        if !clocks.is_empty() {
-            // ServerClockManager.modifyClock's `broadcastAll`: clocks are global, not per level.
-            self.broadcast_watching(&C::SetTime(play::SetTime {
-                game_time: world.game_time,
-                clocks,
-            }));
-        }
-    }
-
-    /// The clocks a command changed since the last pass: a mutation departs from the tick the level ran; the first pass only records what the join told.
-    pub(in crate::lan) fn pending_clock_updates(
-        &mut self,
-        world: &World,
-        rate: f32,
-    ) -> Vec<play::ClockState> {
-        let mut clocks = Vec::new();
-        let overworld = self
-            .sync
-            .id("minecraft:world_clock", "minecraft:overworld")
-            .unwrap_or(0);
-        let first = self.clock_game_time.is_none();
-        let ticks = self
-            .clock_game_time
-            .map_or(0, |last| world.game_time.saturating_sub(last));
-        let changed = |last: Option<ClockWire>, state: ClockWire| match last {
-            Some(last) => last.advanced(ticks) != Some(state),
-            None => !first,
-        };
-        let overworld_state = ClockWire {
-            total: self.overworld_day.unwrap_or(world.day_time),
-            partial: self.overworld_partial,
-            rate,
-        };
-        if changed(self.last_clock, overworld_state) {
-            clocks.push(overworld_state.state(overworld));
-        }
-        self.last_clock = Some(overworld_state);
-        let level_clock = match self.level_clock.clone() {
-            Some((name, partial, level_rate)) => {
-                let state = ClockWire {
-                    total: world.day_time,
-                    partial,
-                    rate: level_rate,
-                };
-                let id = self.sync.id("minecraft:world_clock", &name);
-                let same = self
-                    .last_level_clock
-                    .as_ref()
-                    .is_some_and(|(last, _)| *last == name);
-                let last = self.last_level_clock.as_ref().map(|(_, s)| *s);
-                if (!first && !same || changed(last, state))
-                    && let Some(clock) = id
-                {
-                    clocks.push(state.state(clock));
-                }
-                self.last_level_clock = Some((name, state));
-                id
-            }
-            None => {
-                self.last_level_clock = None;
-                None
-            }
-        };
-        if first {
-            // The full sync told every registered clock; an omitted one went out as zero.
-            for &id in &self.clock_ids {
-                if id == overworld || Some(id) == level_clock {
-                    continue;
-                }
-                let state = self.clock_states.get(&id).copied().unwrap_or(ClockWire {
-                    total: 0,
-                    partial: 0.0,
-                    rate: 0.0,
-                });
-                self.last_clocks.insert(id, state);
-            }
-        } else {
-            for (&id, &state) in &self.clock_states {
-                if id == overworld || Some(id) == level_clock {
-                    continue;
-                }
-                if changed(self.last_clocks.get(&id).copied(), state) {
-                    clocks.push(state.state(id));
-                }
-            }
-            self.last_clocks.clone_from(&self.clock_states);
-        }
-        self.clock_game_time = Some(world.game_time);
-        clocks
     }
 
     // ---- chunks --------------------------------------------------------

@@ -935,6 +935,7 @@ impl crate::game::ServerGame<'_> {
                 if !cancel {
                     self.common.set_command_clock_time(&clock, t);
                     self.common.command_clock_state(&clock).partial = 0.0;
+                    self.publish_clock(&clock);
                 }
                 self.feedback(Text::tr("commands.time.set.absolute", &[&clock, &t]));
                 Ok(t as i32)
@@ -966,6 +967,7 @@ impl crate::game::ServerGame<'_> {
                 if !cancel {
                     self.common.set_command_clock_time(&clock, target);
                     self.common.command_clock_state(&clock).partial = 0.0;
+                    self.publish_clock(&clock);
                 }
                 self.feedback(Text::tr(
                     "commands.time.set.time_marker",
@@ -980,6 +982,7 @@ impl crate::game::ServerGame<'_> {
                 self.native_time_skip(self.common.dim.id(), total, target, "command", &mut cancel);
                 if !cancel {
                     self.common.set_command_clock_time(&clock, target);
+                    self.publish_clock(&clock);
                 }
                 let now = self.common.command_clock_time(&clock);
                 self.feedback(Text::tr("commands.time.set.absolute", &[&clock, &now]));
@@ -998,6 +1001,7 @@ impl crate::game::ServerGame<'_> {
                     ));
                 }
                 self.common.command_clock_state(&clock).paused = pause;
+                self.publish_clock(&clock);
                 self.feedback(Text::tr(
                     if pause {
                         "commands.time.pause"
@@ -1020,6 +1024,7 @@ impl crate::game::ServerGame<'_> {
                     ));
                 }
                 self.common.command_clock_state(&clock).rate = rate;
+                self.publish_clock(&clock);
                 self.feedback(Text::tr(
                     "commands.time.rate",
                     &[&clock, &float_to_string(rate)],

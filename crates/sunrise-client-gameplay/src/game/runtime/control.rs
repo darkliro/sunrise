@@ -55,7 +55,7 @@ pub(in crate::game) const HELP: &[&str] = &[
     "hurtlog                        the hurts taken and melee attacks made since the last call, per player (host and guests)",
     "fill X1 Y1 Z1 X2 Y2 Z2 BLOCK   set a box of loaded blocks",
     "resume                         leave the pause menu",
-    "render-clocks [snap]           the clocks a frozen scene's frame draws with; snap pins them to the level's time",
+    "render-clocks                  the clocks a frozen scene's frame draws with",
     "screenshot PATH                write the next frame as PNG",
     "screenshot-sequence FRAMES STEP_MS PATH|cancel  a shader pack's first frames on a set clock (SUNRISE_STILL), the last as PNG",
     "chat TEXT                      send a chat line or /command as if typed",
@@ -1171,6 +1171,7 @@ impl crate::game::ClientGame<'_> {
                     background: false,
                 });
                 self.client.pending_screenshot.0 = Some(reply.clone());
+                self.begin_still_capture();
                 Ok(None)
             }
             "chat" => {

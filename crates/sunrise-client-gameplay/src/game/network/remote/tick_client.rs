@@ -92,6 +92,7 @@ impl crate::game::ClientGame<'_> {
         for clock in r.clocks.get_mut().values_mut() {
             let _ = client_level_tick::advance_clock(clock, delta);
         }
+        r.refresh_clock_totals();
         self.common.world.day_time = r.clock_time(r.default_clock);
     }
     /// `ClientPacketListener.tick`'s `LevelLoadTracker.tickClientLoad`: the

@@ -1,4 +1,5 @@
 use crate::game::chat_common::end_clock_tests::game;
+use sunrise_gameplay_common::game::Dim;
 use sunrise_gameplay_common::game::GameGameExt1;
 use sunrise_sim::save::Level;
 
@@ -79,4 +80,112 @@ fn time_moves_the_clock_the_end_runs_on() {
     game.advance_clock();
     assert_eq!(game.world.end_clock, 401);
     let _ = std::fs::remove_dir_all(&world);
+}
+
+/// The real command boundary -> hub -> guest packet path: paused +1, a set resets the fraction,
+/// and ordinary ticks in two dimensions publish nothing.
+#[test]
+#[ignore = "daily"]
+fn clock_commands_reach_guests_and_idle_ticks_send_no_clock() {
+    use std::sync::{Arc, atomic::AtomicI32};
+    use sunrise_gameplay::game::native_guest_turn_tests::with_guests_at;
+    use sunrise_protocol::packets::configuration::ClientInformation;
+    use sunrise_sim::lan::{Joined, PlayerSender, guest::Guest};
+
+    fn guest_with_packets(
+        server: &mut sunrise_gameplay::game::ServerGame<'_>,
+        conn: u32,
+        dimension: &str,
+    ) -> std::sync::mpsc::Receiver<sunrise_sim::lan::Out> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut guest = Guest::new(
+            Joined {
+                conn,
+                uuid: u128::from(conn),
+                name: format!("clock{conn}"),
+                properties: Vec::new(),
+                info: ClientInformation::new(8),
+                brand: "vanilla".into(),
+                sender: PlayerSender::new(tx, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+                latency: Arc::new(AtomicI32::new(0)),
+                address: "127.0.0.1:25565".parse().unwrap(),
+                expected: false,
+            },
+            conn as i32,
+            [3.0, 64.0, 5.0],
+            8,
+        );
+        guest.placed = true;
+        guest.loaded = true;
+        guest.dimension = dimension.into();
+        server.server.lan.as_mut().unwrap().hub.guests.push(guest);
+        rx
+    }
+
+    fn clock_packets(
+        rx: &std::sync::mpsc::Receiver<sunrise_sim::lan::Out>,
+    ) -> Vec<Vec<(i32, i64, f32, f32)>> {
+        use sunrise_protocol::packets::play::Clientbound as C;
+        let mut packets = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            let sunrise_sim::lan::Out::Packet(body) = out else {
+                continue;
+            };
+            let mut reader = sunrise_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let C::SetTime(packet) = C::decode(id, reader.rest()).unwrap()
+                && !packet.clocks.is_empty()
+            {
+                packets.push(
+                    packet
+                        .clocks
+                        .iter()
+                        .map(|c| (c.clock, c.total_ticks, c.partial_tick, c.rate))
+                        .collect(),
+                );
+            }
+        }
+        packets
+    }
+
+    with_guests_at(crate::prepared_test_root::prepared_root(&[]), |server| {
+        let overworld = guest_with_packets(server, 20, "minecraft:overworld");
+        let end = guest_with_packets(server, 21, "minecraft:the_end");
+        server.dim = Dim::End;
+        let end_id = server
+            .server
+            .lan
+            .as_ref()
+            .unwrap()
+            .hub
+            .sync
+            .id("minecraft:world_clock", "minecraft:the_end")
+            .expect("the End's clock");
+        server.world.end_clock = 0;
+        server.common.ui.end_clock = Default::default();
+        assert!(server.as_console(|server| server.run_command("time pause")));
+        let paused = vec![vec![(end_id, 0, 0.0, 0.0)]];
+        assert_eq!(clock_packets(&overworld), paused, "a paused baseline");
+        assert_eq!(clock_packets(&end), paused, "a guest in the End");
+        assert!(server.as_console(|server| server.run_command("time add 1")));
+        let stepped = vec![vec![(end_id, 1, 0.0, 0.0)]];
+        assert_eq!(clock_packets(&overworld), stepped);
+        assert_eq!(clock_packets(&end), stepped);
+        assert!(server.as_console(|server| server.run_command("time resume")));
+        assert_eq!(clock_packets(&overworld), vec![vec![(end_id, 1, 0.0, 1.0)]]);
+        assert_eq!(clock_packets(&end), vec![vec![(end_id, 1, 0.0, 1.0)]]);
+        // `setTotalTicks` restarts the fraction of a tick.
+        server.common.ui.end_clock.partial = 0.5;
+        assert!(server.as_console(|server| server.run_command("time set 6500")));
+        let set = vec![vec![(end_id, 6_500, 0.0, 1.0)]];
+        assert_eq!(clock_packets(&overworld), set);
+        assert_eq!(clock_packets(&end), set);
+
+        // Ordinary ticks with players in both dimensions send no clock at all.
+        for _ in 0..5 {
+            server.advance_clock();
+        }
+        assert!(clock_packets(&overworld).is_empty());
+        assert!(clock_packets(&end).is_empty());
+    });
 }

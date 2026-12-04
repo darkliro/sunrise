@@ -1,13 +1,12 @@
 # Daily rows for #7989: world-clock delivery and the still capture's clock snap.
-sunrise-client-gameplay game::client_side::render_clocks::tests::a_capture_returns_the_effects_it_hid lib daily resources
-sunrise-client-gameplay game::client_side::render_clocks::tests::a_completed_capture_ends_the_pin lib daily resources
-sunrise-client-gameplay game::client_side::render_clocks::tests::a_disconnect_restores_the_snap lib daily resources
-sunrise-client-gameplay game::client_side::render_clocks::tests::a_second_snap_keeps_the_first_snapshot lib daily resources
-sunrise-client-gameplay game::client_side::render_clocks::tests::a_snap_is_refused_outside_a_still_capture lib daily resources
-sunrise-client-gameplay game::client_side::render_clocks::tests::a_snap_pins_the_frame_clock_to_the_levels_day_time lib daily resources
-sunrise-client-gameplay game::client_side::render_clocks::tests::a_snap_runs_with_a_hud_screen_open lib daily resources
-sunrise-client-gameplay game::client_side::render_clocks::tests::leaving_the_capture_restores_what_the_snap_changed lib daily resources
+sunrise-client-gameplay game::client_side::render_clocks::tests::a_bare_snap_arms_nothing lib daily resources
+sunrise-client-gameplay game::client_side::render_clocks::tests::a_capture_leaves_live_particles_and_music_alone lib daily resources
+sunrise-client-gameplay game::client_side::render_clocks::tests::a_disconnect_restores_the_pin lib daily resources
+sunrise-client-gameplay game::client_side::render_clocks::tests::a_pin_sets_the_frame_clock_to_the_levels_day_time lib daily resources
+sunrise-client-gameplay game::client_side::render_clocks::tests::a_refused_or_unparseable_capture_arms_nothing lib daily resources
+sunrise-client-gameplay game::client_side::render_clocks::tests::a_second_pin_keeps_the_first_snapshot lib daily resources
 sunrise-client-gameplay game::client_side::render_clocks::tests::the_report_alone_leaves_the_clock_alone lib daily resources
 sunrise-client-gameplay game::remote::clock_sync_tests::a_clock_omitted_from_an_update_reads_zero_on_first_lookup lib daily resources
 sunrise-client-gameplay game::remote::clock_sync_tests::an_unsynced_clock_reads_zero_not_the_levels_day_time lib daily resources
 sunrise-client-gameplay game::remote::clock_sync_tests::the_full_sync_delivers_each_clock_and_a_change_moves_only_it lib daily resources
+sunrise-client cut_layout::game::server_side::chat_server::end_clock_tests::clock_commands_reach_guests_and_idle_ticks_send_no_clock lib daily resources

@@ -132,6 +132,7 @@ impl crate::game::ServerGame<'_> {
         }
         self.common.set_command_clock_time(&clock, time);
         self.common.command_clock_state(&clock).partial = 0.0;
+        self.publish_clock(&clock);
         true
     }
     /// `DimensionType.defaultClock` of a level the server has open, as a handle.
@@ -157,7 +158,7 @@ impl crate::game::ServerGame<'_> {
         };
         self.common.set_command_clock_time(&name, ticks);
         self.common.command_clock_state(&name).partial = 0.0;
-        self.sync_hub_clocks();
+        self.publish_clock(&name);
         true
     }
     /// `ServerClockManager.setRate`.
@@ -173,7 +174,7 @@ impl crate::game::ServerGame<'_> {
             return false;
         };
         self.common.command_clock_state(&name).rate = rate;
-        self.sync_hub_clocks();
+        self.publish_clock(&name);
         true
     }
     /// `ServerClockManager.setPaused`.
@@ -186,7 +187,7 @@ impl crate::game::ServerGame<'_> {
             return false;
         };
         self.common.command_clock_state(&name).paused = paused;
-        self.sync_hub_clocks();
+        self.publish_clock(&name);
         true
     }
     /// Visit the server's available game rules once the named level resolves.
@@ -248,7 +249,5 @@ impl crate::game::ServerGame<'_> {
 }
 
 use sunrise_gameplay_common::game::tables::WorldTablesExt as _;
-
-use sunrise_gameplay_common::game::clocks::ClocksGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1 as _;

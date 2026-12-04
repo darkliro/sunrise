@@ -201,6 +201,8 @@ impl crate::game::ClientGame<'_> {
             camera: None,
             pack: sequence_pack(kind, &picked, running),
         });
+        // The capture owns the pin from its acceptance until its reply.
+        self.begin_still_capture();
         Ok(None)
     }
 
@@ -225,7 +227,7 @@ impl crate::game::ClientGame<'_> {
         )
     }
 
-    /// Ends the running sequence, if any, and sends its reply; the capture's snap ends with it.
+    /// Ends the running sequence, if any, and sends its reply; the capture's pin ends with it.
     pub(in crate::game::client_side) fn end_screenshot_sequence(&mut self, outcome: Result<Value>) {
         // The capture ends whether a frame finished, the camera changed, or cancel arrived.
         self.restore_render_clock_snap();
@@ -319,27 +321,31 @@ impl crate::game::ClientGame<'_> {
         }
         let outcome = match (queued, renderer.screenshot_result.take()) {
             (false, Some(Ok(pending))) => {
-                let saved = pending.save_with_details().map_err(|e| e.to_string())?;
-                let [w, h] = saved.size;
-                let timing = sequence.timing();
-                let mut value = json!({
-                    "ok": true,
-                    "path": sequence.path,
-                    "frames": sequence.frames,
-                    "step_ms": sequence.step_ms,
-                    "frame": {
-                        "counter": timing.counter,
-                        "elapsed": timing.elapsed,
-                        "delta": timing.delta,
-                    },
-                    "size": [w, h],
-                    "pack": sequence.pack.clone(),
-                });
-
-                if let Some(hdr) = saved.hdr_path {
-                    value["hdr_path"] = json!(hdr);
+                // A failed final save still ends the capture, so its pin is put back.
+                match pending.save_with_details() {
+                    Ok(saved) => {
+                        let [w, h] = saved.size;
+                        let timing = sequence.timing();
+                        let mut value = json!({
+                            "ok": true,
+                            "path": sequence.path,
+                            "frames": sequence.frames,
+                            "step_ms": sequence.step_ms,
+                            "frame": {
+                                "counter": timing.counter,
+                                "elapsed": timing.elapsed,
+                                "delta": timing.delta,
+                            },
+                            "size": [w, h],
+                            "pack": sequence.pack.clone(),
+                        });
+                        if let Some(hdr) = saved.hdr_path {
+                            value["hdr_path"] = json!(hdr);
+                        }
+                        Ok(value)
+                    }
+                    Err(e) => Err(e.to_string().into()),
                 }
-                Ok(value)
             }
             (_, Some(Err(e))) => Err(e.into()),
             _ => Err("the last frame's PNG wasn't written".into()),
@@ -428,6 +434,9 @@ mod tests {
                 game.client.settings.sunrise.frame_generation =
                     sunrise_client::graphics::FrameGeneration::Off;
                 game.common.clock.set_frozen(true);
+                game.client.integrated = Some(
+                    crate::game::client_side::integrated_client::Integrated::stopped_for_test(),
+                );
                 let (reply, result) = mpsc::channel();
                 let scratch = tempfile::tempdir().unwrap();
                 let target = scratch.path().join("final.png");
@@ -438,6 +447,10 @@ mod tests {
                     )
                     .unwrap()
                     .is_none()
+                );
+                assert_eq!(
+                    game.client.frame_clock_pin,
+                    Some(game.common.world.day_time.max(0) as u64)
                 );
                 assert_eq!(angles.load(Ordering::Relaxed), 0);
                 assert_eq!(positions.load(Ordering::Relaxed), 0);
@@ -452,6 +465,10 @@ mod tests {
                 assert_eq!(angles.load(Ordering::Relaxed), 2);
                 assert_eq!(positions.load(Ordering::Relaxed), 2);
                 assert!(game.client.screenshot_sequence.0.is_none());
+                assert_eq!(
+                    game.client.frame_clock_pin, None,
+                    "the capture's pin ends with it"
+                );
                 assert!(
                     game.client
                         .renderer

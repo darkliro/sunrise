@@ -404,10 +404,10 @@ of the frame ([#8750](https://github.com/horizon-rust/horizon/issues/8750)).
 - The world starts frozen (`/tick freeze`) before its first tick, on the server and the client:
   how many ticks run while the world loads differs between runs, and the torch flicker and the
   particles move on each.
-- `render-clocks snap` pins the frame clock (textures, HUD, glint and pack clocks), the animation
-  phase, the weather lerp and the fog, and takes transient particles and toasts out of the frame.
-  It does not rewind `world.game_time`, so a vanilla shader's `GameTime` and cloud drift keep
-  following game time: it is a frame fixture, not a whole-scene time stop.
+- A still capture pins the frame clock (textures, HUD, glint and pack clocks), the animation
+  phase and the fog, and draws no particles or toasts, while the capture owns it. It does not
+  rewind `world.game_time`, so a vanilla shader's `GameTime` and cloud drift keep following game
+  time: it is a frame fixture, not a whole-scene time stop.
 - What the frame shows of time follows the world's ticks, not the client's or the wall clock's:
   - animated textures, the enchantment glint, the world border's scroll, the darkness effect's
     pulse, the dragon's healing beam and the player model's idle swing (third person, the

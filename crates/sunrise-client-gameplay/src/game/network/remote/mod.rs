@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 pub mod clock_sync_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod gamemode_actions_tests;

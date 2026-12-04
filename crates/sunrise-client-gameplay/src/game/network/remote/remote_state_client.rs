@@ -30,9 +30,20 @@ impl Remote {
     pub(in crate::game) fn listed_player_count(&self) -> usize {
         self.listed.len()
     }
-    /// `ClientClockManager.getTotalTicks`: the clock's total, creating its zero instance on first read.
+    /// `ClientClockManager.getTotalTicks` from this tick's snapshot: no registry scan or RefCell entry.
     pub(in crate::game) fn named_clock_time(&self, clock: &str) -> i64 {
-        self.clock_time(self.registries.id("minecraft:world_clock", clock))
+        self.clock_totals.get(clock).copied().unwrap_or(0)
+    }
+    /// Rebuild the frame's clock totals after a tick or an update.
+    pub(in crate::game) fn refresh_clock_totals(&mut self) {
+        let clocks = self.clocks.borrow();
+        let mut totals = HashMap::with_capacity(clocks.len());
+        for (&id, state) in clocks.iter() {
+            if let Some(name) = self.registries.name("minecraft:world_clock", id) {
+                totals.insert(name.to_owned(), state.total_ticks);
+            }
+        }
+        self.clock_totals = totals;
     }
     /// `ClientPacketListener.initializeChatSession` for `sender`'s entry: a session the services'
     /// keys vouch for makes a keyed validator, anything else the fallback of

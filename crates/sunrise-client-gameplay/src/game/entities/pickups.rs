@@ -67,35 +67,6 @@ impl Pickups {
     pub fn made(&self) -> &std::collections::BTreeMap<&'static str, u64> {
         &self.made
     }
-    /// Take the live pickups out for a capture; `restore_live` puts them back.
-    pub fn take_live(&mut self) -> PickupSnapshot {
-        PickupSnapshot {
-            live: std::mem::take(&mut self.live),
-            added: std::mem::take(&mut self.added),
-        }
-    }
-    /// Put the pickups `take_live` took back in front of any that appeared since.
-    pub fn restore_live(&mut self, mut snapshot: PickupSnapshot) {
-        snapshot.live.append(&mut self.live);
-        self.live = snapshot.live;
-        snapshot.added.append(&mut self.added);
-        self.added = snapshot.added;
-    }
-}
-
-/// The pickups `Pickups::take_live` takes out.
-#[derive(Default)]
-pub struct PickupSnapshot {
-    live: Vec<Pickup>,
-    added: Vec<Pickup>,
-}
-
-impl PickupSnapshot {
-    /// Keep `later`, made during the capture, after the pickups already saved.
-    pub fn absorb(&mut self, mut later: Self) {
-        self.live.append(&mut later.live);
-        self.added.append(&mut later.added);
-    }
 }
 
 /// `ItemPickupParticleGroup.ParticleInstance.fromParticle`: the position at

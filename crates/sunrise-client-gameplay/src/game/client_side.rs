@@ -1498,9 +1498,9 @@ pub struct ClientState {
     /// The sprite animation clock (`TextureManager.tick`): counts only the ticks the level
     /// runs normally, so `/tick freeze` holds it and `/tick step` moves it on.
     pub(in crate::game::client_side) texture_ticks: u64,
-    /// The tick a snapped still frame is drawn at (`render-clocks snap`); `None` otherwise.
+    /// The tick a still capture's frame is drawn at; `None` otherwise.
     pub(in crate::game::client_side) frame_clock_pin: Option<u64>,
-    /// What the last `render-clocks snap` replaced, put back by `restore_render_clock_snap`.
+    /// What a still capture replaced, put back by `restore_render_clock_snap`.
     pub(in crate::game::client_side) render_clock_snap: Option<render_clocks::RenderClockSnap>,
     pub health_hud: hud_layout::HealthHud,
     pub(in crate::game) message: Option<(String, Instant)>,

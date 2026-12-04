@@ -223,6 +223,7 @@ impl crate::game::ClientGame<'_> {
                     r.clocks.borrow_mut().insert(clock.clock, clock);
                 }
             }
+            r.refresh_clock_totals();
             self.common.world.day_time = r.clock_time(r.default_clock);
         }
     }

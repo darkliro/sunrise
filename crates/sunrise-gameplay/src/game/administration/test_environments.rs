@@ -58,6 +58,7 @@ impl ServerGame<'_> {
                 if clock == "minecraft:overworld" {
                     self.common.world.day_time = *time;
                     self.common.ui.clock.partial = 0.0;
+                    self.publish_clock("minecraft:overworld");
                 }
                 Saved::Clock(previous)
             }
@@ -124,6 +125,7 @@ impl ServerGame<'_> {
                 if clock == "minecraft:overworld" {
                     self.common.world.day_time = previous;
                     self.common.ui.clock.partial = 0.0;
+                    self.publish_clock("minecraft:overworld");
                 }
             }
             (_, Saved::Difficulty(d)) => self.set_difficulty_forced(d),

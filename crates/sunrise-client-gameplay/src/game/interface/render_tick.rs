@@ -1094,7 +1094,7 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    /// The ticks the frame shows: the client's, or under `SUNRISE_STILL` the world's game time, which `render-clocks snap` pins.
+    /// The ticks the frame shows: the client's, or under `SUNRISE_STILL` the world's game time, which a still capture pins.
     pub(in crate::game) fn visual_ticks(&self) -> u64 {
         if let Some(pinned) = self.client.frame_clock_pin {
             return pinned;
@@ -1135,7 +1135,7 @@ impl crate::game::ClientGame<'_> {
     /// time of day, the weather, and for expressions the packs' Polytone frame, or the time and
     /// weather alone when no Polytone pack makes one.
     fn update_animation_inputs(&mut self) {
-        let (rain, thunder) = self.weather_levels(0.0);
+        let (rain, thunder) = self.frame_weather(0.0);
         let day_time = self.common.world.day_time;
         let frame = self
             .client

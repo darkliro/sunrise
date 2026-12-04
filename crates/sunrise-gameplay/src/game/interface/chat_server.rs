@@ -28,7 +28,7 @@ impl ServerGame<'_> {
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
-        for (name, total, partial, rate) in snap.others {
+        for (name, total, partial, rate) in snap.clocks {
             host.hub.set_clock_state(&name, total, partial, rate);
         }
         host.hub.overworld_day = snap.overworld_day;

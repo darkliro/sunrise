@@ -1543,6 +1543,7 @@ impl crate::game::ClientGame<'_> {
             background: true,
         });
         self.client.chat_ui.screenshot_messages.push(path.clone());
+        self.begin_still_capture();
         Some(path)
     }
     /// `Minecraft.handleGlobalKeyPress`'s screenshot branch: the
@@ -1612,6 +1613,7 @@ impl crate::game::ClientGame<'_> {
         );
         if cancel {
             self.client.chat_ui.screenshot_messages.remove(at);
+            self.restore_render_clock_snap();
             self.post_screenshot_chat(screenshot_cancel_line(message));
             return None;
         }
@@ -1632,6 +1634,8 @@ impl crate::game::ClientGame<'_> {
         result: &std::result::Result<[u32; 2], String>,
         message: Option<Text>,
     ) {
+        // Every single-screenshot completion ends a capture's pin, success or failure.
+        self.restore_render_clock_snap();
         if self.client.chat_ui.screenshot_messages.is_empty() {
             return;
         }

@@ -463,7 +463,7 @@ impl crate::game::ClientGame<'_> {
         alpha: f64,
     ) -> Vec<sunrise_client::weather::Vertex> {
         use sunrise_client::weather;
-        let (intensity, _) = self.weather_levels(alpha as f32);
+        let (intensity, _) = self.frame_weather(alpha as f32);
         if intensity <= 0.0 {
             return Vec::new();
         }

@@ -143,6 +143,10 @@ impl ClientGame<'_> {
         hidden: bool,
         clock: sunrise_client::toasts::ToastClock,
     ) {
+        // A still capture draws no music toast; show/hide requests still reach the live toast.
+        if self.client.render_clock_snap.is_some() {
+            return;
+        }
         let song = self.now_playing_song();
         let Some(toast) = self.client.now_playing.as_mut() else {
             return;

@@ -4,8 +4,8 @@ use sunrise_gameplay_common::world_clock::WorldClock;
 
 /// What the LAN hub's time packets carry, read from the clocks without touching the hub.
 pub struct HubClockSnapshot {
-    /// Each other clock's name, total, partial tick and guest rate.
-    pub others: Vec<(String, i64, f32, f32)>,
+    /// Every clock's name, total, partial tick and effective wire rate.
+    pub clocks: Vec<(String, i64, f32, f32)>,
     pub overworld_day: Option<i64>,
     pub overworld_partial: f32,
     /// The level clock's name, partial tick and guest rate.
@@ -45,6 +45,20 @@ impl crate::game::CommonGame<'_> {
                 .entry(clock.to_owned())
                 .or_default()
                 .0 = total;
+        }
+    }
+
+    /// `ServerClockManager.getInstance` without creating a clock: its rate, partial tick and pause.
+    pub fn command_clock_state_read(&self, clock: &str) -> WorldClock {
+        if clock == OVERWORLD_CLOCK {
+            self.ui.clock
+        } else if clock == "minecraft:the_end" {
+            self.ui.end_clock
+        } else {
+            self.ui
+                .command_clocks
+                .get(clock)
+                .map_or_else(WorldClock::default, |c| c.1)
         }
     }
 

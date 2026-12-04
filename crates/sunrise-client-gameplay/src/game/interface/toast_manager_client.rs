@@ -37,6 +37,11 @@ impl ClientGame<'_> {
     }
     /// `ToastManager.extractRenderState`: F1 hides the draw, not the update.
     pub fn draw_every_toast(&mut self, batch: &mut HudBatch) {
+        // A still capture draws no toast; the manager keeps queuing and timing them.
+        if self.client.render_clock_snap.is_some() {
+            self.client.toast_manager.drawn.clear();
+            return;
+        }
         let clock = ToastClock::of(self.common.clock.still());
         let hidden = self.client.chat_ui.player_hides_gui;
         let diagnostic_hidden = self.overlay_holds_view();
