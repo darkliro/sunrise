@@ -1360,30 +1360,6 @@ impl ServerGame<'_> {
                         let guest = &host.hub.guests[index];
                         Ok((guest.conn, guest.teleport_counter))
                     })?;
-                    if self
-                        .server
-                        .lan
-                        .as_ref()
-                        .and_then(|host| host.hub.guest(conn))
-                        .is_some_and(|guest| guest.awaiting_teleport.is_some())
-                    {
-                        self.in_owner_level(|g| -> Result<()> {
-                            g.lan_guest_packet(
-                                conn,
-                                sunrise_protocol::packets::play::Serverbound::AcceptTeleportation(
-                                    sunrise_protocol::packets::play::AcceptTeleportation {
-                                        id: challenge,
-                                        x: pos[0],
-                                        y: pos[1],
-                                        z: pos[2],
-                                        yaw,
-                                        pitch,
-                                    },
-                                ),
-                            );
-                            Ok(())
-                        })?;
-                    }
                     self.in_owner_level(|g| -> Result<()> {
                         if let Some(host) = g.server.lan.as_mut()
                             && let Some(index) =
@@ -1406,7 +1382,164 @@ impl ServerGame<'_> {
                     })?;
                 }
                 "clear_teleport" => {
-                    // The real client confirms its own teleport; only the oracle's fake client needs the explicit ack.
+                    // Drop a setup teleport the live client may not have acked yet, without touching the counter.
+                    let owner = self
+                        .server
+                        .serving
+                        .as_ref()
+                        .ok_or("command harness: no server")?
+                        .owner;
+                    self.in_owner_level(|g| -> Result<()> {
+                        let index = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|h| {
+                                h.hub
+                                    .guests
+                                    .iter()
+                                    .position(|guest| guest.uuid == owner && guest.placed)
+                            })
+                            .ok_or("clear teleport: owner is not connected")?;
+                        g.server
+                            .lan
+                            .as_mut()
+                            .ok_or("clear teleport: no hub")?
+                            .hub
+                            .guests
+                            .update(index, |guest| {
+                                if let Some((_, at)) = guest.awaiting_teleport {
+                                    guest.position = at;
+                                    guest.previous_position = at;
+                                }
+                                guest.awaiting_teleport = None;
+                                guest.teleport_counter = (guest.teleport_counter + 1) & 0x7FFF_FFFF;
+                                guest.position_this_tick = false;
+                            });
+                        Ok(())
+                    })?;
+                }
+                "teleport_challenge" => {
+                    // A real server teleport left pending, so the injected ack matches a challenge the server made.
+                    let pos = std::array::from_fn(|i| op["pos"][i].as_f64().unwrap_or(0.0));
+                    let owner = self
+                        .server
+                        .serving
+                        .as_ref()
+                        .ok_or("command harness: no server")?
+                        .owner;
+                    self.in_owner_level(|g| -> Result<()> {
+                        let index = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|h| {
+                                h.hub
+                                    .guests
+                                    .iter()
+                                    .position(|guest| guest.uuid == owner && guest.placed)
+                            })
+                            .ok_or("teleport challenge: owner is not connected")?;
+                        let host = g.server.lan.as_mut().ok_or("teleport challenge: no hub")?;
+                        // The same counter and awaiting state `Hub::teleport` makes, without a live client to race the ack.
+                        host.hub.guests.update(index, |guest| {
+                            guest.teleport_counter = (guest.teleport_counter + 1) & 0x7FFF_FFFF;
+                            let id = guest.teleport_counter;
+                            guest.position = pos;
+                            guest.previous_position = pos;
+                            guest.awaiting_teleport = Some((id, pos));
+                            guest.last_reported = (pos, [guest.yaw, guest.pitch]);
+                            guest.position_this_tick = false;
+                            guest.moves.clear();
+                        });
+                        Ok(())
+                    })?;
+                }
+                "use_entity" => {
+                    // Exercise the connected owner's normal entity-interaction route.
+                    let words = op["entity_uuid"]
+                        .as_array()
+                        .filter(|words| words.len() == 4)
+                        .ok_or("use_entity: entity_uuid needs 4 words")?;
+                    let uuid = words.iter().try_fold(0u128, |uuid, word| {
+                        Some((uuid << 32) | u128::from(u32::try_from(word.as_i64()?).ok()?))
+                    });
+                    let uuid = uuid.ok_or("use_entity: entity_uuid words are out of range")?;
+                    let owner = self
+                        .server
+                        .serving
+                        .as_ref()
+                        .ok_or("command harness: no server")?
+                        .owner;
+                    self.in_owner_level(|g| -> Result<()> {
+                        let conn = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|h| {
+                                h.hub
+                                    .guests
+                                    .iter()
+                                    .find(|guest| guest.uuid == owner && guest.placed)
+                                    .map(|guest| guest.conn)
+                            })
+                            .ok_or("use_entity: owner is not connected")?;
+                        let id = g
+                            .target_by_uuid(uuid)
+                            .and_then(super::commands::target_id)
+                            .ok_or("use_entity: target entity is not loaded")?;
+                        g.lan_guest_packet(
+                            conn,
+                            sunrise_protocol::packets::play::Serverbound::Interact(
+                                sunrise_protocol::packets::play::Interact {
+                                    id: i32::try_from(id)
+                                        .map_err(|_| "use_entity: target id out of range")?,
+                                    hand: 0,
+                                    location: [0.5, 0.5, 0.5],
+                                    secondary: false,
+                                },
+                            ),
+                        );
+                        Ok(())
+                    })?;
+                }
+                "boat_state" => {
+                    let state = self.in_owner_level(|g| -> Result<Value> {
+                        let owner = g
+                            .server
+                            .serving
+                            .as_ref()
+                            .map(|serving| serving.owner)
+                            .ok_or("boat_state: no server")?;
+                        let vehicle = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|h| {
+                                h.hub
+                                    .guests
+                                    .iter()
+                                    .find(|guest| guest.uuid == owner && guest.placed)
+                            })
+                            .and_then(|guest| guest.vehicle);
+                        let boat = vehicle.and_then(|id| {
+                            g.common
+                                .entities
+                                .boats
+                                .iter()
+                                .find(|boat| boat.core.id == id)
+                        });
+                        Ok(json!({
+                            "riding": vehicle.is_some(),
+                            "boat": boat.is_some(),
+                            "paddling": boat.map_or(json!([false, false]),
+                                |boat| json!([boat.paddling[0], boat.paddling[1]])),
+                        }))
+                    })?;
+                    let record = json!({"cmd": format!("#boat_state {}", op["label"].as_str().unwrap_or("")),
+                        "messages": [], "results": [], "state": state});
+                    out.push_str(&record.to_string());
+                    out.push('\n');
                 }
                 "lock_state" => {
                     let record = json!({"cmd": "#lock_state", "messages": [], "results": [],
@@ -1505,16 +1638,29 @@ impl ServerGame<'_> {
                         }
                     };
                     let owner_id_prefix = op["owner_id_prefix"].as_bool().unwrap_or(false);
-                    let target_uuid = op["entity_uuid"].as_array().and_then(|words| {
-                        let mut out = [0i32; 4];
-                        for (slot, word) in out.iter_mut().zip(words) {
-                            *slot = word.as_i64()? as i32;
+                    let target_uuid = match op["entity_uuid"].as_array() {
+                        Some(words) if words.len() == 4 => {
+                            let mut out = [0i32; 4];
+                            for (slot, word) in out.iter_mut().zip(words) {
+                                *slot = word
+                                    .as_i64()
+                                    .and_then(|word| i32::try_from(word).ok())
+                                    .ok_or("packet_inject: entity_uuid words are out of range")?;
+                            }
+                            Some(out)
                         }
-                        Some(out)
-                    });
+                        Some(_) => return Err("packet_inject: entity_uuid needs 4 words".into()),
+                        None => None,
+                    };
+                    let target_id_varint = op["target_id_varint"]
+                        .as_u64()
+                        .map(usize::try_from)
+                        .transpose()
+                        .map_err(|_| "packet_inject: target_id_varint out of range")?;
                     let menu = op["window"].as_str() == Some("open");
                     let state = op["state_id"].as_str() == Some("current");
-                    let teleport = op["teleport_id"].as_str() == Some("current");
+                    let teleport =
+                        matches!(op["teleport_id"].as_str(), Some("current" | "pending"));
                     // The Java oracle is an op (permission 4, creative). `perm_level` demotes the owner for this one injection.
                     let perm_level = op["perm_level"]
                         .as_u64()
@@ -1538,15 +1684,13 @@ impl ServerGame<'_> {
                                     .iter()
                                     .position(|guest| guest.uuid == owner && guest.placed)?;
                                 let before = h.hub.guests.get(index)?;
-                                let prior = (before.permission, before.abilities.instabuild);
-                                Some((before.conn, before.entity_id, prior))
+                                Some((before.conn, before.entity_id, before.permission))
                             })
                             .ok_or("command harness: owner is not connected")?;
                         let restore = |g: &mut Self| {
                             if let Some(host) = g.server.lan.as_mut() {
                                 host.hub.guests.update_connection(conn, |guest| {
-                                    guest.permission = prior.0;
-                                    guest.abilities.instabuild = prior.1;
+                                    guest.permission = prior;
                                 });
                             }
                         };
@@ -1569,21 +1713,36 @@ impl ServerGame<'_> {
                                 .map_err(|_| "packet_inject: owner id out of range")?,
                         };
                         if menu {
-                            packet_replace_varint(&mut payload, 0, window)?;
+                            let nth = op["window_index"].as_u64().unwrap_or(0) as usize;
+                            packet_replace_varint(&mut payload, nth, window)?;
                         }
                         if state {
                             packet_replace_varint(&mut payload, 1, state_id)?;
                         }
                         if teleport {
-                            let counter = g
-                                .server
-                                .lan
-                                .as_ref()
-                                .and_then(|host| host.hub.guest(conn))
-                                .map_or(0, |guest| guest.teleport_counter);
-                            packet_replace_varint(&mut payload, 0, counter)?;
+                            let pending = op["teleport_id"].as_str() == Some("pending");
+                            let id = if pending {
+                                g.server
+                                    .lan
+                                    .as_ref()
+                                    .and_then(|host| host.hub.guest(conn))
+                                    .and_then(|guest| guest.awaiting_teleport.map(|(id, _)| id))
+                                    .ok_or("packet_inject: no teleport challenge")?
+                            } else {
+                                g.server
+                                    .lan
+                                    .as_ref()
+                                    .and_then(|host| host.hub.guest(conn))
+                                    .map_or(0, |guest| guest.teleport_counter)
+                            };
+                            packet_replace_varint(&mut payload, 0, id)?;
                         }
-                        let body = if owner_id_prefix || target_uuid.is_some() {
+                        if let Some(nth) = target_id_varint {
+                            packet_replace_varint(&mut payload, nth, target_id as i32)?;
+                        }
+                        let prefix = target_id_varint.is_none()
+                            && (owner_id_prefix || target_uuid.is_some());
+                        let body = if prefix {
                             let mut w = sunrise_core::vanilla_bytes::Writer::new();
                             w.varint(target_id as i32);
                             w.bytes(&payload);
@@ -1602,6 +1761,7 @@ impl ServerGame<'_> {
                                 )
                                 .with_names(&host.hub.sync.dynamic),
                             )
+                            .and_then(sunrise_sim::lan::conn::checked_play)
                         };
                         let packet = match decoded {
                             Ok(packet) => packet,
@@ -1627,12 +1787,13 @@ impl ServerGame<'_> {
                             restore(g);
                             return Ok(json!({"decode": "ok", "skipped": "negative sequence"}));
                         }
-                        // Privileges are raised only after every fallible read and decode.
-                        if let Some(host) = g.server.lan.as_mut() {
+                        // Only a demoted fixture overrides privileges, and the fixture's own game mode keeps its abilities.
+                        if let Some(level) = perm_level
+                            && let Some(host) = g.server.lan.as_mut()
+                        {
                             host.hub.guests.update_connection(conn, |guest| {
-                                guest.permission = perm_level.unwrap_or(4);
-                                guest.abilities.instabuild =
-                                    perm_level.is_none_or(|level| level >= 2);
+                                guest.permission = level;
+                                guest.abilities.instabuild = level >= 2;
                             });
                         }
                         let queued = g.server.lan.as_mut().is_some_and(|host| {

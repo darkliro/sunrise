@@ -1370,14 +1370,56 @@ public final class VanillaCommandExecOracle {
                         player.gameMode.useItemOn(player, player.level(), player.getMainHandItem(),
                             net.minecraft.world.InteractionHand.MAIN_HAND, hit);
                     }
+                    case "use_entity" -> {
+                        JsonArray words = op.getAsJsonArray("entity_uuid");
+                        if (words.size() != 4) throw new IllegalArgumentException(
+                            "use_entity: entity_uuid needs 4 words");
+                        UUID uuid = new UUID(
+                            (long)words.get(0).getAsInt() << 32 | (words.get(1).getAsInt() & 0xffffffffL),
+                            (long)words.get(2).getAsInt() << 32 | (words.get(3).getAsInt() & 0xffffffffL));
+                        net.minecraft.world.entity.Entity target = player.level().getEntity(uuid);
+                        if (target == null) throw new IllegalStateException("use_entity: target entity is not loaded");
+                        player.connection.handleInteract(
+                            new net.minecraft.network.protocol.game.ServerboundInteractPacket(
+                                target.getId(), net.minecraft.world.InteractionHand.MAIN_HAND,
+                                new net.minecraft.world.phys.Vec3(0.5, 0.5, 0.5), false));
+                        // A frozen world skips the connection tick that records the ridden vehicle.
+                        player.connection.tick();
+                    }
+                    case "teleport_challenge" -> {
+                        JsonArray p = op.getAsJsonArray("pos");
+                        player.connection.teleport(p.get(0).getAsDouble(), p.get(1).getAsDouble(),
+                            p.get(2).getAsDouble(), (float)op.get("yaw").getAsDouble(),
+                            (float)op.get("pitch").getAsDouble());
+                    }
+                    case "boat_state" -> {
+                        net.minecraft.world.entity.Entity vehicle = player.getVehicle();
+                        boolean boat = vehicle instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat;
+                        JsonObject state = new JsonObject();
+                        state.addProperty("riding", vehicle != null);
+                        state.addProperty("boat", boat);
+                        JsonArray paddling = new JsonArray();
+                        paddling.add(boat && ((net.minecraft.world.entity.vehicle.boat.AbstractBoat)vehicle).getPaddleState(0));
+                        paddling.add(boat && ((net.minecraft.world.entity.vehicle.boat.AbstractBoat)vehicle).getPaddleState(1));
+                        state.add("paddling", paddling);
+                        JsonObject record = new JsonObject();
+                        record.addProperty("cmd", "#boat_state " + op.get("label").getAsString());
+                        record.add("messages", new JsonArray());
+                        record.add("results", new JsonArray());
+                        record.add("state", state);
+                        out.append(gson.toJson(record)).append('\n');
+                    }
                     case "packet_inject" -> {
                         String name = op.get("name").getAsString();
                         byte[] payload = java.util.HexFormat.of().parseHex(
                             op.has("payload_hex") ? op.get("payload_hex").getAsString() : "");
                         int targetId = player.getId();
+                        int targetIdVarint = op.has("target_id_varint") ? op.get("target_id_varint").getAsInt() : -1;
                         net.minecraft.world.entity.Entity target = null;
                         if (op.has("entity_uuid")) {
                             JsonArray words = op.getAsJsonArray("entity_uuid");
+                            if (words.size() != 4) throw new IllegalArgumentException(
+                                "packet_inject: entity_uuid needs 4 words");
                             UUID uuid = new UUID(
                                 (long)words.get(0).getAsInt() << 32 | (words.get(1).getAsInt() & 0xffffffffL),
                                 (long)words.get(2).getAsInt() << 32 | (words.get(3).getAsInt() & 0xffffffffL));
@@ -1395,15 +1437,20 @@ public final class VanillaCommandExecOracle {
                                 detail.addProperty("decode", "error");
                                 detail.addProperty("error", "target entity is not loaded");
                                 error.add("packet", detail);
-                                out.append(gson.toJson(error)).append('\n');
+                                if (!op.has("record") || op.get("record").getAsBoolean()) {
+                                    out.append(gson.toJson(error)).append('\n');
+                                }
                                 break;
                             }
                             targetId = target.getId();
                         }
-                        if (op.has("window")) payload = replaceVarInt(payload, 0, player.containerMenu.containerId);
+                        if (op.has("window")) payload = replaceVarInt(payload,
+                            op.has("window_index") ? op.get("window_index").getAsInt() : 0,
+                            player.containerMenu.containerId);
                         if (op.has("teleport_id")) payload = replaceVarInt(payload, 0, lastTeleportId[0]);
                         if (op.has("state_id")) payload = replaceVarInt(payload, 1,
                             player.containerMenu.getStateId());
+                        if (targetIdVarint >= 0) payload = replaceVarInt(payload, targetIdVarint, targetId);
                         JsonObject packetRecord = new JsonObject();
                         JsonArray replies = new JsonArray();
                         boolean skip = false;
@@ -1418,10 +1465,10 @@ public final class VanillaCommandExecOracle {
                                 // Decode the body after the id with the bound play protocol, then run the real handler.
                                 int id = op.get("id").getAsInt();
                                 io.netty.buffer.ByteBuf framed = io.netty.buffer.Unpooled.buffer();
+                                try {
                                 writeVarInt(framed, id);
-                                if (op.has("owner_id_prefix") && op.get("owner_id_prefix").getAsBoolean()) {
-                                    writeVarInt(framed, targetId);
-                                } else if (op.has("entity_uuid")) {
+                                if ((op.has("owner_id_prefix") && op.get("owner_id_prefix").getAsBoolean())
+                                        || (op.has("entity_uuid") && targetIdVarint < 0)) {
                                     writeVarInt(framed, targetId);
                                 }
                                 framed.writeBytes(payload);
@@ -1451,6 +1498,14 @@ public final class VanillaCommandExecOracle {
                                     packetRecord.addProperty("decode", "error");
                                     packetRecord.addProperty("error", error.toString());
                                 }
+                                if (packet != null && friendly.isReadable()) {
+                                    // PacketDecoder.decode: any unread body byte makes the packet too large.
+                                    packetRecord.addProperty("decode", "error");
+                                    packetRecord.addProperty("error", "packet " + id
+                                        + " was larger than expected: " + friendly.readableBytes()
+                                        + " extra bytes");
+                                    packet = null;
+                                }
                                 if (packet != null) {
                                     packetRecord.addProperty("decode", "ok");
                                     outboundPackets.clear();
@@ -1471,6 +1526,9 @@ public final class VanillaCommandExecOracle {
                                         for (String sent : outboundPackets) replies.add(sent);
                                         packetRecord.addProperty("kicked", outboundPackets.contains("ClientboundDisconnectPacket"));
                                     }
+                                }
+                                } finally {
+                                    framed.release();
                                 }
                             } else {
                             switch (name) {
@@ -1824,9 +1882,7 @@ public final class VanillaCommandExecOracle {
         @Override public boolean useNativeTransport() { return false; }
         @Override public boolean isPublished() { return false; }
         @Override public boolean shouldInformAdmins() { return true; }
-        // A permission-0 injection must not inherit the singleplayer owner's
-        // shortcuts (e.g. `handleChangeDifficulty` accepts the owner without a
-        // permission), so the oracle stops being the owner while demoted.
+        // A demoted injection is not the singleplayer owner (no owner shortcuts).
         @Override public boolean isSingleplayerOwner(NameAndId nameAndId) {
             return harnessPermissions.level() == net.minecraft.server.permissions.PermissionLevel.OWNERS
                 && nameAndId.name().equalsIgnoreCase("Player");

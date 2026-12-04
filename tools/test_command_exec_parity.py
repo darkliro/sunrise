@@ -34,6 +34,13 @@ from tools.integration_env import run_game
 from tools import command_exec_corpus as corpus_module, seed_agent
 
 SEED = 1
+# Operations whose output is a recorded row; `record: false` still opts one out.
+RECORDED_OPS = ('falling', 'destroy_progress', 'weather_state', 'chunk_ready',
+                'server_distances', 'map_state', 'frame_map_state', 'light',
+                'player_state', 'player_loop', 'mob_anger', 'projectile_saved_type',
+                'raid_state', 'menu_state', 'craft_menu_state', 'lock_state',
+                'boat_state', 'map_files', 'merchant_state', 'merchant_saved_stats',
+                'packet_inject')
 
 
 def install_datapack_fixtures(world, predicates, functions, jar, advancements=None, loot_tables=None, recipes=None):
@@ -612,7 +619,7 @@ def main():
             sys.exit('Java direct underwater reference prerequisite failed')
     if args.reference_only or args.record or args.record_shulker_motion or args.record_moving_piston_witness or args.record_summon_name_witness:
         reference = [json.loads(line) for line in (build / 'vanilla.jsonl').read_text(encoding='utf-8').splitlines()]
-        recorded = [op for op in script if op['op'] in ('player_state', 'player_loop', 'map_state', 'frame_map_state', 'mob_anger', 'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'merchant_state', 'merchant_saved_stats', 'packet_inject') or
+        recorded = [op for op in script if (op['op'] in RECORDED_OPS and op.get('record', True)) or
                     (op['op'] == 'cmd' and op.get('record', True)) or
                     (op['op'] == 'tick' and op.get('record'))]
         if len(recorded) != len(reference):
@@ -792,8 +799,7 @@ def main():
     rust = [json.loads(l) for l in (build / 'rust.jsonl').open(encoding='utf-8')]
     if len(vanilla) != len(rust):
         sys.exit(f'record count differs: vanilla {len(vanilla)} rust {len(rust)}')
-    recorded = ('falling', 'destroy_progress', 'weather_state', 'chunk_ready', 'server_distances', 'map_state', 'frame_map_state', 'light', 'player_state', 'player_loop', 'mob_anger', 'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'lock_state', 'map_files', 'merchant_state', 'merchant_saved_stats', 'packet_inject')
-    recorded_ops = [op for op in script if (op['op'] in recorded and op.get('record', True)) or
+    recorded_ops = [op for op in script if (op['op'] in RECORDED_OPS and op.get('record', True)) or
                     (op['op'] == 'cmd' and op.get('record', True)) or
                     (op['op'] == 'tick' and op.get('record'))]
     if len(recorded_ops) != len(vanilla):
@@ -823,8 +829,7 @@ def main():
     commands_by_group = []
     index = 0
     for name, lines in groups:
-        recorded = ('falling', 'destroy_progress', 'weather_state', 'chunk_ready', 'server_distances', 'map_state', 'frame_map_state', 'light', 'player_state', 'player_loop', 'mob_anger', 'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'lock_state', 'map_files', 'merchant_state', 'merchant_saved_stats', 'packet_inject')
-        n = sum(1 for op in lines if (op['op'] in recorded and op.get('record', True)) or
+        n = sum(1 for op in lines if (op['op'] in RECORDED_OPS and op.get('record', True)) or
                 (op['op'] == 'cmd' and op.get('record', True)) or
                 (op['op'] == 'tick' and op.get('record')))
         commands_by_group.append((name, index, index + n))

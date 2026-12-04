@@ -2890,7 +2890,7 @@ impl PacketRate {
 const COMMAND_SUGGESTION: i32 = sunrise_protocol::ids::play::serverbound::COMMAND_SUGGESTION;
 
 /// A play packet as vanilla's decoders read it.
-fn checked_play(packet: play::Serverbound) -> sunrise_protocol::Result<play::Serverbound> {
+pub fn checked_play(packet: play::Serverbound) -> sunrise_protocol::Result<play::Serverbound> {
     match &packet {
         // ServerboundCommandSuggestionPacket: a VarInt id, then the command, at most
         // 32500 chars. The game reads it later; its codec's limits apply here.
