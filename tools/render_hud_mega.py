@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot the client once per scene set on a private Xvfb and compare every capture exactly."""
+"""Boot the client once per scene set on one private Xvfb and compare every capture exactly."""
 from __future__ import annotations
 
 import argparse
@@ -7,24 +7,24 @@ import json
 import os
 import shutil
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
 import time
-import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools import lab  # noqa: E402
-from tools.render_vanilla_capture import CaptureError, PrivateDisplay  # noqa: E402
-from tools.test_frame_identity_parity import compare, read_png  # noqa: E402
+from tools import lab, png_exact  # noqa: E402
+from tools.render_vanilla_capture import CaptureError, PrivateDisplay, reap  # noqa: E402
+from tools.test_frame_identity_parity import compare  # noqa: E402
 
 RUN = ROOT / '.local' / 'render-hud'
 # 🤖 Agent: `cargo build --profile fast -p sunrise-game --bin sunrise-client` puts it here; `--binary` picks another.
 BINARY = Path(os.environ.get('SUNRISE_CLIENT_BIN', lab.cargo_target() / 'fast' / 'sunrise-client'))
 SIZE = (854, 480)
+# 🤖 Agent: One boot may take this long from spawn to the first ready frame; every startup call is cut to it.
+BOOT_SECONDS = 240
 SEED = '7'
 X, Y, Z = 8, 160, 8
 
@@ -50,22 +50,49 @@ SCENES = {
 # 🤖 Agent: The screen a scene's ui leaves open, as `status` names it; the creative world's inventory is `creative`.
 SCREENS = {(): 'playing', ('chat',): 'playing', ('pause',): 'paused', ('creative',): 'creative',
            ('chat_screen',): 'chat', ('options',): 'options'}
-# 🤖 Agent: weather -> (rain, thunder), the levels a snap reaches after the scene's weather command.
+# 🤖 Agent: weather -> (rain, thunder), the levels the frame reaches after the scene's weather command.
 WEATHER = {'clear': (0.0, 0.0), 'rain': (1.0, 0.0)}
 
 
+class Deadline:
+    """The time a boot has left: every blocking startup call is cut to it instead of its own 180-300s."""
+
+    def __init__(self, seconds: float):
+        self.end = time.monotonic() + seconds
+
+    def remaining(self) -> float:
+        return self.end - time.monotonic()
+
+    def timeout(self, wanted: float) -> float:
+        """`wanted` seconds, cut to what is left; asking after the deadline fails instead of overshooting it."""
+        left = self.remaining()
+        if left <= 0:
+            raise RuntimeError(f'boot deadline passed before a {wanted:g}s call could start')
+        return min(wanted, left)
+
+
 class Ctl:
-    def __init__(self, socket_path: Path):
+    """The control socket: one line in, one JSON reply out, with the whole call bounded by `timeout`."""
+
+    def __init__(self, socket_path: Path, timeout: float):
         self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.settimeout(300)
-        self.socket.connect(str(socket_path))
-        self.file = self.socket.makefile('rwb', buffering=0)
+        self.file = None
+        try:
+            self.socket.settimeout(timeout)
+            self.socket.connect(str(socket_path))
+            self.file = self.socket.makefile('rwb', buffering=0)
+        except BaseException:
+            self.socket.close()
+            raise
 
     def __call__(self, line: str, timeout: float = 300):
+        # 🤖 Agent: The deadline covers send and every read: a reply trickling in cannot reset the wait per chunk.
+        end = time.monotonic() + timeout
         self.socket.settimeout(timeout)
         self.file.write((line + '\n').encode())
         data = b''
         while not data.endswith(b'\n'):
+            self.socket.settimeout(max(0.001, end - time.monotonic()))
             chunk = self.socket.recv(65536)
             if not chunk:
                 raise RuntimeError(f'control socket closed during {line!r}')
@@ -77,33 +104,57 @@ class Ctl:
 
     def close(self):
         try:
-            self.file.close()
+            if self.file is not None:
+                self.file.close()
+        except OSError:
+            pass
+        finally:
+            self.file = None
+        try:
             self.socket.close()
         except OSError:
             pass
 
 
-class Session:
-    """One game boot in its own game folder and log, driven by the control socket."""
+def session_env(display: PrivateDisplay, run_dir: Path, label: str):
+    """The game folder and environment of one boot: its own homes under the run, and this run's display only."""
+    folder = run_dir / 'games' / label
+    home = run_dir / 'home' / label
+    # 🤖 Agent: Each boot gets its own game, launcher and XDG folders, so parallel runs cannot share caller state.
+    homes = {key: home / name for key, name in (
+        ('SUNRISE_HOME', 'game'), ('SUNRISE_LAUNCHER_HOME', 'launcher'),
+        ('XDG_DATA_HOME', 'data'), ('XDG_CONFIG_HOME', 'config'),
+        ('XDG_CACHE_HOME', 'cache'), ('XDG_STATE_HOME', 'state'))}
+    for path in homes.values():
+        path.mkdir(parents=True, exist_ok=True)
+    env = lab.game_env(SUNRISE_STILL='1', **{key: str(path) for key, path in homes.items()})
+    env['DISPLAY'] = display.name
+    # 🤖 Agent: Only this run's cookie opens its Xvfb; the caller's Wayland socket is not reachable.
+    env['XAUTHORITY'] = str(display.auth)
+    for key in ('WAYLAND_DISPLAY', 'WAYLAND_SOCKET'):
+        env.pop(key, None)
+    return folder, env
 
-    def __init__(self, label: str, display: str, run_dir: Path):
+
+class Session:
+    """One game boot in its own game folder, homes and log, driven by the control socket."""
+
+    def __init__(self, label: str, display: PrivateDisplay, run_dir: Path):
         self.label = label
-        self.folder = run_dir / 'games' / label
-        shutil.rmtree(self.folder, ignore_errors=True)
-        self.folder.mkdir(parents=True)
-        (self.folder / 'options.txt').write_text(
-            'chatVisibility:2\ntutorialStep:none\npauseOnLostFocus:false\nrenderClouds:false\nvignette:false\n')
-        self.log_path = self.folder / 'client.log'
-        # 🤖 Agent: The socket lives in a private short-path folder that close() removes, as the game needs short paths.
+        self.log_path = None
         self.socket_dir = None
         self.log = None
         self.ctl = None
-        env = lab.game_env(SUNRISE_STILL='1')
-        env['DISPLAY'] = display
-        # 🤖 Agent: A child on this private X display must not reach the session's Wayland or X authority.
-        for key in ('WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'XAUTHORITY'):
-            env.pop(key, None)
+        self.process = None
+        self.boot = Deadline(BOOT_SECONDS)
         try:
+            self.folder, env = session_env(display, run_dir, label)
+            self.log_path = self.folder / 'client.log'
+            shutil.rmtree(self.folder, ignore_errors=True)
+            self.folder.mkdir(parents=True)
+            (self.folder / 'options.txt').write_text(
+                'chatVisibility:2\ntutorialStep:none\npauseOnLostFocus:false\nrenderClouds:false\nvignette:false\n')
+            # 🤖 Agent: The socket lives in a private short-path folder that close() removes, as the game needs short paths.
             self.socket_dir = Path(tempfile.mkdtemp(prefix='hud-ctl-'))
             self.socket = self.socket_dir / 'control.sock'
             self.log = self.log_path.open('w')
@@ -114,66 +165,69 @@ class Session:
                  '--width', str(SIZE[0]), '--height', str(SIZE[1]), '--render-distance', '6'],
                 cwd=self.folder, env=env, stdout=self.log, stderr=subprocess.STDOUT, text=True)
         except BaseException:
-            if self.log:
-                self.log.close()
-            if self.socket_dir:
-                shutil.rmtree(self.socket_dir, ignore_errors=True)
+            self.close()
             raise
         self.started = time.monotonic()
 
-    def connect(self, timeout=240):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+    def connect(self, timeout: float = BOOT_SECONDS):
+        """Wait for the control socket and the world behind it, inside `timeout` seconds of startup."""
+        self.boot = Deadline(timeout)
+        while True:
             if self.process.poll() is not None:
                 tail = self.log_path.read_text(errors='replace')[-1500:]
                 raise RuntimeError(f'{self.label}: client exited: {tail}')
             if self.socket.exists():
                 try:
-                    self.ctl = Ctl(self.socket)
-                    self.ensure_world(deadline)
+                    self.ctl = Ctl(self.socket, self.boot.timeout(30))
+                    self.ensure_world()
                     return
                 except OSError:
                     if self.ctl is not None:
                         self.ctl.close()
                     self.ctl = None
-            time.sleep(min(0.3, max(0.0, deadline - time.monotonic())))
-        raise RuntimeError(f'{self.label}: no control socket after {timeout}s')
+            if self.boot.remaining() <= 0:
+                raise RuntimeError(f'{self.label}: no control socket after {timeout}s')
+            time.sleep(min(0.3, self.boot.remaining()))
 
-    def ensure_world(self, deadline):
-        """Wait for the world under the boot screen, then open the creative world, before `deadline`."""
+    def ensure_world(self):
+        """Wait for the world under the boot screen, then open the creative world, inside the boot budget."""
         status = {}
         for _ in range(40):
-            if time.monotonic() >= deadline:
-                break
-            status = self.checked('status', 60)
+            status = self.checked('status', self.boot.timeout(60))
             if status.get('chunks', 0) > 0:
-                self.wait_ready(deadline)
+                self.wait_ready(self.boot)
                 return
             if status.get('pause_menu'):
                 self.checked('close')
-            self.wait_ticks(20)
-        if time.monotonic() < deadline:
-            self.checked('open hud 7 creative', 180)
+            self.wait_ticks(20, self.boot)
+        self.checked('open hud 7 creative', self.boot.timeout(180))
         for _ in range(600):
-            if time.monotonic() >= deadline:
-                break
-            status = self.checked('status', 60)
+            status = self.checked('status', self.boot.timeout(60))
             if status.get('chunks', 0) > 0:
-                self.wait_ready(deadline)
+                self.wait_ready(self.boot)
                 return
-            self.wait_ticks(20)
+            self.wait_ticks(20, self.boot)
         raise RuntimeError(f'{self.label}: world never loaded: {status.get("chunks")} chunks')
 
-    def wait_ready(self, deadline=None, timeout=300):
+    def wait_ready(self, deadline: Deadline | None = None, timeout: float = 300):
+        """Until the shot's gates hold on two ticks running: nothing pending, no dirty light, a drawn frame between."""
         end = time.monotonic() + timeout
         if deadline is not None:
-            end = min(end, deadline)
+            end = min(end, time.monotonic() + max(0.0, deadline.remaining()))
+        previous = None
         while time.monotonic() < end:
-            status = self.checked('status', 60)
-            if (status.get('player') is not None and status.get('pending_chunks') == 0
-                    and (status.get('server') or {}).get('loaded') is not False):
+            status = self.checked('status', deadline.timeout(60) if deadline is not None else 60)
+            ready = (status.get('player') is not None
+                     and status.get('chunks', 0) > 0
+                     and status.get('pending_chunks') == 0
+                     and status.get('dirty_light') == 0
+                     and (status.get('server') or {}).get('loaded') is not False)
+            # 🤖 Agent: A second clean poll after a drawn frame also covers the section and light work a first poll missed.
+            if ready and previous is not None and previous['ready'] \
+                    and int(status.get('frames') or 0) > previous['frames']:
                 return status
-            self.wait_ticks(10)
+            previous = {'ready': ready, 'frames': int(status.get('frames') or 0)}
+            self.wait_ticks(2, deadline)
         raise RuntimeError(f'{self.label}: not ready after {timeout}s')
 
     def checked(self, line, timeout=120):
@@ -204,11 +258,12 @@ class Session:
         if current != day_time:
             self.run(f'execute in minecraft:{where} run time set {day_time}')
 
-    def wait_ticks(self, ticks=30):
-        self.checked(f'wait {ticks}', 300)
+    def wait_ticks(self, ticks=30, deadline: Deadline | None = None):
+        """Advance `ticks` game ticks, cut to `deadline` when the boot is still inside one."""
+        self.checked(f'wait {ticks}', deadline.timeout(120) if deadline is not None else 300)
 
     def screenshot(self, path: Path):
-        """Take the shot, then require the reply's size, the file's existence, its mtime and its PNG header."""
+        """Take the shot, then require the reply's size, the file's existence, its mtime and a strict PNG frame."""
         path = Path(path)
         path.unlink(missing_ok=True)
         requested = time.time()
@@ -231,9 +286,9 @@ class Session:
             raise RuntimeError(f'{self.label}: screenshot {problem}')
         return reply
 
-    def snap(self):
-        """Pin every clock the next frame draws with (#7989's capture-scoped `render-clocks snap`)."""
-        reply = self.checked('render-clocks snap', 120)
+    def clocks(self):
+        """The frame clocks as they stand; #7989 pins them inside a capture, not in a bare command."""
+        reply = self.checked('render-clocks', 120)
         if os.environ.get('RENDER_HUD_CLOCKS'):
             status = self.checked('status', 60)
             print('clocks', self.label, json.dumps({
@@ -251,7 +306,7 @@ class Session:
             }), flush=True)
         return reply
 
-    def verify_scene(self, scene: str, snap):
+    def verify_scene(self, scene: str, clocks):
         """The scene the game reports before its shot: camera, dimension, time, weather and open screen."""
         where, day_time, (x, y, z), yaw, pitch, ui, weather = SCENES[scene]
         status = self.checked('status', 60)
@@ -274,43 +329,49 @@ class Session:
         if status.get('screen') != SCREENS[ui]:
             problems.append(f'screen {status.get("screen")}, scene asks for {SCREENS[ui]}')
         rain_target, thunder_target = WEATHER[weather]
-        if snap.get('rain') != rain_target:
-            problems.append(f'rain level {snap.get("rain")}, scene asks for {rain_target}')
-        if snap.get('rain_level') != [rain_target, rain_target]:
-            problems.append(f'rain levels {snap.get("rain_level")}, scene asks for [{rain_target}, {rain_target}]')
-        if snap.get('thunder') != thunder_target:
-            problems.append(f'thunder level {snap.get("thunder")}, scene asks for {thunder_target}')
-        if snap.get('thunder_level') != [thunder_target, thunder_target]:
-            problems.append(f'thunder levels {snap.get("thunder_level")}, '
+        if clocks.get('rain') != rain_target:
+            problems.append(f'rain level {clocks.get("rain")}, scene asks for {rain_target}')
+        if clocks.get('rain_level') != [rain_target, rain_target]:
+            problems.append(f'rain levels {clocks.get("rain_level")}, scene asks for [{rain_target}, {rain_target}]')
+        if clocks.get('thunder') != thunder_target:
+            problems.append(f'thunder level {clocks.get("thunder")}, scene asks for {thunder_target}')
+        if clocks.get('thunder_level') != [thunder_target, thunder_target]:
+            problems.append(f'thunder levels {clocks.get("thunder_level")}, '
                             f'scene asks for [{thunder_target}, {thunder_target}]')
         if problems:
             raise RuntimeError(f'{self.label}: {scene} is not the scene it claims: ' + '; '.join(problems))
         return status
 
     def close(self):
-        """Reap the client and remove the socket folder, whatever its shutdown reply was."""
+        """Reap the client and remove its socket folder, whatever the shutdown reply was or interrupts it."""
+        asked = False
         try:
-            if self.ctl:
+            if self.ctl is not None:
                 try:
                     self.ctl('quit', 120)
-                except (OSError, RuntimeError, ValueError):
+                    asked = True
+                except BaseException:
                     pass
                 try:
                     self.ctl.close()
-                except OSError:
+                except BaseException:
                     pass
                 self.ctl = None
-            if self.process is not None:
-                try:
-                    self.process.wait(60)
-                except subprocess.TimeoutExpired:
-                    self.process.kill()
-                    self.process.wait()
         finally:
-            if self.log is not None:
-                self.log.close()
-            if self.socket_dir is not None:
-                shutil.rmtree(self.socket_dir, ignore_errors=True)
+            try:
+                if self.process is not None:
+                    # 🤖 Agent: Without a working socket there is nothing to wait for, so an interrupt cannot stall here.
+                    if not asked:
+                        self.process.kill()
+                    reap(self.process, 60 if asked else 5)
+            finally:
+                try:
+                    if self.log is not None:
+                        self.log.close()
+                finally:
+                    if self.socket_dir is not None:
+                        shutil.rmtree(self.socket_dir, ignore_errors=True)
+                        self.socket_dir = None
 
 
 def resolve_scenes(raw, sample: int | None):
@@ -390,7 +451,6 @@ def shoot(session: Session, out: Path, scene: str):
         session.run('weather clear 1000000')
     session.wait_ready()
     session.wait_ticks(60)
-    session.snap()
     if 'chat' in ui:
         session.checked('options-set chatVisibility 0')
         for colour in ('white', 'yellow', 'red', 'aqua'):
@@ -408,8 +468,8 @@ def shoot(session: Session, out: Path, scene: str):
     if 'options' in ui:
         session.checked('options video')
         session.checked('wait-for screen options')
-    snap = session.snap()
-    session.verify_scene(scene, snap)
+    # 🤖 Agent: #7989 pins the frame's clocks inside a capture; a bare snap is gone, so only read them here.
+    session.verify_scene(scene, session.clocks())
     session.screenshot(out / f'{scene}.png')
     if ui:
         session.checked('close')
@@ -420,44 +480,45 @@ def shoot(session: Session, out: Path, scene: str):
     session.wait_ticks(60)
 
 
-def frame_problem(path: Path):
-    """Why `path` is not a complete PNG frame of SIZE, or None."""
+def frame_problem(path: Path, size=SIZE):
+    """Why `path` is not one whole PNG frame of `size` (tools/png_exact.py checks the container), or None."""
     try:
-        width, height, bpp, raw, _ = read_png(path)
-    except (OSError, ValueError, TypeError, KeyError, struct.error, zlib.error) as error:
-        return f'{path}: {error}'
-    if (width, height) != SIZE:
-        return f'{path} is {width}x{height}, not {SIZE[0]}x{SIZE[1]}'
-    stride = width * bpp + 1
-    if len(raw) != height * stride:
-        return f'{path}: {len(raw)} filtered bytes, a {width}x{height} frame has {height * stride}'
-    for y in range(height):
-        kind = raw[y * stride]
-        if kind > 4:
-            return f'{path}: scanline {y} has filter {kind}'
+        width, height, _, _, _ = png_exact.decode(path)
+    except (OSError, ValueError) as error:
+        return str(error)
+    if (width, height) != tuple(size):
+        return f'{path} is {width}x{height}, not {size[0]}x{size[1]}'
     return None
 
 
-def compare_exact(a: Path, b: Path, diff: Path):
-    """Exact comparison by frame_identity's comparator; a difference writes its diff image."""
+def compare_exact(a: Path, b: Path, diff: Path, size=SIZE):
+    """Exact comparison of two png_exact-checked frames of `size`; a difference writes its diff image."""
+    frames = []
     for path in (a, b):
         if not path.is_file():
             return {'ok': False, 'difference': f'missing capture: {path}'}
-        problem = frame_problem(path)
+        problem = frame_problem(path, size)
         if problem:
             return {'ok': False, 'difference': problem}
+        frames.append(png_exact.decode(path))
+    left, right = frames
+    if left[:3] != right[:3] or left[4] != right[4]:
+        return {'ok': False, 'difference': f'size or format differs: {left[:3]} against {right[:3]}'}
+    # 🤖 Agent: The strict decode above is the only way into equality, so a broken container cannot compare equal.
+    if left[3] == right[3]:
+        return {'ok': True, 'difference': None, 'diff': None}
     diff.parent.mkdir(parents=True, exist_ok=True)
     problem = compare(a, b, diff)
     return {'ok': problem is None, 'difference': problem,
             'diff': None if problem is None else str(diff)}
 
 
-def run_scene_set(run_dir: Path, label: str, scenes, display: str):
+def run_scene_set(run_dir: Path, label: str, scenes, display: PrivateDisplay):
     out = run_dir / 'shots' / label
     out.mkdir(parents=True, exist_ok=True)
-    session = Session(label, display, run_dir)
-    started = time.monotonic()
+    session, started = None, time.monotonic()
     try:
+        session = Session(label, display, run_dir)
         session.connect()
         prepare(session)
         boot = time.monotonic() - started
@@ -467,7 +528,8 @@ def run_scene_set(run_dir: Path, label: str, scenes, display: str):
                 'seconds': round(time.monotonic() - started, 2),
                 'shots': {scene: str(out / f'{scene}.png') for scene in scenes}}
     finally:
-        session.close()
+        if session is not None:
+            session.close()
 
 
 def diagnostic_tail(run_dir: Path, lines=20):
@@ -483,6 +545,19 @@ def diagnostic_tail(run_dir: Path, lines=20):
     return '\n'.join(found)
 
 
+def prune_scratch(run_dir: Path):
+    """Drop the given homes and each game folder but its client log, keeping shots, diff images and the report."""
+    shutil.rmtree(run_dir / 'home', ignore_errors=True)
+    for game in (run_dir / 'games').glob('*'):
+        for child in game.iterdir():
+            if child.name == 'client.log':
+                continue
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+
+
 def main(argv=None):
     global BINARY
     parser = argparse.ArgumentParser(description=__doc__)
@@ -490,7 +565,7 @@ def main(argv=None):
                         help='scenes to sample from the selected ones (default: every selected scene)')
     parser.add_argument('--scenes')
     parser.add_argument('--display', default=None,
-                        help="display number for this run's own Xvfb (default: Xvfb picks a free one)")
+                        help="number for this run's own Xvfb (default: claim a free one; :0 and :99 are refused)")
     parser.add_argument('--binary', type=Path, default=BINARY,
                         help='sunrise-client built with --profile fast (default: target/fast)')
     parser.add_argument('--keep', action='store_true')
@@ -503,26 +578,27 @@ def main(argv=None):
     if not BINARY.is_file():
         parser.error(f'--binary {args.binary}: no such file')
     RUN.mkdir(parents=True, exist_ok=True)
+    display = None
     try:
         display = PrivateDisplay(args.display)
     except CaptureError as error:
         parser.error(str(error))
-    run_dir = None
+    run_dir, keep = None, args.keep
     try:
         # 🤖 Agent: A fresh run folder per invocation: two runs, or two people's runs, cannot share a game folder or shot.
         run_dir = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'), dir=RUN))
-        report = {'display': display.name, 'size': SIZE, 'sample': sample,
+        report = {'display': display.name, 'display_pid': display.pid, 'size': SIZE, 'sample': sample,
                   'comparison': 'exact pixel equality (tools/test_frame_identity_parity.compare)', 'runs': {}}
 
-        batched = run_scene_set(run_dir, 'batched', sample, display.name)
-        shuffled = run_scene_set(run_dir, 'shuffled', list(reversed(sample)), display.name)
+        batched = run_scene_set(run_dir, 'batched', sample, display)
+        shuffled = run_scene_set(run_dir, 'shuffled', list(reversed(sample)), display)
         report['runs']['batched'] = batched
         report['runs']['shuffled'] = shuffled
 
         alone, alone_seconds = {}, 0.0
         for scene in sample:
             started = time.monotonic()
-            run = run_scene_set(run_dir, f'alone-{scene}', [scene], display.name)
+            run = run_scene_set(run_dir, f'alone-{scene}', [scene], display)
             alone_seconds += time.monotonic() - started
             alone[scene] = run['shots'][scene]
         report['runs']['alone'] = {'boots': len(sample), 'seconds': round(alone_seconds, 2)}
@@ -550,23 +626,22 @@ def main(argv=None):
             for mode in ('alone', 'shuffled'):
                 result = row[mode]
                 print(row['scene'], mode, 'identical' if result['ok'] else f'differs: {result["difference"]}')
-        if keep:
-            print('captures, report and diff images in', run_dir)
-        else:
-            shutil.rmtree(run_dir, ignore_errors=True)
         return 0 if report['neutral'] else 1
     except BaseException:
         tail = diagnostic_tail(run_dir) if run_dir is not None else ''
         if tail:
             print(tail, file=sys.stderr)
-        if run_dir is not None:
-            if args.keep:
-                print('run folder kept at', run_dir, file=sys.stderr)
-            else:
-                shutil.rmtree(run_dir, ignore_errors=True)
         raise
     finally:
-        display.close()
+        # 🤖 Agent: One owner for the display and the folder: an interrupt cannot leave Xvfb, sockets or homes behind.
+        if display is not None:
+            display.close()
+        if run_dir is not None:
+            if keep:
+                prune_scratch(run_dir)
+                print('captures, report and diff images in', run_dir, file=sys.stderr if sys.exc_info()[0] else sys.stdout)
+            else:
+                shutil.rmtree(run_dir, ignore_errors=True)
 
 
 if __name__ == '__main__':

@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Capture a window on a verified private Xvfb display as a PNG for one exact comparator."""
+"""Capture a window on the Xvfb this run started, as a PNG one exact comparator reads."""
 import argparse
 import ctypes
 import ctypes.util
 import os
 import re
-import select
 import shutil
 import struct
 import subprocess
@@ -18,6 +17,10 @@ from pathlib import Path
 ZPIXMAP = 2
 LSB_FIRST, MSB_FIRST = 0, 1
 IS_VIEWABLE = 2
+# 🤖 Agent: The displays this tool never starts or connects to: the desktop and the reserved capture display.
+RESERVED_DISPLAYS = (0, 99)
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+COOKIE_NAME = b'MIT-MAGIC-COOKIE-1'
 # 🤖 Agent: Xlib's own names for the errors the handler records.
 X_ERRORS = {1: 'BadRequest', 2: 'BadValue', 3: 'BadWindow', 4: 'BadPixmap', 5: 'BadAtom', 6: 'BadCursor',
             7: 'BadFont', 8: 'BadMatch', 9: 'BadDrawable', 10: 'BadAccess', 11: 'BadAlloc', 12: 'BadColor',
@@ -122,27 +125,142 @@ def decode(raw, width, height, stride, bits_per_pixel, byte_order, red, green, b
 
 
 def display_number(name: str) -> int:
-    """A local `:N` display's number; `:0`, a host name and a non-numeric value are refused."""
+    """A local `:N` display's number; :0, :99, a host name and a non-numeric value are refused."""
     match = re.fullmatch(r':(\d+)', name.strip())
     if match is None:
         raise CaptureError(f'display {name!r}: a local virtual display such as :78 is required')
     number = int(match.group(1))
-    if number == 0:
-        raise CaptureError('display :0 is the desktop; start a private Xvfb and pass its display')
+    if number in RESERVED_DISPLAYS:
+        raise CaptureError(f'display :{number} is reserved (the desktop is :0); start a private Xvfb')
     return number
 
 
-def verify_private_display(name: str) -> str:
-    """`name`, after proving a local Xvfb owns its socket and lock; anything else is refused."""
-    number = display_number(name)
-    socket_path = Path(f'/tmp/.X11-unix/X{number}')
-    lock_path = Path(f'/tmp/.X{number}-lock')
-    if not socket_path.exists() or not lock_path.is_file():
-        raise CaptureError(f'display {name}: no X socket and lock; start it with Xvfb -displayfd')
+def socket_path(number: int) -> Path:
+    return Path(f'/tmp/.X11-unix/X{number}')
+
+
+def lock_path(number: int) -> Path:
+    return Path(f'/tmp/.X{number}-lock')
+
+
+def lock_pid(number: int):
+    """The pid the display's lock names, or None when there is no readable lock."""
     try:
-        pid = int(lock_path.read_text().split()[0])
-        owner = Path(f'/proc/{pid}/comm').read_text().strip()
-    except (OSError, ValueError, IndexError) as error:
+        return int(lock_path(number).read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def claimed(number: int) -> bool:
+    """Whether a socket or lock already claims the display, checked before any Xvfb is started for it."""
+    return socket_path(number).exists() or lock_path(number).exists()
+
+
+def free_display_number(start: int = 1, stop: int = 200):
+    """The first number this run can claim, never a reserved display and never one already claimed."""
+    for number in range(start, stop):
+        if number not in RESERVED_DISPLAYS and not claimed(number):
+            return number
+    return None
+
+
+def auth_file(folder: Path) -> Path:
+    """A new Xauthority file holding one random wildcard cookie, so only this run's Xvfb accepts it."""
+    cookie = os.urandom(16)
+    entry = (struct.pack('>H', 0xFFFF) + struct.pack('>H', 0) + struct.pack('>H', 0)
+             + struct.pack('>H', len(COOKIE_NAME)) + COOKIE_NAME
+             + struct.pack('>H', len(cookie)) + cookie)
+    path = folder / 'Xauthority'
+    path.write_bytes(entry)
+    path.chmod(0o600)
+    return path
+
+
+_LIBX11 = None
+
+
+def xlib():
+    """libX11, loaded and given its signatures once; every X call in this tool goes through it."""
+    global _LIBX11
+    if _LIBX11 is not None:
+        return _LIBX11
+    library = ctypes.util.find_library('X11')
+    if not library:
+        raise CaptureError('libX11 was not found; install the X11 client library')
+    try:
+        lib = ctypes.CDLL(library)
+    except OSError as error:
+        raise CaptureError(f'libX11 could not be loaded: {error}') from error
+    lib.XOpenDisplay.restype = ctypes.c_void_p
+    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    lib.XDefaultRootWindow.restype = ctypes.c_ulong
+    lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    lib.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                               ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                               ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                               ctypes.POINTER(ctypes.c_uint)]
+    lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                         ctypes.POINTER(XWindowAttributes)]
+    lib.XGetImage.restype = ctypes.POINTER(XImage)
+    lib.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+    lib.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
+    lib.XFree.argtypes = [ctypes.c_void_p]
+    lib.XSetErrorHandler.argtypes = [ERROR_HANDLER_TYPE]
+    lib.XSetErrorHandler.restype = ctypes.c_void_p
+    lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    _LIBX11 = lib
+    return lib
+
+
+def open_display(name: str, auth: Path):
+    """XOpenDisplay that presents only this run's cookie; None when the display does not accept it."""
+    lib = xlib()
+    previous = os.environ.get('XAUTHORITY')
+    os.environ['XAUTHORITY'] = str(auth)
+    try:
+        return lib.XOpenDisplay(name.encode())
+    finally:
+        if previous is None:
+            os.environ.pop('XAUTHORITY', None)
+        else:
+            os.environ['XAUTHORITY'] = previous
+
+
+def reap(process, timeout: float = 10):
+    """Wait for a process, killing it after `timeout`; an interrupt during the wait kills it and waits again."""
+    for _ in range(6):
+        try:
+            process.wait(timeout)
+            return
+        except subprocess.TimeoutExpired:
+            process.kill()
+            timeout = 5
+        except KeyboardInterrupt:
+            process.kill()
+            timeout = 5
+    try:
+        process.wait(5)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        pass
+
+
+def verify_owned_display(name: str, owner_pid, auth) -> str:
+    """`name`, after proving that `owner_pid`'s Xvfb holds its lock and socket and knows `auth`."""
+    number = display_number(name)
+    if owner_pid is None or auth is None:
+        raise CaptureError(f'display {name}: pass the --owner-pid and --auth of the Xvfb that owns it')
+    try:
+        owner_pid = int(owner_pid)
+    except (TypeError, ValueError) as error:
+        raise CaptureError(f'display {name}: owner pid {owner_pid!r} is not a number') from error
+    if not socket_path(number).exists():
+        raise CaptureError(f'display {name}: no X socket; start the Xvfb this capture should read')
+    if lock_pid(number) != owner_pid:
+        raise CaptureError(f'display {name} is not owned by pid {owner_pid}')
+    try:
+        owner = Path(f'/proc/{owner_pid}/comm').read_text().strip()
+    except OSError as error:
         raise CaptureError(f'display {name}: cannot read its owning process: {error}') from error
     if owner != 'Xvfb':
         raise CaptureError(f'display {name} is owned by {owner}, not Xvfb; use a private Xvfb')
@@ -150,123 +268,101 @@ def verify_private_display(name: str) -> str:
 
 
 class PrivateDisplay:
-    """An Xvfb this process starts, on `requested`'s number or one Xvfb picks; never a desktop display."""
+    """One Xvfb this process starts, on a number it claims first and a cookie only it knows."""
 
-    def __init__(self, requested: str | None = None, screen: str = '1280x1024x24'):
+    def __init__(self, requested: str | None = None, screen: str = '1280x1024x24', attempts: int = 20):
         self.process = None
         self.name = None
-        if requested is None:
-            self._start_chosen(screen)
-        else:
-            self._start_number(display_number(requested), screen)
+        self.pid = None
+        self.auth = None
+        self.folder = Path(tempfile.mkdtemp(prefix='sunrise-xvfb-'))
+        try:
+            self.auth = auth_file(self.folder)
+            if requested is None:
+                self._start_free(screen, attempts)
+            else:
+                number = display_number(requested)
+                if claimed(number):
+                    raise CaptureError(f'display :{number} is already claimed; omit --display to claim a free one')
+                self._start(number, screen)
+        except BaseException:
+            self.close()
+            raise
 
-    def _start_number(self, number: int, screen: str):
-        name = f':{number}'
-        if Path(f'/tmp/.X{number}-lock').exists() or Path(f'/tmp/.X11-unix/X{number}').exists():
-            raise CaptureError(f'display {name} is already in use; omit --display to let Xvfb pick one')
+    def _start_free(self, screen: str, attempts: int):
+        """Start on a free number, trying another when a racing launcher claims it between the check and the start."""
+        last = None
+        for _ in range(attempts):
+            number = free_display_number()
+            if number is None:
+                raise CaptureError('no free display number between :1 and :199')
+            try:
+                self._start(number, screen)
+                return
+            except CaptureError as error:
+                last = error
+        raise CaptureError(f'Xvfb could not claim a free display: {last}')
+
+    def _start(self, number: int, screen: str):
         try:
             self.process = subprocess.Popen(
-                ['Xvfb', name, '-screen', '0', screen, '-nolisten', 'tcp', '+extension', 'GLX', '-noreset'],
+                ['Xvfb', f':{number}', '-auth', str(self.auth), '-screen', '0', screen,
+                 '-nolisten', 'tcp', '+extension', 'GLX', '-noreset'],
                 stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         except OSError as error:
             raise CaptureError(f'Xvfb could not start: {error}') from error
-        self._wait_for_number(number, name)
+        self.pid = self.process.pid
+        self.name = f':{number}'
+        try:
+            self._wait_ready(number)
+        except BaseException:
+            self._stop()
+            raise
 
-    def _wait_for_number(self, number: int, name: str):
+    def _wait_ready(self, number: int):
+        """Socket, lock pid and child checked in one pass, then proved by an authenticated connection."""
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                break
-            if Path(f'/tmp/.X11-unix/X{number}').exists():
-                self.name = name
+                raise CaptureError(f'Xvfb exited before display :{number} was ready')
+            if socket_path(number).exists() and lock_pid(number) == self.pid:
+                display = open_display(f':{number}', self.auth)
+                if not display:
+                    raise CaptureError(f'display :{number} did not accept this run\'s cookie')
+                xlib().XCloseDisplay(display)
                 return
             time.sleep(0.05)
-        self.close()
-        raise CaptureError(f'Xvfb did not report a ready display {name} within 30 seconds')
+        raise CaptureError(f'Xvfb did not report a ready display :{number} within 30 seconds')
 
-    def _start_chosen(self, screen: str):
-        read_fd, write_fd = os.pipe()
-        with os.fdopen(read_fd, 'rb', buffering=0) as ready, os.fdopen(write_fd, 'wb') as notify:
-            try:
-                self.process = subprocess.Popen(
-                    ['Xvfb', '-displayfd', str(notify.fileno()), '-screen', '0', screen,
-                     '-nolisten', 'tcp', '+extension', 'GLX', '-noreset'],
-                    pass_fds=(notify.fileno(),), stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-            except OSError as error:
-                raise CaptureError(f'Xvfb could not start: {error}') from error
-            notify.close()
-            try:
-                if not select.select([ready], [], [], 30)[0]:
-                    raise CaptureError('Xvfb did not report a ready display within 30 seconds')
-                number = ready.readline().strip()
-                if not number.isdigit():
-                    raise CaptureError('Xvfb exited without reporting a ready display')
-                self.name = ':' + number.decode('ascii')
-            except BaseException:
-                self.close()
-                raise
-        if self.name == ':0':
-            self.close()
-            self._start_any_above_zero(screen)
-
-    def _start_any_above_zero(self, screen: str):
-        for number in range(1, 200):
-            if Path(f'/tmp/.X{number}-lock').exists() or Path(f'/tmp/.X11-unix/X{number}').exists():
-                continue
-            try:
-                self._start_number(number, screen)
-                return
-            except CaptureError:
-                continue
-        raise CaptureError('Xvfb could not start on any display above :0')
+    def _stop(self):
+        """Reap the Xvfb this object started, once, whatever state it is in."""
+        process, self.process = self.process, None
+        self.name = self.pid = None
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+            reap(process, 10)
 
     def close(self):
-        process, self.process = self.process, None
-        if process is None:
-            return
-        if process.poll() is None:
-            process.terminate()
+        """Stop this run's Xvfb and remove its cookie folder; safe to call more than once."""
         try:
-            process.wait(10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+            self._stop()
+        finally:
+            shutil.rmtree(self.folder, ignore_errors=True)
+            self.auth = None
 
 
 class X:
-    def __init__(self, display: str):
-        display = verify_private_display(display)
-        library = ctypes.util.find_library('X11')
-        if not library:
-            raise CaptureError('libX11 was not found; install the X11 client library')
-        try:
-            self.lib = ctypes.CDLL(library)
-        except OSError as error:
-            raise CaptureError(f'libX11 could not be loaded: {error}') from error
-        lib = self.lib
-        lib.XOpenDisplay.restype = ctypes.c_void_p
-        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        lib.XDefaultRootWindow.restype = ctypes.c_ulong
-        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        lib.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
-                                   ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
-                                   ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
-                                   ctypes.POINTER(ctypes.c_uint)]
-        lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
-                                             ctypes.POINTER(XWindowAttributes)]
-        lib.XGetImage.restype = ctypes.POINTER(XImage)
-        lib.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
-                                  ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
-        lib.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
-        lib.XFree.argtypes = [ctypes.c_void_p]
-        lib.XSetErrorHandler.argtypes = [ERROR_HANDLER_TYPE]
-        lib.XSetErrorHandler.restype = ctypes.c_void_p
-        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        self.dpy = lib.XOpenDisplay(display.encode())
+    """An Xlib connection to a display this run started, proved by that display's pid and cookie."""
+
+    def __init__(self, display: str, owner_pid, auth):
+        self.display = verify_owned_display(display, owner_pid, auth)
+        self.lib = xlib()
+        self.dpy = open_display(self.display, auth)
         if not self.dpy:
-            raise CaptureError(f'cannot open display {display}')
+            raise CaptureError(f'display {self.display} refused this run\'s cookie')
         # 🤖 Agent: Installed before the first window call, so a bad window is an error value, not an exit.
-        lib.XSetErrorHandler(ERROR_HANDLER)
+        self.lib.XSetErrorHandler(ERROR_HANDLER)
 
     def attributes(self, window: int):
         attributes = XWindowAttributes()
@@ -326,7 +422,14 @@ class X:
         return rgb, width, height
 
     def close(self):
-        self.lib.XCloseDisplay(self.dpy)
+        """Close the Xlib connection, once; a disconnect that fails has nothing left to clean."""
+        dpy, self.dpy = getattr(self, 'dpy', None), None
+        if dpy is None:
+            return
+        try:
+            self.lib.XCloseDisplay(dpy)
+        except OSError:
+            pass
 
 
 def choose_window(x: X, display: str, window: int | None, size):
@@ -366,7 +469,7 @@ def png_bytes(rgb: bytes, width: int, height: int) -> bytes:
             at = (y * width + x) * 3
             line += rgb[at:at + 3] + b'\xff'
         rows.append(bytes(line))
-    return (b'\x89PNG\r\n\x1a\n'
+    return (PNG_SIGNATURE
             + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))
             + chunk(b'IDAT', zlib.compress(b''.join(rows), 6))
             + chunk(b'IEND', b''))
@@ -408,8 +511,9 @@ def parse_size(text: str):
     return width, height
 
 
-def capture(display: str, out: Path, size, window: int | None = None) -> Path:
-    x = X(display)
+def capture(display: str, out: Path, size, owner_pid, auth, window: int | None = None) -> Path:
+    """Capture `window` or the one window of `size` on `display`, which `owner_pid` and `auth` must own."""
+    x = X(display, owner_pid, auth)
     try:
         chosen = choose_window(x, display, window, size)
         rgb, width, height = x.grab(chosen)
@@ -424,26 +528,36 @@ def capture(display: str, out: Path, size, window: int | None = None) -> Path:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('display', nargs='?', default=None, help='X display, e.g. :78')
+    parser.add_argument('display', nargs='?', default=None, help='X display this run started, e.g. :78')
     parser.add_argument('path', nargs='?', default=None, help='output PNG')
     parser.add_argument('--display', dest='display_opt', default=None)
+    parser.add_argument('--owner-pid', type=int, default=None, help="the pid of the Xvfb that owns it")
+    parser.add_argument('--auth', type=Path, default=None, help="that Xvfb's Xauthority cookie file")
     parser.add_argument('--out', type=Path, default=None)
     parser.add_argument('--size', default=None, help='window size to find, WIDTHxHEIGHT (default: 854x480)')
     parser.add_argument('--window', type=lambda value: int(value, 0),
                         help='window id (0x… or decimal), instead of finding it by size')
     args = parser.parse_args(argv)
-    display = args.display_opt or args.display or ':78'
-    out, allocated = None, args.out is None and args.path is None
+    display = args.display_opt or args.display
+    if not display:
+        parser.error('pass the display this run started, e.g. :78')
+    if args.owner_pid is None or args.auth is None:
+        parser.error('--owner-pid and --auth prove the display belongs to this run')
+    allocated = args.out is None and args.path is None
+    out, captured = None, False
     try:
         size = parse_size(args.size) if args.size is not None else (None if args.window is not None else (854, 480))
         out = output_path(args.out or (Path(args.path) if args.path else None))
-        print(capture(display, out, size, args.window))
+        print(capture(display, out, size, args.owner_pid, args.auth, args.window))
+        captured = True
+        return 0
     except (CaptureError, OSError) as error:
-        if allocated and out is not None:
-            shutil.rmtree(out.parent, ignore_errors=True)
         print(error, file=sys.stderr)
         return 2
-    return 0
+    finally:
+        # 🤖 Agent: An interrupt or a disconnect must not leave the allocated folder behind; a requested path stays.
+        if allocated and out is not None and not captured:
+            shutil.rmtree(out.parent, ignore_errors=True)
 
 
 if __name__ == '__main__':

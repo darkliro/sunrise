@@ -395,6 +395,7 @@ paths = [
   "crates/sunrise-client-gameplay/src/game/interface/render_tick.rs", "crates/sunrise-client-gameplay/src/game/game_client.rs",
   "crates/sunrise-client-render/*", "crates/sunrise-assets/*", "crates/sunrise-optifine/*", "crates/sunrise-connected/*", "crates/sunrise-polytone/*",
   "crates/sunrise-shader*", "crates/sunrise-hdr/*",
+  "tools/render_hud_mega.py", "tools/render_vanilla_capture.py", "tools/test_render_hud_parity.py",
 ]
 cargo = [
   { package = "sunrise-assets", target = "lib", filter = "" },

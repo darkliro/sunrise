@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from tools import render_hud_mega, render_vanilla_capture, test_render_hud_parity
 from tools.test_frame_identity_parity import write_png
@@ -22,6 +23,12 @@ class ComparerTests(unittest.TestCase):
     def test_empty_and_truncated_frames_are_refused(self):
         with tempfile.TemporaryDirectory() as folder:
             self.assertEqual(test_render_hud_parity.frame_problems(Path(folder)), [])
+
+    def test_a_corrupt_container_with_complete_scanlines_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good = Path(folder) / 'good.png'
+            write_png(good, *render_hud_mega.SIZE, test_render_hud_parity.picture(*render_hud_mega.SIZE))
+            self.assertEqual(test_render_hud_parity.strict_container_problems(Path(folder), good), [])
 
     def test_the_default_run_cannot_skip_a_scene(self):
         self.assertEqual(test_render_hud_parity.scene_problems(), [])
@@ -145,6 +152,8 @@ class DriverTests(unittest.TestCase):
             def wait(self, timeout=None):
                 self.waits += 1
                 return 0
+            def poll(self):
+                return 0
             def kill(self):
                 self.kills += 1
 
@@ -154,10 +163,61 @@ class DriverTests(unittest.TestCase):
             session.log = io.StringIO()
             session.socket_dir = Path(folder) / 'socket-dir'
             session.socket_dir.mkdir()
+            socket_dir = session.socket_dir
             session.close()
-            self.assertFalse(session.socket_dir.exists())
+            self.assertFalse(socket_dir.exists())
             self.assertEqual(session.process.waits, 1)
             self.assertTrue(session.log.closed)
+
+    def test_renderer_readiness_waits_for_no_dirty_light_and_a_drawn_frame(self):
+        statuses = [
+            {'player': {'position': [0, 0, 0]}, 'chunks': 4, 'pending_chunks': 0, 'dirty_light': 3,
+             'frames': 10, 'server': {'loaded': True}},
+            {'player': {'position': [0, 0, 0]}, 'chunks': 4, 'pending_chunks': 0, 'dirty_light': 0,
+             'frames': 11, 'server': {'loaded': True}},
+            {'player': {'position': [0, 0, 0]}, 'chunks': 4, 'pending_chunks': 0, 'dirty_light': 0,
+             'frames': 12, 'server': {'loaded': True}},
+        ]
+        polls = iter(statuses + [statuses[-1]] * 4)
+        session = fake_session(lambda line: next(polls) if line.startswith('status') else {'ok': True})
+        self.assertEqual(session.wait_ready(timeout=5)['frames'], 12)
+        self.assertEqual(sum(1 for line in session.ctl.lines if line.startswith('status')), 3)
+
+    def test_renderer_readiness_refuses_a_frame_that_never_settles(self):
+        session = fake_session(lambda line: ({'player': {}, 'chunks': 4, 'pending_chunks': 1, 'dirty_light': 0,
+                                              'frames': 1, 'server': {'loaded': True}}
+                                             if line.startswith('status') else {'ok': True}))
+        with self.assertRaisesRegex(RuntimeError, 'not ready'):
+            session.wait_ready(timeout=0.2)
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_every_boot_call_is_cut_to_the_time_left(self):
+        deadline = render_hud_mega.Deadline(0.05)
+        self.assertLessEqual(deadline.timeout(300), 0.06)
+        time.sleep(0.06)
+        with self.assertRaisesRegex(RuntimeError, 'deadline'):
+            deadline.timeout(300)
+
+
+class HomeTests(unittest.TestCase):
+    def test_each_boot_gets_its_own_homes_and_only_this_runs_display(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            auth = run / 'Xauthority'
+            auth.write_bytes(b'')
+            display = SimpleNamespace(name=':78', auth=auth)
+            folder_a, first = render_hud_mega.session_env(display, run, 'batched')
+            folder_b, second = render_hud_mega.session_env(display, run, 'shuffled')
+            self.assertNotEqual(folder_a, folder_b)
+            for key in ('SUNRISE_HOME', 'SUNRISE_LAUNCHER_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME',
+                        'XDG_CACHE_HOME', 'XDG_STATE_HOME'):
+                self.assertNotEqual(first[key], second[key], key)
+                self.assertTrue(Path(first[key]).is_dir(), key)
+                self.assertTrue(Path(first[key]).is_relative_to(run), key)
+            self.assertEqual(first['DISPLAY'], ':78')
+            self.assertEqual(first['XAUTHORITY'], str(auth))
+            self.assertNotIn('WAYLAND_DISPLAY', first)
 
 
 class CaptureTests(unittest.TestCase):

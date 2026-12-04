@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline checks for the render-HUD driver and X11 capture: no game, no display, no GPU."""
+import os
 import shutil
 import struct
 import sys
@@ -9,8 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools import render_hud_mega, render_vanilla_capture  # noqa: E402
-from tools.test_frame_identity_parity import compare, write_png  # noqa: E402
+from tools import png_exact, render_hud_mega, render_vanilla_capture  # noqa: E402
+from tools.test_frame_identity_parity import write_png  # noqa: E402
 
 LSB_FIRST = render_vanilla_capture.LSB_FIRST
 MSB_FIRST = render_vanilla_capture.MSB_FIRST
@@ -27,8 +28,29 @@ def picture(width, height, shift=0):
     return rows
 
 
+def png_parts(data):
+    """The `(kind, body)` chunks of a PNG, in order."""
+    parts, at = [], 8
+    while at < len(data):
+        length, kind = struct.unpack('>I4s', data[at:at + 8])
+        parts.append((kind, data[at + 8:at + 8 + length]))
+        at += 12 + length
+    return parts
+
+
+def assemble(parts, bad_crc=None):
+    """PNG bytes from `(kind, body)` chunks, with the CRC of chunk `bad_crc` deliberately wrong."""
+    out = bytearray(b'\x89PNG\r\n\x1a\n')
+    for index, (kind, body) in enumerate(parts):
+        crc = zlib.crc32(kind + body) & 0xFFFFFFFF
+        if index == bad_crc:
+            crc ^= 0xFFFFFFFF
+        out += struct.pack('>I', len(body)) + kind + body + struct.pack('>I', crc)
+    return bytes(out)
+
+
 def comparison_problems(folder, size=(854, 480)):
-    """The exact comparator passes identical PNGs, fails a 24-step shift of every pixel, and writes a diff."""
+    """compare_exact passes identical PNGs, fails a 24-step shift of every pixel, and writes a diff."""
     folder = Path(folder)
     width, height = size
     same, copy, shifted = folder / 'same.png', folder / 'copy.png', folder / 'shifted.png'
@@ -36,9 +58,10 @@ def comparison_problems(folder, size=(854, 480)):
     write_png(copy, width, height, picture(width, height))
     write_png(shifted, width, height, picture(width, height, 24))
     problems = []
-    if compare(same, copy, folder / 'diff-none.png') is not None:
+    if not render_hud_mega.compare_exact(same, copy, folder / 'diff-none.png', size)['ok']:
         problems.append('byte-identical captures compared as different')
-    if compare(same, shifted, folder / 'diff-shift.png') is None:
+    result = render_hud_mega.compare_exact(same, shifted, folder / 'diff-shift.png', size)
+    if result['ok']:
         problems.append('a 24-step shift of every pixel compared as identical')
     elif not (folder / 'diff-shift.png').is_file():
         problems.append('a differing comparison wrote no diff image')
@@ -46,7 +69,7 @@ def comparison_problems(folder, size=(854, 480)):
 
 
 def frame_problems(folder):
-    """A complete frame passes, while empty or truncated IDAT pairs are refused before comparison."""
+    """A complete frame passes, while empty, truncated and corrupt containers of complete scanlines are refused."""
     folder = Path(folder)
     width, height = render_hud_mega.SIZE
     problems = []
@@ -54,6 +77,8 @@ def frame_problems(folder):
     write_png(good, width, height, picture(width, height))
     if render_hud_mega.frame_problem(good) is not None:
         problems.append(f'a complete frame was refused: {render_hud_mega.frame_problem(good)}')
+    if png_exact.decode(good)[:3] != (width, height, 3):
+        problems.append('a complete frame did not decode as three bytes per pixel')
 
     def raw_png(path, idat):
         def chunk(kind, body):
@@ -75,13 +100,52 @@ def frame_problems(folder):
     result = render_hud_mega.compare_exact(empty_a, empty_b, folder / 'diff-empty.png')
     if result['ok']:
         problems.append('two empty frames compared as identical')
+    return problems + strict_container_problems(folder, good)
+
+
+def strict_container_problems(folder, good):
+    """A PNG whose scanlines are complete but whose container is broken is refused by decode, validation and compare."""
+    folder = Path(folder)
+    parts = png_parts(good.read_bytes())
+    width, height = render_hud_mega.SIZE
+    problems = []
+
+    def refuses(what, data):
+        path = folder / f'container-{what}.png'
+        path.write_bytes(data)
+        try:
+            png_exact.decode(path)
+        except (ValueError, OSError, struct.error, zlib.error):
+            pass
+        else:
+            problems.append(f'{what} passed the strict decoder')
+        if render_hud_mega.frame_problem(path) is None:
+            problems.append(f'{what} passed frame validation')
+        if render_hud_mega.compare_exact(path, good, folder / f'diff-{what}.png')['ok']:
+            problems.append(f'{what} compared equal to a valid frame')
+
+    header = list(parts[0])
+    fields = list(struct.unpack('>IIBBBBB', header[1]))
+    for name, index, value in (('compression', 4, 1), ('filter', 5, 1), ('interlace', 6, 1)):
+        broken = list(fields)
+        broken[index] = value
+        refuses(f'ihdr-{name}', assemble([(b'IHDR', struct.pack('>IIBBBBB', *broken))] + parts[1:]))
+    refuses('bad-idat-crc', assemble(parts, bad_crc=next(i for i, (kind, _) in enumerate(parts) if kind == b'IDAT')))
+    refuses('missing-iend', assemble([part for part in parts if part[0] != b'IEND']))
+    refuses('bytes-after-iend', assemble(parts) + b'junk')
+    trailing = list(parts)
+    trailing[-2] = (b'IDAT', trailing[-2][1] + b'junk')
+    refuses('bytes-after-zlib', assemble(trailing))
+    short_stream = list(parts)
+    short_stream[-2] = (b'IDAT', zlib.compress(b'\0' * (width * 3 + 1) * (height - 1)))
+    refuses('short-stream', assemble(short_stream))
     return problems
 
 
 def isolation_problems():
-    """Both entry points refuse the desktop display; only a local Xvfb-owned display is accepted."""
+    """Both entry points refuse the desktop, the reserved display and any display an owned Xvfb does not back."""
     problems = []
-    for name in (':0', 'localhost:1', '77'):
+    for name in (':0', ':99', 'localhost:1', '77', ':0.0'):
         try:
             render_vanilla_capture.display_number(name)
         except render_vanilla_capture.CaptureError:
@@ -89,18 +153,29 @@ def isolation_problems():
         problems.append(f'display {name!r} was accepted')
     if render_vanilla_capture.display_number(':78') != 78:
         problems.append('display :78 did not parse to 78')
+    for name in (':0', ':99'):
+        try:
+            render_vanilla_capture.PrivateDisplay(name)
+        except render_vanilla_capture.CaptureError:
+            pass
+        else:
+            problems.append(f'the driver accepted --display {name}')
     try:
-        render_vanilla_capture.PrivateDisplay(':0')
-    except render_vanilla_capture.CaptureError:
-        pass
-    else:
-        problems.append('the driver accepted --display :0')
-    try:
-        render_vanilla_capture.verify_private_display(':0')
+        render_vanilla_capture.verify_owned_display(':0', os.getpid(), Path('/nonexistent/Xauthority'))
     except render_vanilla_capture.CaptureError:
         pass
     else:
         problems.append('the helper verified display :0')
+    number = render_vanilla_capture.free_display_number()
+    if number is None:
+        problems.append('no free display number to prove ownership against')
+    else:
+        try:
+            render_vanilla_capture.verify_owned_display(f':{number}', 1, Path('/nonexistent/Xauthority'))
+        except render_vanilla_capture.CaptureError:
+            pass
+        else:
+            problems.append(f'the helper verified unowned display :{number}')
     return problems
 
 
@@ -148,7 +223,7 @@ def decode_problems():
     for what, raw, stride, bits, order, red, green, blue, want in cases:
         got = decode(raw, 1, 1, stride, bits, order, red, green, blue)
         if got != want:
-            problems.append(f'{what}: decoded {tuple(got)}, expected {tuple(want)}')
+            problems.append(f'{what}: decoded {tuple(got)}, expected tuple({tuple(want)})')
     refused_masks = (('no red mask', (0, 0x00FF00, 0x0000FF)),
                      ('a mask with holes', (0x0F0F00, 0x00FF00, 0x0000FF)))
     for what, masks in refused_masks:
@@ -197,7 +272,7 @@ def main():
     found = problems()
     for problem in found:
         print(problem)
-    print('render_hud: comparison, frame, scene, display, decode and output checks passed' if not found
+    print('render_hud: comparison, container, scene, display, decode and output checks passed' if not found
           else f'render_hud: {len(found)} problems')
     return 1 if found else 0
 
