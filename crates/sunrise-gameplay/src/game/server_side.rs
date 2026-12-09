@@ -1958,6 +1958,7 @@ impl<'a> ServerGame<'a> {
         let mut game = crate::game::ServerGame {
             common: sunrise_gameplay_common::game::ConstructInit::<true>::assemble_common(res, wp),
             server: *server,
+            plugin_host: crate::game::plugin_host::SunrisePluginHost::new(),
         };
         game.reset_entity_residency();
         game

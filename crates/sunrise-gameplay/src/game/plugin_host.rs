@@ -1,8 +1,12 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
+use sunrise_game_data::text::Text;
+use sunrise_plugin_sdk::actor::VecMessageSink;
 use sunrise_plugin_sdk::admin::{BanList, OperatorList, Whitelist};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::ConfigStore;
+use sunrise_plugin_sdk::error::SdkError;
 use sunrise_plugin_sdk::event::{EventBus, dispatch_event};
 use sunrise_plugin_sdk::events::block::BlockBreakEvent;
 use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
@@ -83,8 +87,9 @@ impl<'a, 'g> SunriseLiveServer<'a, 'g> {
 
     pub fn tick_folia(&mut self) {
         let mut folia = std::mem::take(self.host.runtime_mut().folia_mut());
-        folia.tick_with(self);
+        let ticked = catch_unwind(AssertUnwindSafe(|| folia.tick_with(self)));
         *self.host.runtime_mut().folia_mut() = folia;
+        contain("tick", ticked);
     }
 
     pub fn tick_scheduler(&mut self, now: u64) -> usize {
@@ -113,6 +118,18 @@ fn broadcast_packet(msg: &Component) -> C {
         content,
         overlay: false,
     })
+}
+
+/// Logs a plugin panic so a hook can carry on with its state intact.
+fn contain<T>(hook: &str, result: std::thread::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let message = crate::game::dedicated::panic_message(payload.as_ref());
+            log::error!("plugin {hook} panicked: {message}");
+            None
+        }
+    }
 }
 
 impl ServerContext for SunriseLiveServer<'_, '_> {
@@ -305,6 +322,8 @@ impl CommandHost for SunriseLiveServer<'_, '_> {
 pub struct SunrisePluginHost {
     host: LiveServerHost,
     ticks: u64,
+    booted: bool,
+    shutdown: bool,
 }
 
 impl Default for SunrisePluginHost {
@@ -318,26 +337,56 @@ impl SunrisePluginHost {
         Self {
             host: LiveServerHost::new(),
             ticks: 0,
+            booted: false,
+            shutdown: false,
         }
     }
 
     pub fn boot(&mut self) -> SdkResult<Vec<String>> {
+        if self.booted {
+            return Ok(Vec::new());
+        }
+        self.booted = true;
         let mut plugins = std::mem::take(self.host.plugins_mut());
-        let res = plugins.enable_all(&mut self.host);
+        let enabled = catch_unwind(AssertUnwindSafe(|| plugins.enable_all(&mut self.host)));
         *self.host.plugins_mut() = plugins;
-        let enabled = res?;
-        self.host
-            .lifecycle_mut()
-            .fire(LifecyclePhase::CommandsRegister)?;
+        let enabled = match contain("boot", enabled) {
+            Some(enabled) => enabled?,
+            None => return Ok(Vec::new()),
+        };
+        let registered = catch_unwind(AssertUnwindSafe(|| {
+            self.host
+                .lifecycle_mut()
+                .fire(LifecyclePhase::CommandsRegister)
+        }));
+        if let Some(registered) = contain("commands register", registered) {
+            registered?;
+        }
         Ok(enabled)
     }
 
     pub fn shutdown(&mut self) -> SdkResult<()> {
-        self.host.lifecycle_mut().fire(LifecyclePhase::Shutdown)?;
+        if self.shutdown {
+            return Ok(());
+        }
+        self.shutdown = true;
+        let stopped = catch_unwind(AssertUnwindSafe(|| {
+            self.host.lifecycle_mut().fire(LifecyclePhase::Shutdown)
+        }));
+        if let Some(stopped) = contain("shutdown", stopped) {
+            stopped?;
+        }
         let mut plugins = std::mem::take(self.host.plugins_mut());
-        let res = plugins.disable_all(&mut self.host);
+        let disabled = catch_unwind(AssertUnwindSafe(|| plugins.disable_all(&mut self.host)));
         *self.host.plugins_mut() = plugins;
-        res
+        match contain("shutdown", disabled) {
+            Some(disabled) => disabled,
+            None => Ok(()),
+        }
+    }
+
+    pub fn is_booted(&self) -> bool {
+        self.booted
     }
 
     pub fn dispatch_event<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
@@ -362,27 +411,51 @@ impl SunrisePluginHost {
     }
 
     pub fn plugin_boot(&mut self, game: &mut ServerGame<'_>) -> SdkResult<Vec<String>> {
+        if self.booted {
+            return Ok(Vec::new());
+        }
+        self.booted = true;
         self.with_live_server(game, |live| {
             let mut plugins = std::mem::take(live.runtime_mut().plugins_mut());
-            let res = plugins.enable_all(live);
+            let enabled = catch_unwind(AssertUnwindSafe(|| plugins.enable_all(live)));
             *live.runtime_mut().plugins_mut() = plugins;
-            let enabled = res?;
-            live.runtime_mut()
-                .lifecycle_mut()
-                .fire(LifecyclePhase::CommandsRegister)?;
+            let enabled = match contain("boot", enabled) {
+                Some(enabled) => enabled?,
+                None => return Ok(Vec::new()),
+            };
+            let registered = catch_unwind(AssertUnwindSafe(|| {
+                live.runtime_mut()
+                    .lifecycle_mut()
+                    .fire(LifecyclePhase::CommandsRegister)
+            }));
+            if let Some(registered) = contain("commands register", registered) {
+                registered?;
+            }
             Ok(enabled)
         })
     }
 
     pub fn plugin_shutdown(&mut self, game: &mut ServerGame<'_>) -> SdkResult<()> {
+        if self.shutdown {
+            return Ok(());
+        }
+        self.shutdown = true;
         self.with_live_server(game, |live| {
-            live.runtime_mut()
-                .lifecycle_mut()
-                .fire(LifecyclePhase::Shutdown)?;
+            let stopped = catch_unwind(AssertUnwindSafe(|| {
+                live.runtime_mut()
+                    .lifecycle_mut()
+                    .fire(LifecyclePhase::Shutdown)
+            }));
+            if let Some(stopped) = contain("shutdown", stopped) {
+                stopped?;
+            }
             let mut plugins = std::mem::take(live.runtime_mut().plugins_mut());
-            let res = plugins.disable_all(live);
+            let disabled = catch_unwind(AssertUnwindSafe(|| plugins.disable_all(live)));
             *live.runtime_mut().plugins_mut() = plugins;
-            res
+            match contain("shutdown", disabled) {
+                Some(disabled) => disabled,
+                None => Ok(()),
+            }
         })
     }
 
@@ -404,9 +477,16 @@ impl SunrisePluginHost {
     ) -> SdkResult<CommandResult> {
         self.with_live_server(game, |live| {
             let commands = std::mem::take(live.runtime_mut().commands_mut());
-            let result = commands.dispatch(actor, live, raw_line, sink);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                commands.dispatch(actor, live, raw_line, sink)
+            }));
             *live.runtime_mut().commands_mut() = commands;
-            result
+            match contain("command", result) {
+                Some(result) => result,
+                None => Err(SdkError::PluginError(
+                    "the plugin command panicked".to_owned(),
+                )),
+            }
         })
     }
 
@@ -557,12 +637,125 @@ impl SunrisePluginHost {
     }
 }
 
+impl<'g> ServerGame<'g> {
+    /// Runs a plugin hook with the host detached, restoring it even if the plugin panics.
+    fn with_plugin_host<R>(
+        &mut self,
+        fallback: impl FnOnce() -> R,
+        hook: &str,
+        f: impl FnOnce(&mut SunrisePluginHost, &mut ServerGame<'g>) -> R,
+    ) -> R {
+        let mut host = std::mem::take(&mut self.plugin_host);
+        let result = catch_unwind(AssertUnwindSafe(|| f(&mut host, &mut *self)));
+        self.plugin_host = host;
+        match contain(hook, result) {
+            Some(value) => value,
+            None => fallback(),
+        }
+    }
+
+    pub fn plugin_host(&self) -> &SunrisePluginHost {
+        &self.plugin_host
+    }
+
+    pub fn plugin_host_mut(&mut self) -> &mut SunrisePluginHost {
+        &mut self.plugin_host
+    }
+
+    pub fn plugin_boot(&mut self) -> SdkResult<Vec<String>> {
+        self.with_plugin_host(
+            || Ok(Vec::new()),
+            "boot",
+            |host, game| host.plugin_boot(game),
+        )
+    }
+
+    pub fn plugin_shutdown(&mut self) -> SdkResult<()> {
+        self.with_plugin_host(
+            || Ok(()),
+            "shutdown",
+            |host, game| host.plugin_shutdown(game),
+        )
+    }
+
+    pub fn plugin_tick(&mut self) {
+        if !self.plugin_host.is_booted() {
+            return;
+        }
+        self.with_plugin_host(|| (), "tick", |host, game| host.plugin_tick(game));
+    }
+
+    pub fn plugin_player_join(&mut self, event: &mut PlayerJoinEvent) -> SdkResult<()> {
+        self.with_plugin_host(
+            || Ok(()),
+            "join",
+            |host, game| host.plugin_player_join(game, event),
+        )
+    }
+
+    pub fn plugin_block_break(&mut self, event: &mut BlockBreakEvent) -> SdkResult<()> {
+        self.with_plugin_host(
+            || Ok(()),
+            "block break",
+            |host, game| host.plugin_block_break(game, event),
+        )
+    }
+
+    pub fn plugin_command(
+        &mut self,
+        actor: &CommandActor,
+        raw_line: &str,
+        sink: &mut dyn MessageSink,
+    ) -> SdkResult<CommandResult> {
+        self.with_plugin_host(
+            || {
+                Err(SdkError::PluginError(
+                    "the plugin command panicked".to_owned(),
+                ))
+            },
+            "command",
+            |host, game| host.plugin_command(game, actor, raw_line, sink),
+        )
+    }
+
+    /// The engine command path's plugin pass: None when no plugin owns the label.
+    pub fn run_plugin_command(&mut self, command: &str) -> Option<bool> {
+        if !self.plugin_host.is_booted() || self.plugin_host.commands().command_count() == 0 {
+            return None;
+        }
+        let actor = self.plugin_command_actor();
+        let mut sink = VecMessageSink::new();
+        let result = self.plugin_command(&actor, command, &mut sink).ok()?;
+        for message in sink.messages() {
+            self.feedback(Text::literal(message.clone()));
+        }
+        Some(result.is_ok())
+    }
+
+    fn plugin_command_actor(&self) -> CommandActor {
+        if let Some(conn) = self.server.lan_acting
+            && let Some(guest) = self
+                .server
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn))
+        {
+            return CommandActor::player(
+                PlayerRef::new(PlayerId::new(guest.uuid), guest.name.clone()),
+                None,
+            );
+        }
+        CommandActor::console()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicI32, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
 
     use sunrise_plugin_sdk::command::{CommandContext, CommandHandler, CommandSpec};
+    use sunrise_plugin_sdk::event::EventPriority;
     use sunrise_plugin_sdk::identity::PlayerId;
     use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
     use sunrise_plugin_sdk::manager::Plugin;
@@ -572,6 +765,7 @@ mod tests {
     use sunrise_sim::lan::{Joined, Out, PlayerSender, guest::Guest};
 
     use super::*;
+    use crate::game::ServerRunOutcome;
     use crate::game::native_guest_turn_tests::with_guests;
 
     fn push_guest(game: &mut ServerGame<'_>, conn: u32, name: &str) -> mpsc::Receiver<Out> {
@@ -866,6 +1060,267 @@ mod tests {
                 assert!(live.services().get::<u8>().is_none());
                 assert_eq!(live.data_dir(), Path::new("plugins"));
             });
+        });
+    }
+
+    struct LifecyclePlugin {
+        meta: PluginMeta,
+        enables: Arc<AtomicUsize>,
+        disables: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for LifecyclePlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            self.enables.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            self.disables.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_server_lifecycle_boots_plugins_once_and_shuts_them_down_once() {
+        with_guests(|game| {
+            let enables = Arc::new(AtomicUsize::new(0));
+            let disables = Arc::new(AtomicUsize::new(0));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(LifecyclePlugin {
+                    meta: PluginMeta::new("lifecycle", "1.0.0"),
+                    enables: Arc::clone(&enables),
+                    disables: Arc::clone(&disables),
+                }))
+                .unwrap();
+
+            game.run_server_lifecycle(false, |_| Ok(ServerRunOutcome::Orderly))
+                .unwrap();
+            assert_eq!(enables.load(Ordering::SeqCst), 1);
+            assert_eq!(disables.load(Ordering::SeqCst), 1);
+
+            game.plugin_boot().unwrap();
+            game.plugin_shutdown().unwrap();
+            assert_eq!(enables.load(Ordering::SeqCst), 1);
+            assert_eq!(disables.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    struct JoinPlugin {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<u128>>>,
+    }
+
+    impl Plugin for JoinPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |event, _server| {
+                seen.lock().unwrap().push(event.player.as_u128());
+            });
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_engine_join_path_fires_a_plugin_join_listener() {
+        with_guests(|game| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(JoinPlugin {
+                    meta: PluginMeta::new("watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+
+            game.lan_guest_joined(12, &[], [3.0, 64.0, 5.0], None);
+            assert_eq!(*seen.lock().unwrap(), [12]);
+        });
+    }
+
+    struct HealPlugin {
+        meta: PluginMeta,
+    }
+
+    impl Plugin for HealPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let handler: CommandHandler = Box::new(|_ctx, server, _sink| {
+                if server.with_player(PlayerId::new(12), &mut |player| {
+                    player.set_food_level(20);
+                }) {
+                    CommandResult::Ok(None)
+                } else {
+                    CommandResult::Error("guest 12 is offline".to_owned())
+                }
+            });
+            ctx.register_command(CommandSpec::new("healtest"), handler)
+        }
+    }
+
+    #[test]
+    fn a_plugin_command_runs_through_the_engine_and_mutates_the_player() {
+        with_guests(|game| {
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(HealPlugin {
+                    meta: PluginMeta::new("healer", "1.0.0"),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update_connection(12, |guest| guest.food = 4)
+                .unwrap();
+
+            let handled = game
+                .as_guest(12, |game| game.run_command("healtest"))
+                .unwrap();
+            assert!(handled);
+            let food = game
+                .server
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guest(12)
+                .unwrap()
+                .food;
+            assert_eq!(food, 20);
+
+            assert!(
+                !game
+                    .as_guest(12, |game| game.run_command("definitelynotacommand"))
+                    .unwrap()
+            );
+        });
+    }
+
+    struct TickPlugin {
+        meta: PluginMeta,
+        ticks: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for TickPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let ticks = Arc::clone(&self.ticks);
+            ctx.server().global_scheduler_mut().run_at_fixed_rate(
+                "ticker",
+                1,
+                1,
+                Box::new(move |_server, _handle| {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }),
+            )?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn engine_ticks_advance_plugin_scheduler_tasks() {
+        with_guests(|game| {
+            let ticks = Arc::new(AtomicUsize::new(0));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(TickPlugin {
+                    meta: PluginMeta::new("ticker", "1.0.0"),
+                    ticks: Arc::clone(&ticks),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+
+            for _ in 0..3 {
+                game.tick_server(false).unwrap();
+            }
+            assert_eq!(ticks.load(Ordering::SeqCst), 3);
+        });
+    }
+
+    struct BombPlugin {
+        meta: PluginMeta,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl Plugin for BombPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let armed = Arc::clone(&self.armed);
+            ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |_event, _server| {
+                if armed.swap(false, Ordering::SeqCst) {
+                    panic!("the join listener panicked");
+                }
+            });
+            let handler: CommandHandler = Box::new(|_ctx, server, _sink| {
+                if server.with_player(PlayerId::new(12), &mut |player| {
+                    player.set_food_level(7);
+                }) {
+                    CommandResult::Ok(None)
+                } else {
+                    CommandResult::Error("guest 12 is offline".to_owned())
+                }
+            });
+            ctx.register_command(CommandSpec::new("bombtest"), handler)
+        }
+    }
+
+    #[test]
+    fn a_panicking_hook_leaves_the_plugin_runtime_intact() {
+        with_guests(|game| {
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(BombPlugin {
+                    meta: PluginMeta::new("bomb", "1.0.0"),
+                    armed: Arc::new(AtomicBool::new(true)),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+
+            game.lan_guest_joined(12, &[], [3.0, 64.0, 5.0], None);
+
+            assert!(game.plugin_host().is_booted());
+            assert_eq!(game.plugin_host().plugins().enabled_plugins(), ["bomb"]);
+            assert_eq!(game.plugin_host().commands().command_count(), 1);
+
+            game.lan_guest_joined(13, &[], [3.0, 64.0, 5.0], None);
+            assert!(
+                game.as_guest(12, |game| game.run_command("bombtest"))
+                    .unwrap()
+            );
+            let food = game
+                .server
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guest(12)
+                .unwrap()
+                .food;
+            assert_eq!(food, 7);
+            game.tick_server(false).unwrap();
         });
     }
 }

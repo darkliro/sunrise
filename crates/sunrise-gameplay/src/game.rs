@@ -138,6 +138,7 @@ pub(in crate::game) use server_side::world_border;
 pub struct ServerGame<'a> {
     pub common: sunrise_gameplay_common::game::CommonGame<'a>,
     pub server: server_side::ServerState,
+    pub plugin_host: plugin_host::SunrisePluginHost,
 }
 impl<'a> std::ops::Deref for ServerGame<'a> {
     type Target = sunrise_gameplay_common::game::CommonGame<'a>;

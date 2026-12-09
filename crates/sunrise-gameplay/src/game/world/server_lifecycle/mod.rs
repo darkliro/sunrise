@@ -24,6 +24,9 @@ impl ServerGame<'_> {
         dedicated: bool,
         run: impl FnOnce(&mut Self) -> Result<ServerRunOutcome>,
     ) -> Result<()> {
+        if let Err(error) = self.plugin_boot() {
+            log::error!("plugin boot failed: {error}");
+        }
         let run = catch_unwind(AssertUnwindSafe(|| run(self)));
         let crashed = run.is_err();
         let (orderly, result) = match run {
@@ -45,6 +48,9 @@ impl ServerGame<'_> {
             }
         };
         let shutdown = self.shutdown_started_server(dedicated, crashed, orderly);
+        if let Err(error) = self.plugin_shutdown() {
+            log::error!("plugin shutdown failed: {error}");
+        }
         result.and(shutdown)
     }
 

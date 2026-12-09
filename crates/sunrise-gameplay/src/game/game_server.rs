@@ -154,6 +154,27 @@ impl crate::game::ServerGame<'_> {
         }
         let state = self.common.world.block(x, y, z);
         let mut canceled = self.break_block_precanceled(pos, state)?;
+        let mut break_event = sunrise_plugin_sdk::events::block::BlockBreakEvent {
+            pos: sunrise_plugin_sdk::spatial::BlockPos::new(x, y, z),
+            world: sunrise_plugin_sdk::identity::WorldId::new(self.common.dim.id())
+                .expect("a dimension id is a world key"),
+            block: sunrise_plugin_sdk::world::BlockState::new(
+                sunrise_plugin_sdk::item::MaterialId::parse(
+                    &self.common.res.facts().get(state).name,
+                )
+                .unwrap_or(sunrise_plugin_sdk::item::MaterialId::STONE),
+            ),
+            player: sunrise_plugin_sdk::identity::PlayerId::new(
+                sunrise_sim::lan::playerdata::ints_uuid(self.acting_player_uuid()),
+            ),
+            drop_items: true,
+            exp_to_drop: 0,
+            cancelled: false,
+        };
+        if let Err(error) = self.plugin_block_break(&mut break_event) {
+            log::error!("plugin block break failed: {error}");
+        }
+        canceled |= break_event.cancelled;
         let mut exp_to_drop = None;
         let dim = self.common.dim;
         let outstanding = self

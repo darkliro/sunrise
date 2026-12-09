@@ -1866,6 +1866,9 @@ impl crate::game::ServerGame<'_> {
     pub fn run_command(&mut self, command: &str) -> bool {
         #[cfg(test)]
         turn_probe(self, TurnCut::Command);
+        if let Some(handled) = self.run_plugin_command(command) {
+            return handled;
+        }
         let d = self.common.ui.dispatcher.0.clone();
         let parse = d.parse(command, &self.common.ui.registries);
         let result = match parse.executable() {

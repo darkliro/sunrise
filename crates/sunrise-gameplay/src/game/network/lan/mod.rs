@@ -29,6 +29,8 @@ use sunrise_level::{
     },
     world::World,
 };
+use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
+use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_protocol::{
     entity_data::{Value, serializer},
     packets::play::{self, Clientbound as C},
@@ -2826,6 +2828,13 @@ impl crate::game::ServerGame<'_> {
         self.lan_update_waypoints();
         if elsewhere && let Err(e) = self.enter_level(back) {
             log::error!("could not reopen {}: {e}", back.id());
+        }
+        let mut joined = PlayerJoinEvent {
+            player: PlayerId::new(uuid),
+            join_message: None,
+        };
+        if let Err(error) = self.plugin_player_join(&mut joined) {
+            log::error!("plugin join failed: {error}");
         }
     }
 

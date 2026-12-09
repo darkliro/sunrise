@@ -1674,6 +1674,7 @@ impl crate::game::ServerGame<'_> {
     }
 
     fn tick_server_body(&mut self, paused: bool) -> Result<()> {
+        self.plugin_tick();
         #[cfg(feature = "net-trace")]
         if let Some(host) = self.server.lan.as_ref() {
             host.hub
