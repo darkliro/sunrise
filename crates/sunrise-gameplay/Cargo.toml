@@ -34,6 +34,7 @@ sunrise-threads = { path = "../sunrise-threads" }
 sunrise-world = { path = "../sunrise-world" }
 sunrise-sim = { path = "../sunrise-sim" }
 sunrise-level = { path = "../sunrise-level" }
+sunrise-plugin-sdk = { path = "/home/dark/projets/sunrise-plugin-sdk", features = ["serde"] }
 
 [dev-dependencies]
 sunrise-core = { path = "../sunrise-core", features = ["test-support"] }

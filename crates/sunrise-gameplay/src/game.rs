@@ -13,6 +13,8 @@ mod entity_tick_schedule_tests;
 #[cfg(test)]
 #[path = "game/entities/lava_cauldron_contact_tests.rs"]
 mod lava_cauldron_contact_tests;
+#[path = "game/plugin_host.rs"]
+pub mod plugin_host;
 #[path = "game/state_seam.rs"]
 mod state_seam;
 #[allow(unused_imports)]
