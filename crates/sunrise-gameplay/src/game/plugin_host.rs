@@ -18,8 +18,8 @@ use sunrise_plugin_sdk::events::block::BlockBreakEvent;
 use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
 use sunrise_plugin_sdk::feedback::{FeedbackSink, RecordingFeedbackSink};
 use sunrise_plugin_sdk::folia::{
-    AsyncScheduler, EntityScheduler, FoliaSchedulerHandle, FoliaTaskHandle, FoliaTaskId,
-    FoliaTaskTarget, GlobalRegionScheduler, OnceTask, RegionScheduler, RepeatingTask,
+    AsyncScheduler, EntityScheduler, FoliaHost, FoliaOwner, FoliaSchedulerHandle, FoliaTaskHandle,
+    FoliaTaskId, FoliaTaskTarget, GlobalRegionScheduler, OnceTask, RegionScheduler, RepeatingTask,
     TestFoliaScheduler,
 };
 use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
@@ -33,7 +33,7 @@ use sunrise_plugin_sdk::prelude::{
 };
 use sunrise_plugin_sdk::recipe::RecipeRegistry;
 use sunrise_plugin_sdk::scoreboard::Scoreboard;
-use sunrise_plugin_sdk::server::{CommandHost, DynScheduler, ServerContext};
+use sunrise_plugin_sdk::server::{CommandHost, DynScheduler, PluginHost, ServerContext};
 use sunrise_plugin_sdk::world::World;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::lan::data::component_nbt;
@@ -158,6 +158,35 @@ enum ForwardedCallback {
     Repeating(RepeatingTask),
 }
 
+/// Removes the forwarding entry even if the callback unwinds, since the SDK swallows task panics.
+struct FinishOnDrop {
+    state: Arc<ForwardingState>,
+    id: FoliaTaskId,
+    armed: bool,
+}
+
+impl FinishOnDrop {
+    fn new(state: &Arc<ForwardingState>, id: FoliaTaskId) -> Self {
+        Self {
+            state: Arc::clone(state),
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.finish(self.id);
+        }
+    }
+}
+
 struct ForwardedJob {
     id: FoliaTaskId,
     handle: FoliaSchedulerHandle,
@@ -169,19 +198,23 @@ struct ForwardedJob {
 
 impl ForwardedJob {
     /// Queues one wrapper run; every run re-arms itself until it is due, repeating, or cancelled.
-    fn arm(self) {
+    fn arm(self) -> SdkResult<()> {
         let handle = self.handle.clone();
-        handle.submit(FoliaTaskTarget::Global, Box::new(move |ctx| self.run(ctx)));
+        handle
+            .submit(FoliaTaskTarget::Global, Box::new(move |ctx| self.run(ctx)))
+            .map(|_| ())
     }
 
     fn run(mut self, ctx: &mut dyn ServerContext) {
+        let mut finish = FinishOnDrop::new(&self.state, self.id);
         if self.state.is_cancelled(self.id) {
-            self.state.finish(self.id);
             return;
         }
         if self.remaining > 1 {
             self.remaining -= 1;
-            self.arm();
+            if self.arm().is_ok() {
+                finish.disarm();
+            }
             return;
         }
         let callback = {
@@ -192,15 +225,11 @@ impl ForwardedJob {
             slot.take()
         };
         match callback {
-            Some(ForwardedCallback::Once(task)) => {
-                task(ctx);
-                self.state.finish(self.id);
-            }
+            Some(ForwardedCallback::Once(task)) => task(ctx),
             Some(ForwardedCallback::Repeating(mut task)) => {
                 let mut handle = FoliaTaskHandle::new(self.id);
                 task(ctx, &mut handle);
                 if handle.is_cancelled() || self.state.is_cancelled(self.id) {
-                    self.state.finish(self.id);
                     return;
                 }
                 *self
@@ -209,9 +238,11 @@ impl ForwardedJob {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     Some(ForwardedCallback::Repeating(task));
                 self.remaining = self.period;
-                self.arm();
+                if self.arm().is_ok() {
+                    finish.disarm();
+                }
             }
-            None => self.state.finish(self.id),
+            None => {}
         }
     }
 }
@@ -235,7 +266,7 @@ impl ForwardingGlobalScheduler {
         remaining: u64,
         period: u64,
         callback: ForwardedCallback,
-    ) -> FoliaTaskId {
+    ) -> SdkResult<FoliaTaskId> {
         let id = FoliaTaskId(FORWARDED_ID_BIT | self.state.next.fetch_add(1, Ordering::SeqCst));
         self.state.lock().insert(
             id,
@@ -244,7 +275,7 @@ impl ForwardingGlobalScheduler {
                 cancelled: Arc::new(AtomicBool::new(false)),
             },
         );
-        ForwardedJob {
+        let armed = ForwardedJob {
             id,
             handle: self.handle.clone(),
             state: Arc::clone(&self.state),
@@ -253,27 +284,51 @@ impl ForwardingGlobalScheduler {
             callback: Arc::new(Mutex::new(Some(callback))),
         }
         .arm();
-        id
+        if armed.is_err() {
+            // A rejected submission was never queued, so its entry must not linger.
+            self.state.finish(id);
+        }
+        armed.map(|()| id)
+    }
+
+    /// Host-only plugin teardown, reached through `FoliaHost::cancel_plugin`.
+    pub fn cancel_plugin(&mut self, plugin: &str) -> usize {
+        let mut tasks = self.state.lock();
+        let ids: Vec<FoliaTaskId> = tasks
+            .iter()
+            .filter_map(|(&id, entry)| (entry.plugin == plugin).then_some(id))
+            .collect();
+        for id in &ids {
+            if let Some(entry) = tasks.remove(id) {
+                entry.cancelled.store(true, Ordering::SeqCst);
+            }
+        }
+        ids.len()
     }
 }
 
 impl GlobalRegionScheduler for ForwardingGlobalScheduler {
-    fn run(&mut self, plugin: &str, task: OnceTask) -> SdkResult<FoliaTaskId> {
-        Ok(self.enqueue(plugin, 1, 1, ForwardedCallback::Once(task)))
+    fn run(&mut self, owner: FoliaOwner<'_>, task: OnceTask) -> SdkResult<FoliaTaskId> {
+        self.enqueue(owner.plugin_name(), 1, 1, ForwardedCallback::Once(task))
     }
 
-    fn run_delayed(&mut self, plugin: &str, delay: u64, task: OnceTask) -> SdkResult<FoliaTaskId> {
+    fn run_delayed(
+        &mut self,
+        owner: FoliaOwner<'_>,
+        delay: u64,
+        task: OnceTask,
+    ) -> SdkResult<FoliaTaskId> {
         if delay == 0 {
             return Err(SdkError::InvalidArgument(
                 "folia tick delay must be >= 1".to_string(),
             ));
         }
-        Ok(self.enqueue(plugin, delay, 1, ForwardedCallback::Once(task)))
+        self.enqueue(owner.plugin_name(), delay, 1, ForwardedCallback::Once(task))
     }
 
     fn run_at_fixed_rate(
         &mut self,
-        plugin: &str,
+        owner: FoliaOwner<'_>,
         delay: u64,
         period: u64,
         task: RepeatingTask,
@@ -288,31 +343,25 @@ impl GlobalRegionScheduler for ForwardingGlobalScheduler {
                 "folia tick period must be >= 1".to_string(),
             ));
         }
-        Ok(self.enqueue(plugin, delay, period, ForwardedCallback::Repeating(task)))
+        self.enqueue(
+            owner.plugin_name(),
+            delay,
+            period,
+            ForwardedCallback::Repeating(task),
+        )
     }
-
-    fn cancel(&mut self, id: FoliaTaskId) -> SdkResult<()> {
-        match self.state.lock().remove(&id) {
-            Some(entry) => {
-                entry.cancelled.store(true, Ordering::SeqCst);
+    fn cancel(&mut self, owner: FoliaOwner<'_>, id: FoliaTaskId) -> SdkResult<()> {
+        let mut tasks = self.state.lock();
+        match tasks.get(&id) {
+            Some(entry) if entry.plugin == owner.plugin_name() => {
+                if let Some(entry) = tasks.remove(&id) {
+                    entry.cancelled.store(true, Ordering::SeqCst);
+                }
                 Ok(())
             }
-            None => Err(SdkError::TaskNotFound(id.0)),
+            // Another plugin's id is indistinguishable from a finished one, like the real scheduler.
+            _ => Err(SdkError::TaskNotFound(id.0)),
         }
-    }
-
-    fn cancel_plugin(&mut self, plugin: &str) -> usize {
-        let mut tasks = self.state.lock();
-        let ids: Vec<FoliaTaskId> = tasks
-            .iter()
-            .filter_map(|(&id, entry)| (entry.plugin == plugin).then_some(id))
-            .collect();
-        for id in &ids {
-            if let Some(entry) = tasks.remove(id) {
-                entry.cancelled.store(true, Ordering::SeqCst);
-            }
-        }
-        ids.len()
     }
 }
 
@@ -652,6 +701,15 @@ impl CommandHost for SunriseLiveServer<'_, '_> {
     }
 }
 
+impl FoliaHost for SunriseLiveServer<'_, '_> {
+    fn cancel_plugin(&mut self, plugin: &str) -> usize {
+        let scheduled = self.host.folia_mut().cancel_all_for_plugin(plugin);
+        scheduled + self.global_scheduler.cancel_plugin(plugin)
+    }
+}
+
+impl PluginHost for SunriseLiveServer<'_, '_> {}
+
 pub struct SunrisePluginHost {
     host: LiveServerHost,
     permissions: LivePermissionProvider,
@@ -855,7 +913,19 @@ impl SunrisePluginHost {
         game: &mut ServerGame<'_>,
         event: &mut BlockBreakEvent,
     ) -> SdkResult<()> {
-        self.with_live_server(game, |live| live.dispatch_event(event))
+        let dispatched = self.with_live_server(game, |live| {
+            let dispatched = catch_unwind(AssertUnwindSafe(|| live.dispatch_event(&mut *event)));
+            contain("block break", dispatched).unwrap_or_else(|| {
+                Err(SdkError::PluginError(
+                    "the block break listener panicked".to_owned(),
+                ))
+            })
+        });
+        // Fail closed: a plugin pipeline that did not complete must never let the break through.
+        if dispatched.is_err() {
+            event.cancelled = true;
+        }
+        dispatched
     }
 
     pub fn plugin_player_join(
@@ -1054,11 +1124,19 @@ impl<'g> ServerGame<'g> {
     }
 
     pub fn plugin_block_break(&mut self, event: &mut BlockBreakEvent) -> SdkResult<()> {
-        self.with_plugin_host(
-            || Ok(()),
+        let dispatched = self.with_plugin_host(
+            || {
+                Err(SdkError::PluginError(
+                    "the block break listener panicked".to_owned(),
+                ))
+            },
             "block break",
-            |host, game| host.plugin_block_break(game, event),
-        )
+            |host, game| host.plugin_block_break(game, &mut *event),
+        );
+        if dispatched.is_err() {
+            event.cancelled = true;
+        }
+        dispatched
     }
 
     pub fn plugin_command(
@@ -1595,8 +1673,9 @@ mod tests {
 
         fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
             let ticks = Arc::clone(&self.ticks);
+            let owner = ctx.folia_owner();
             ctx.server().global_scheduler_mut().run_at_fixed_rate(
-                "ticker",
+                owner,
                 1,
                 1,
                 Box::new(move |_server, _handle| {
@@ -1691,6 +1770,85 @@ mod tests {
                 .food;
             assert_eq!(food, 7);
             game.tick_server(false).unwrap();
+        });
+    }
+
+    struct BreakBombPlugin {
+        meta: PluginMeta,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl Plugin for BreakBombPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let armed = Arc::clone(&self.armed);
+            ctx.subscribe::<BlockBreakEvent>(EventPriority::Normal, move |_event, _server| {
+                if armed.swap(false, Ordering::SeqCst) {
+                    panic!("the block break listener panicked");
+                }
+            });
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_panicking_block_break_listener_cancels_the_break() {
+        with_guests(|game| {
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(BreakBombPlugin {
+                    meta: PluginMeta::new("break-bomb", "1.0.0"),
+                    armed: Arc::new(AtomicBool::new(true)),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+
+            let mut event = BlockBreakEvent {
+                pos: BlockPos::new(3, 64, 5),
+                world: WorldId::new("minecraft:overworld").unwrap(),
+                block: BlockState::new(MaterialId::minecraft("stone").unwrap()),
+                player: PlayerId::new(12),
+                drop_items: true,
+                exp_to_drop: 0,
+                cancelled: false,
+            };
+            assert!(game.plugin_block_break(&mut event).is_err());
+            assert!(event.cancelled, "a panicking listener fails closed");
+            assert!(
+                game.plugin_host().is_booted(),
+                "the host survives the panic"
+            );
+        });
+    }
+
+    #[test]
+    fn a_panicking_forwarded_task_releases_its_entry() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            host.with_live_server(game, |live| {
+                let owner = live.host().folia_owner("facade");
+                live.global_scheduler_mut()
+                    .run(
+                        owner,
+                        Box::new(|_server: &mut dyn ServerContext| {
+                            panic!("the forwarded task panicked");
+                        }),
+                    )
+                    .expect("the panicking task schedules");
+            });
+
+            tick_live(&mut host, game, 1);
+
+            host.with_live_server(game, |live| {
+                assert_eq!(
+                    live.cancel_plugin("facade"),
+                    0,
+                    "the panicking job released its entry"
+                );
+            });
         });
     }
 
@@ -2218,16 +2376,19 @@ mod tests {
 
         fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
             let hops = Arc::clone(&self.hops);
+            let owner = ctx.folia_owner();
             ctx.server().async_scheduler_mut().run_now(
-                "async",
+                owner,
                 Box::new(move |handle| {
                     let hops = Arc::clone(&hops);
-                    handle.submit(
-                        FoliaTaskTarget::Global,
-                        Box::new(move |_server| {
-                            hops.fetch_add(1, Ordering::SeqCst);
-                        }),
-                    );
+                    handle
+                        .submit(
+                            FoliaTaskTarget::Global,
+                            Box::new(move |_server| {
+                                hops.fetch_add(1, Ordering::SeqCst);
+                            }),
+                        )
+                        .expect("the hop schedules");
                 }),
             )?;
             Ok(())
@@ -2268,14 +2429,15 @@ mod tests {
 
             let outer = host
                 .with_live_server(game, |live| {
+                    let owner = live.host().folia_owner("facade");
                     live.global_scheduler_mut().run(
-                        "facade",
+                        owner,
                         Box::new(move |server| {
                             let runs = Arc::clone(&runs_task);
                             let id = server
                                 .global_scheduler_mut()
                                 .run(
-                                    "facade",
+                                    owner,
                                     Box::new(move |_server| {
                                         runs.fetch_add(1, Ordering::SeqCst);
                                     }),
@@ -2291,8 +2453,9 @@ mod tests {
             let inner = inner_id.lock().unwrap().expect("the outer task ran");
 
             host.with_live_server(game, |live| {
+                let owner = live.host().folia_owner("facade");
                 live.global_scheduler_mut()
-                    .cancel(inner)
+                    .cancel(owner, inner)
                     .expect("the inner task is still pending");
             });
             tick_live(&mut host, game, 2);
@@ -2303,12 +2466,13 @@ mod tests {
             );
 
             host.with_live_server(game, |live| {
+                let owner = live.host().folia_owner("facade");
                 assert_eq!(
-                    live.global_scheduler_mut().cancel(inner),
+                    live.global_scheduler_mut().cancel(owner, inner),
                     Err(SdkError::TaskNotFound(inner.as_u64()))
                 );
                 assert_eq!(
-                    live.global_scheduler_mut().cancel(outer),
+                    live.global_scheduler_mut().cancel(owner, outer),
                     Err(SdkError::TaskNotFound(outer.as_u64()))
                 );
             });
@@ -2325,14 +2489,15 @@ mod tests {
             let slot = Arc::clone(&delayed_id);
 
             host.with_live_server(game, |live| {
+                let owner = live.host().folia_owner("facade");
                 live.global_scheduler_mut().run(
-                    "facade",
+                    owner,
                     Box::new(move |server| {
                         let runs = Arc::clone(&runs_task);
                         let id = server
                             .global_scheduler_mut()
                             .run_delayed(
-                                "facade",
+                                owner,
                                 3,
                                 Box::new(move |_server| {
                                     runs.fetch_add(1, Ordering::SeqCst);
@@ -2348,8 +2513,9 @@ mod tests {
             tick_live(&mut host, game, 1);
             let delayed = delayed_id.lock().unwrap().expect("the outer task ran");
             host.with_live_server(game, |live| {
+                let owner = live.host().folia_owner("facade");
                 live.global_scheduler_mut()
-                    .cancel(delayed)
+                    .cancel(owner, delayed)
                     .expect("the delayed task is still pending");
             });
             tick_live(&mut host, game, 4);
@@ -2367,14 +2533,15 @@ mod tests {
             let slot = Arc::clone(&rate_id);
 
             host.with_live_server(game, |live| {
+                let owner = live.host().folia_owner("facade");
                 live.global_scheduler_mut().run(
-                    "facade",
+                    owner,
                     Box::new(move |server| {
                         let runs = Arc::clone(&runs_task);
                         let id = server
                             .global_scheduler_mut()
                             .run_at_fixed_rate(
-                                "facade",
+                                owner,
                                 1,
                                 1,
                                 Box::new(move |_server, _handle| {
@@ -2397,8 +2564,9 @@ mod tests {
 
             let rate = rate_id.lock().unwrap().expect("the outer task ran");
             host.with_live_server(game, |live| {
+                let owner = live.host().folia_owner("facade");
                 live.global_scheduler_mut()
-                    .cancel(rate)
+                    .cancel(owner, rate)
                     .expect("the repeating task is still pending");
             });
             tick_live(&mut host, game, 3);
@@ -2414,23 +2582,27 @@ mod tests {
             let handle_runs = Arc::new(AtomicUsize::new(0));
 
             let (facade_id, real_id) = host.with_live_server(game, |live| {
+                let owner = live.host().folia_owner("facade");
                 let facade_runs = Arc::clone(&facade_runs);
                 let facade = live
                     .global_scheduler_mut()
                     .run(
-                        "facade",
+                        owner,
                         Box::new(move |_server| {
                             facade_runs.fetch_add(1, Ordering::SeqCst);
                         }),
                     )
                     .expect("the façade task schedules");
                 let handle_runs = Arc::clone(&handle_runs);
-                let real = live.folia_handle().submit(
-                    FoliaTaskTarget::Global,
-                    Box::new(move |_server| {
-                        handle_runs.fetch_add(1, Ordering::SeqCst);
-                    }),
-                );
+                let real = live
+                    .folia_handle()
+                    .submit(
+                        FoliaTaskTarget::Global,
+                        Box::new(move |_server| {
+                            handle_runs.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    )
+                    .expect("the handle task schedules");
                 (facade, real)
             });
 
@@ -2439,13 +2611,14 @@ mod tests {
             assert_ne!(facade_id, real_id);
 
             host.with_live_server(game, |live| {
+                let owner = live.host().folia_owner("facade");
                 assert_eq!(
-                    live.global_scheduler_mut().cancel(real_id),
+                    live.global_scheduler_mut().cancel(owner, real_id),
                     Err(SdkError::TaskNotFound(real_id.as_u64()))
                 );
                 let real: &mut dyn GlobalRegionScheduler = live.host_mut().folia_mut();
                 assert_eq!(
-                    real.cancel(facade_id),
+                    real.cancel(owner, facade_id),
                     Err(SdkError::TaskNotFound(facade_id.as_u64()))
                 );
             });

@@ -169,12 +169,12 @@ impl Plugin for ProtectionDemoPlugin {
             Box::new(move |_server| {
                 probes.fetch_add(1, Ordering::SeqCst);
             }),
-        );
+        )?;
 
         let periodic = Arc::clone(&self.state.periodic_ticks);
-        let plugin = ctx.plugin_name().to_owned();
+        let owner = ctx.folia_owner();
         let task = ctx.server().global_scheduler_mut().run_at_fixed_rate(
-            &plugin,
+            owner,
             PERIOD_TICKS,
             PERIOD_TICKS,
             Box::new(move |_server, _handle| {
