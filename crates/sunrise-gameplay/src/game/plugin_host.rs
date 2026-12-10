@@ -34,6 +34,7 @@ use sunrise_plugin_sdk::prelude::{
 use sunrise_plugin_sdk::recipe::RecipeRegistry;
 use sunrise_plugin_sdk::scoreboard::Scoreboard;
 use sunrise_plugin_sdk::server::{CommandHost, DynScheduler, PluginHost, ServerContext};
+use sunrise_plugin_sdk::spatial::Location;
 use sunrise_plugin_sdk::world::World;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::lan::data::component_nbt;
@@ -1198,11 +1199,42 @@ impl<'g> ServerGame<'g> {
         }
         let actor = self.plugin_command_actor();
         let mut sink = VecMessageSink::new();
-        let result = self.plugin_command(&actor, command, &mut sink).ok()?;
-        for message in sink.messages() {
-            self.feedback(Text::literal(message.clone()));
+        let result = match self.plugin_command(&actor, command, &mut sink) {
+            Ok(result) => result,
+            Err(SdkError::CommandNotFound(_)) => return None,
+            Err(error) => {
+                self.command_failure(Text::literal(error.to_string()));
+                return Some(false);
+            }
+        };
+        // A handler that already spoke through the sink owns its reply.
+        let mut replies = sink.messages().to_vec();
+        if replies.is_empty() {
+            let text = match &result {
+                CommandResult::Ok(Some(text))
+                | CommandResult::Usage(text)
+                | CommandResult::Error(text)
+                | CommandResult::Denied(text) => Some(text.as_str()),
+                CommandResult::Ok(None) => None,
+            };
+            if let Some(text) = text {
+                replies.extend(
+                    text.lines()
+                        .map(str::to_owned)
+                        .filter(|line| !line.is_empty()),
+                );
+            }
         }
-        Some(result.is_ok())
+        let failed = !result.is_ok();
+        for line in replies {
+            let line = Text::literal(line);
+            if failed {
+                self.command_failure(line);
+            } else {
+                self.feedback_unbroadcast(line);
+            }
+        }
+        Some(!failed)
     }
 
     fn plugin_command_actor(&self) -> CommandActor {
@@ -1213,9 +1245,19 @@ impl<'g> ServerGame<'g> {
                 .as_ref()
                 .and_then(|host| host.hub.guest(conn))
         {
+            let location = WorldId::new(guest.dimension.clone()).ok().map(|world| {
+                Location::new(
+                    world,
+                    guest.position[0],
+                    guest.position[1],
+                    guest.position[2],
+                    guest.yaw,
+                    guest.pitch,
+                )
+            });
             return CommandActor::player(
                 PlayerRef::new(PlayerId::new(guest.uuid), guest.name.clone()),
-                None,
+                location,
             );
         }
         CommandActor::console()
