@@ -2,6 +2,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use sunrise_game_data::text::Text;
+use sunrise_gameplay_common::game::Dim;
 use sunrise_plugin_sdk::actor::VecMessageSink;
 use sunrise_plugin_sdk::admin::{BanList, OperatorList, Whitelist};
 use sunrise_plugin_sdk::component::Component;
@@ -35,8 +36,11 @@ use crate::game::ServerGame;
 
 #[path = "plugin/live_player.rs"]
 mod live_player;
+#[path = "plugin/live_world.rs"]
+mod live_world;
 
 pub use live_player::LivePlayer;
+pub use live_world::LiveWorld;
 
 pub struct SunriseLiveServer<'a, 'g> {
     game: &'a mut ServerGame<'g>,
@@ -133,17 +137,34 @@ fn contain<T>(hook: &str, result: std::thread::Result<T>) -> Option<T> {
 }
 
 impl ServerContext for SunriseLiveServer<'_, '_> {
-    // Wave 4C: the live `World` adapter over `ServerGame` is not written yet.
-    fn world(&self, _id: &WorldId) -> Option<&dyn World> {
-        None
-    }
-
-    fn world_mut(&mut self, _id: &WorldId) -> Option<&mut dyn World> {
-        None
+    fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool {
+        if !Dim::exists(id.as_str()) {
+            return false;
+        }
+        let dim = Dim::from_id(id.as_str());
+        let back = if dim == self.game.common.dim {
+            None
+        } else {
+            match self.game.enter_command_level(dim) {
+                Some(back) if self.game.common.dim == dim => Some(back),
+                _ => return false,
+            }
+        };
+        {
+            let mut world = LiveWorld::new(&mut *self.game, id.clone());
+            f(&mut world);
+        }
+        if let Some(back) = back {
+            let _ = self.game.enter_command_level(back);
+        }
+        true
     }
 
     fn world_ids(&self) -> Vec<WorldId> {
-        Vec::new()
+        Dim::all()
+            .into_iter()
+            .filter_map(|dim| WorldId::new(dim.id()).ok())
+            .collect()
     }
 
     fn online_players(&self) -> Vec<PlayerRef> {
@@ -754,19 +775,25 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
 
+    use sunrise_level::containers::BlockEntity;
     use sunrise_plugin_sdk::command::{CommandContext, CommandHandler, CommandSpec};
+    use sunrise_plugin_sdk::environment::{Difficulty, WeatherState, WorldBorder};
     use sunrise_plugin_sdk::event::EventPriority;
     use sunrise_plugin_sdk::identity::PlayerId;
     use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
     use sunrise_plugin_sdk::manager::Plugin;
+    use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue};
     use sunrise_plugin_sdk::plugin::{CommandResult, PluginMeta};
-    use sunrise_plugin_sdk::world_services::GameMode;
+    use sunrise_plugin_sdk::spatial::{BlockPos, ChunkPos, Location};
+    use sunrise_plugin_sdk::world::BlockState;
+    use sunrise_plugin_sdk::world_services::{BoundingBox, GameMode};
     use sunrise_protocol::packets::configuration::ClientInformation;
     use sunrise_sim::lan::{Joined, Out, PlayerSender, guest::Guest};
+    use sunrise_world::chunk::BlockState as GameBlockState;
 
     use super::*;
     use crate::game::ServerRunOutcome;
-    use crate::game::native_guest_turn_tests::with_guests;
+    use crate::game::native_guest_turn_tests::{with_guests, with_resident_guests};
 
     fn push_guest(game: &mut ServerGame<'_>, conn: u32, name: &str) -> mpsc::Receiver<Out> {
         game.server.next_entity = game.server.next_entity.max(conn);
@@ -1321,6 +1348,193 @@ mod tests {
                 .food;
             assert_eq!(food, 7);
             game.tick_server(false).unwrap();
+        });
+    }
+
+    #[test]
+    fn with_world_runs_known_ids_and_skips_unknown() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let overworld = WorldId::new("minecraft:overworld").unwrap();
+            host.with_live_server(game, |live| {
+                let mut calls = 0;
+                assert!(live.with_world(&overworld, &mut |world| {
+                    calls += 1;
+                    assert_eq!(world.id(), &overworld);
+                }));
+                let unknown = WorldId::new("minecraft:nowhere").unwrap();
+                assert!(!live.with_world(&unknown, &mut |_world| calls += 1));
+                assert_eq!(calls, 1);
+            });
+        });
+    }
+
+    #[test]
+    fn block_writes_through_the_view_are_visible_to_the_engine() {
+        with_resident_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let overworld = WorldId::new("minecraft:overworld").unwrap();
+            let stone = BlockState::new(MaterialId::minecraft("stone").unwrap());
+            let pos = BlockPos::new(3, 64, 5);
+            host.with_live_server(game, |live| {
+                live.with_world(&overworld, &mut |world| {
+                    assert!(world.is_chunk_loaded(ChunkPos::new(0, 0)));
+                    assert_eq!(world.get_block(pos).material, MaterialId::AIR);
+                    world.set_block(pos, stone.clone()).unwrap();
+                });
+                live.with_world(&overworld, &mut |world| {
+                    assert_eq!(world.get_block(pos), stone);
+                });
+            });
+            let expected = game
+                .common
+                .pack
+                .assets
+                .registry
+                .resolve(&GameBlockState {
+                    name: "minecraft:stone".into(),
+                    properties: Default::default(),
+                })
+                .unwrap();
+            assert_eq!(game.common.world.block(3, 64, 5), expected);
+        });
+    }
+
+    #[test]
+    fn world_state_writes_are_reflected_by_the_game() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let overworld = WorldId::new("minecraft:overworld").unwrap();
+            let border = WorldBorder::new(10.0, -20.0, 500.0, 0.5, 3.0, 7, 120).unwrap();
+            host.with_live_server(game, |live| {
+                live.with_world(&overworld, &mut |world| {
+                    world.set_time(6000);
+                    world.set_weather(WeatherState::Rain {
+                        duration_ticks: 200,
+                    });
+                    world.set_difficulty(Difficulty::Hard);
+                    world.set_world_border(border);
+                });
+                live.with_world(&overworld, &mut |world| {
+                    assert_eq!(world.time(), 6000);
+                    assert_eq!(
+                        world.weather(),
+                        WeatherState::Rain {
+                            duration_ticks: 200
+                        }
+                    );
+                    assert_eq!(world.difficulty(), Difficulty::Hard);
+                    assert_eq!(world.world_border().size(), 500.0);
+                });
+            });
+            assert_eq!(game.common.world.day_time, 6000);
+            assert!(game.common.world.weather.raining);
+            assert_eq!(game.common.world.weather.rain_time, 200);
+            assert_eq!(game.common.ui.difficulty, 3);
+            assert_eq!(game.common.border.center(), [10.0, -20.0]);
+            assert_eq!(game.common.border.size(), 500.0);
+        });
+    }
+
+    #[test]
+    fn spawned_entities_are_observed_listed_and_removed() {
+        with_resident_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let overworld = WorldId::new("minecraft:overworld").unwrap();
+            let kind = NamespacedKey::minecraft("zombie").unwrap();
+            let location = Location::new(overworld.clone(), 3.5, 64.0, 5.5, 0.0, 0.0);
+            host.with_live_server(game, |live| {
+                live.with_world(&overworld, &mut |world| {
+                    let id = world.spawn_entity(kind.clone(), location.clone()).unwrap();
+                    let mut seen = None;
+                    assert!(world.with_entity(id, &mut |entity| {
+                        seen = Some(entity.kind().clone());
+                    }));
+                    assert_eq!(seen, Some(kind.clone()));
+                    assert!(world.with_living_entity(id, &mut |entity| {
+                        assert!(entity.health() > 0.0);
+                    }));
+                    let bounds = BoundingBox::new(BlockPos::new(2, 63, 4), BlockPos::new(5, 67, 7));
+                    assert!(
+                        world
+                            .entities_in_box(&bounds)
+                            .iter()
+                            .any(|snapshot| snapshot.id == id.as_u64())
+                    );
+                    assert!(world.remove_entity(id));
+                    assert!(!world.with_entity(id, &mut |_entity| {}));
+                    assert!(
+                        !world
+                            .entities_in_box(&bounds)
+                            .iter()
+                            .any(|snapshot| snapshot.id == id.as_u64())
+                    );
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn block_entity_data_round_trips_through_the_view() {
+        with_resident_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let overworld = WorldId::new("minecraft:overworld").unwrap();
+            let state = game
+                .common
+                .pack
+                .assets
+                .registry
+                .resolve(&GameBlockState {
+                    name: "minecraft:chest".into(),
+                    properties: Default::default(),
+                })
+                .unwrap();
+            game.common.world.set(3, 64, 5, state).unwrap();
+            game.common
+                .world
+                .block_entities
+                .insert((3, 64, 5), BlockEntity::Chest(vec![None; 27]));
+            let key = NamespacedKey::parse("sunrise:flag").unwrap();
+            host.with_live_server(game, |live| {
+                live.with_world(&overworld, &mut |world| {
+                    let mut wrote = false;
+                    assert!(
+                        world.with_block_entity(BlockPos::new(3, 64, 5), &mut |pdc| {
+                            pdc.set(key.clone(), PdcValue::String("yes".to_owned()));
+                            wrote = true;
+                        })
+                    );
+                    assert!(wrote);
+                });
+                live.with_world(&overworld, &mut |world| {
+                    let mut read = None;
+                    assert!(
+                        world.with_block_entity(BlockPos::new(3, 64, 5), &mut |pdc| {
+                            read = pdc.get_string(&key).map(str::to_owned);
+                        })
+                    );
+                    assert_eq!(read.as_deref(), Some("yes"));
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn world_ids_match_the_engines_dimensions() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            host.with_live_server(game, |live| {
+                let ids: Vec<String> = live
+                    .world_ids()
+                    .into_iter()
+                    .map(|world| world.as_str().to_owned())
+                    .collect();
+                let expected: Vec<String> = Dim::all()
+                    .into_iter()
+                    .map(|dim| dim.id().to_owned())
+                    .collect();
+                assert_eq!(ids, expected);
+            });
         });
     }
 }
