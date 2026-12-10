@@ -36,6 +36,16 @@ sunrise-sim = { path = "../sunrise-sim" }
 sunrise-level = { path = "../sunrise-level" }
 # Expects the sibling sunrise-plugin-sdk checkout next to the repo root (or a [patch] override).
 sunrise-plugin-sdk = { path = "../../../sunrise-plugin-sdk", features = ["serde"] }
+# First-party SDK plugins loaded into the dedicated server.
+sunrise-vault = { path = "../../../sunrise-vault" }
+sunrise-holograms = { path = "../../../sunrise-holograms" }
+sunrise-multiverse = { path = "../../../sunrise-multiverse" }
+sunrise-tab = { path = "../../../sunrise-tab" }
+sunrise-chunky = { path = "../../../sunrise-chunky" }
+sunrise-npcs = { path = "../../../sunrise-npcs" }
+sunrise-claims = { path = "../../../sunrise-claims" }
+sunrise-menus = { path = "../../../sunrise-menus" }
+sunrise-worldedit = { path = "../../../sunrise-worldedit" }
 
 [dev-dependencies]
 sunrise-core = { path = "../sunrise-core", features = ["test-support"] }

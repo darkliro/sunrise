@@ -127,6 +127,11 @@ libmimalloc-sys = { path = "third_party/libmimalloc-sys" }
 # winit 0.30.13 whose X11 raw motion comes from the slave pointers, once each under its pointer grab (#3022; THIRD_PARTY_NOTICES.md).
 winit = { path = "third_party/winit" }
 
+# sunrise-worldedit pins sunrise-core/sunrise-world to a git rev; use this workspace's copies.
+[patch."https://github.com/sunrise-org/sunrise"]
+sunrise-core = { path = "crates/sunrise-core" }
+sunrise-world = { path = "crates/sunrise-world" }
+
 # Line tables keep file:line in backtraces; full debug info made every
 # example and test binary hundreds of megabytes and slow to link.
 [profile.dev]

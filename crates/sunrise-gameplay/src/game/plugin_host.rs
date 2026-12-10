@@ -755,6 +755,32 @@ impl SunrisePluginHost {
         self.permissions.set_override(player, node, value);
     }
 
+    /// Registers the first-party SDK plugins the dedicated server ships with.
+    pub fn register_builtin_plugins(&mut self) -> SdkResult<usize> {
+        let mut plugins: Vec<Box<dyn sunrise_plugin_sdk::manager::Plugin>> = vec![
+            Box::new(sunrise_vault::VaultPlugin::new()),
+            Box::new(sunrise_holograms::HologramsPlugin::new()),
+            Box::new(sunrise_multiverse::MultiversePlugin::new()),
+            Box::new(sunrise_chunky::ChunkyPlugin::new()),
+            Box::new(sunrise_npcs::NpcsPlugin::new()),
+            Box::new(sunrise_claims::ClaimsPlugin::new()),
+            Box::new(sunrise_menus::MenusPlugin::new()),
+            Box::new(sunrise_worldedit::sdk_plugin::WorldEditPlugin::new()),
+        ];
+        match sunrise_tab::TabPlugin::new() {
+            Ok(plugin) => plugins.push(Box::new(plugin)),
+            Err(error) => log::error!("sunrise-tab did not load: {error}"),
+        }
+        let mut registered = 0;
+        for plugin in plugins {
+            let name = plugin.meta().name.clone();
+            self.host.plugins_mut().register(plugin)?;
+            log::info!("registered plugin {name}");
+            registered += 1;
+        }
+        Ok(registered)
+    }
+
     pub fn boot(&mut self) -> SdkResult<Vec<String>> {
         if self.booted {
             return Ok(Vec::new());
@@ -849,6 +875,15 @@ impl SunrisePluginHost {
             if let Some(registered) = contain("commands register", registered) {
                 registered?;
             }
+            log::info!(
+                "enabled {} plugin(s): {}",
+                enabled.len(),
+                enabled.join(", ")
+            );
+            log::info!(
+                "plugin commands registered: {}",
+                live.runtime().commands().command_count()
+            );
             Ok(enabled)
         })
     }

@@ -567,8 +567,8 @@ dependencies = [
  "sunrise-release-sign",
  "tar",
  "tempfile",
- "toml",
- "toml_edit",
+ "toml 1.1.6+spec-1.1.0",
+ "toml_edit 0.25.15+spec-1.1.0",
  "url",
  "zip",
 ]
@@ -1547,6 +1547,9 @@ name = "glam"
 version = "0.30.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "globset"
@@ -3467,7 +3470,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit",
+ "toml_edit 0.25.15+spec-1.1.0",
 ]
 
 [[package]]
@@ -4187,6 +4190,15 @@ dependencies = [
 
 [[package]]
 name = "serde_spanned"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "serde_spanned"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7523beb55eece201a2356bee0bbca0d1ab466c14c07703b2e0ee6d42cb0c2c"
@@ -4622,6 +4634,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-chunky"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sunrise-claims"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+ "uuid",
+]
+
+[[package]]
 name = "sunrise-client"
 version = "0.1.0"
 dependencies = [
@@ -4681,7 +4713,7 @@ dependencies = [
  "sunrise-threads",
  "sunrise-world",
  "tempfile",
- "toml",
+ "toml 1.1.6+spec-1.1.0",
  "ureq",
  "winit",
  "zip",
@@ -5046,30 +5078,39 @@ dependencies = [
  "serde_json",
  "sunrise-assets",
  "sunrise-bench",
+ "sunrise-chunky",
+ "sunrise-claims",
  "sunrise-command",
  "sunrise-core",
  "sunrise-game-data",
  "sunrise-game-discovery",
  "sunrise-gameplay-common",
+ "sunrise-holograms",
  "sunrise-hooks",
  "sunrise-items",
  "sunrise-java-properties",
  "sunrise-level",
+ "sunrise-menus",
  "sunrise-mod-api",
  "sunrise-mod-api-gen",
  "sunrise-mod-api-macros",
  "sunrise-mod-package",
  "sunrise-mod-runtime",
  "sunrise-mod-vocab",
+ "sunrise-multiverse",
+ "sunrise-npcs",
  "sunrise-perf-format",
  "sunrise-plugin-sdk",
  "sunrise-protocol",
  "sunrise-server-files",
  "sunrise-sim",
+ "sunrise-tab",
  "sunrise-threads",
+ "sunrise-vault",
  "sunrise-world",
+ "sunrise-worldedit",
  "tempfile",
- "toml",
+ "toml 1.1.6+spec-1.1.0",
 ]
 
 [[package]]
@@ -5134,6 +5175,16 @@ dependencies = [
  "log",
  "sunrise-platform",
  "sunrise-telemetry",
+]
+
+[[package]]
+name = "sunrise-holograms"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sunrise-plugin-sdk",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -5235,6 +5286,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-menus"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sunrise-plugin-sdk",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "sunrise-mod-api"
 version = "0.1.0"
 dependencies = [
@@ -5266,7 +5327,7 @@ dependencies = [
  "sunrise-mod-surface",
  "syn 2.0.119",
  "tempfile",
- "toml",
+ "toml 1.1.6+spec-1.1.0",
 ]
 
 [[package]]
@@ -5366,7 +5427,7 @@ dependencies = [
  "syn 2.0.119",
  "tar",
  "tempfile",
- "toml",
+ "toml 1.1.6+spec-1.1.0",
  "url",
  "windows-sys 0.61.2",
  "xz4rust",
@@ -5413,7 +5474,7 @@ dependencies = [
  "sunrise-mod-surface",
  "syn 2.0.119",
  "tempfile",
- "toml",
+ "toml 1.1.6+spec-1.1.0",
 ]
 
 [[package]]
@@ -5454,6 +5515,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-multiverse"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sunrise-plugin-sdk",
+ "toml 1.1.6+spec-1.1.0",
+]
+
+[[package]]
 name = "sunrise-narrator"
 version = "0.1.0"
 dependencies = [
@@ -5485,7 +5555,18 @@ dependencies = [
  "syn 2.0.119",
  "tar",
  "tempfile",
- "toml",
+ "toml 1.1.6+spec-1.1.0",
+]
+
+[[package]]
+name = "sunrise-npcs"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sunrise-plugin-sdk",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+ "uuid",
 ]
 
 [[package]]
@@ -5619,7 +5700,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-plugin-sdk"
-version = "3.3.0"
+version = "3.5.0"
 dependencies = [
  "serde",
 ]
@@ -5647,7 +5728,7 @@ dependencies = [
  "sunrise-mod-api-gen",
  "sunrise-mod-package",
  "sunrise-proxy",
- "toml",
+ "toml 1.1.6+spec-1.1.0",
  "ureq",
  "url",
  "zip",
@@ -5771,7 +5852,7 @@ dependencies = [
  "sunrise-platform",
  "sunrise-release-sign",
  "sunrise-server-launch",
- "toml",
+ "toml 1.1.6+spec-1.1.0",
  "ureq",
  "windows-sys 0.61.2",
  "zip",
@@ -5800,8 +5881,8 @@ dependencies = [
  "sha2 0.10.9",
  "sunrise-core",
  "sunrise-platform",
- "toml",
- "toml_edit",
+ "toml 1.1.6+spec-1.1.0",
+ "toml_edit 0.25.15+spec-1.1.0",
  "windows-sys 0.61.2",
 ]
 
@@ -5894,6 +5975,15 @@ name = "sunrise-system"
 version = "0.1.0"
 
 [[package]]
+name = "sunrise-tab"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sunrise-plugin-sdk",
+ "toml 1.1.6+spec-1.1.0",
+]
+
+[[package]]
 name = "sunrise-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -5923,6 +6013,16 @@ dependencies = [
  "object",
  "rustc-demangle",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sunrise-vault"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-plugin-sdk",
+ "uuid",
 ]
 
 [[package]]
@@ -5958,6 +6058,20 @@ dependencies = [
  "tempfile",
  "ureq",
  "xxhash-rust",
+]
+
+[[package]]
+name = "sunrise-worldedit"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "glam",
+ "postcard",
+ "serde",
+ "sunrise-core",
+ "sunrise-plugin-sdk",
+ "sunrise-world",
+ "toml 1.1.6+spec-1.1.0",
 ]
 
 [[package]]
@@ -6254,17 +6368,38 @@ dependencies = [
 
 [[package]]
 name = "toml"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
+dependencies = [
+ "serde",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
+ "toml_edit 0.22.27",
+]
+
+[[package]]
+name = "toml"
 version = "1.1.6+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "920602543f0911ab71da12c50d59701da54c196d1a2bf5cb4b75667f137a406a"
 dependencies = [
  "indexmap",
  "serde_core",
- "serde_spanned",
- "toml_datetime",
+ "serde_spanned 1.1.2",
+ "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
  "toml_writer",
- "winnow",
+ "winnow 1.0.4",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -6278,15 +6413,29 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
+version = "0.22.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+dependencies = [
+ "indexmap",
+ "serde",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
+ "toml_write",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_edit"
 version = "0.25.15+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1340ea94a5856333492c9064b02c778b191dd2c853778d9609debdcdfea3a614"
 dependencies = [
  "indexmap",
- "toml_datetime",
+ "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
  "toml_writer",
- "winnow",
+ "winnow 1.0.4",
 ]
 
 [[package]]
@@ -6295,8 +6444,14 @@ version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56"
 dependencies = [
- "winnow",
+ "winnow 1.0.4",
 ]
+
+[[package]]
+name = "toml_write"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "toml_writer"
@@ -6500,7 +6655,9 @@ version = "1.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 
@@ -7333,6 +7490,15 @@ dependencies = [
 
 [[package]]
 name = "winnow"
+version = "0.7.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "winnow"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
@@ -7346,7 +7512,7 @@ version = "0.1.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
 dependencies = [
- "toml",
+ "toml 1.1.6+spec-1.1.0",
  "version_check",
 ]
 
