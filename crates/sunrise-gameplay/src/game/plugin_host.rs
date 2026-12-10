@@ -9,13 +9,15 @@ use sunrise_game_data::text::Text;
 use sunrise_gameplay_common::game::Dim;
 use sunrise_plugin_sdk::actor::VecMessageSink;
 use sunrise_plugin_sdk::admin::{BanList, OperatorList, Whitelist};
+use sunrise_plugin_sdk::block_data::BlockFace;
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::component_json::to_mc_json;
 use sunrise_plugin_sdk::config::ConfigStore;
+use sunrise_plugin_sdk::entity::EquipmentSlot;
 use sunrise_plugin_sdk::error::SdkError;
-use sunrise_plugin_sdk::event::{EventBus, dispatch_event};
+use sunrise_plugin_sdk::event::{Cancellable, EventBus, dispatch_event};
 use sunrise_plugin_sdk::events::block::BlockBreakEvent;
-use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
+use sunrise_plugin_sdk::events::player::{EventResult, InteractAction, PlayerInteractEvent, PlayerJoinEvent};
 use sunrise_plugin_sdk::feedback::{FeedbackSink, RecordingFeedbackSink};
 use sunrise_plugin_sdk::folia::{
     AsyncScheduler, EntityScheduler, FoliaHost, FoliaOwner, FoliaSchedulerHandle, FoliaTaskHandle,
@@ -23,6 +25,7 @@ use sunrise_plugin_sdk::folia::{
     TestFoliaScheduler,
 };
 use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
+use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::lifecycle::{LifecycleEventManager, LifecyclePhase, PluginLogger};
 use sunrise_plugin_sdk::live_host::{LiveServerBackend, LiveServerHost, PluginRuntime};
 use sunrise_plugin_sdk::manager::PluginContext;
@@ -34,9 +37,10 @@ use sunrise_plugin_sdk::prelude::{
 use sunrise_plugin_sdk::recipe::RecipeRegistry;
 use sunrise_plugin_sdk::scoreboard::Scoreboard;
 use sunrise_plugin_sdk::server::{CommandHost, DynScheduler, PluginHost, ServerContext};
-use sunrise_plugin_sdk::spatial::Location;
+use sunrise_plugin_sdk::spatial::{BlockPos, Location};
 use sunrise_plugin_sdk::world::World;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
+use sunrise_sim::first_person_sim::Hand;
 use sunrise_sim::lan::data::component_nbt;
 
 use crate::game::ServerGame;
@@ -964,6 +968,26 @@ impl SunrisePluginHost {
         dispatched
     }
 
+    pub fn plugin_player_interact(
+        &mut self,
+        game: &mut ServerGame<'_>,
+        event: &mut PlayerInteractEvent,
+    ) -> SdkResult<()> {
+        let dispatched = self.with_live_server(game, |live| {
+            let dispatched = catch_unwind(AssertUnwindSafe(|| live.dispatch_event(&mut *event)));
+            contain("player interact", dispatched).unwrap_or_else(|| {
+                Err(SdkError::PluginError(
+                    "the player interact listener panicked".to_owned(),
+                ))
+            })
+        });
+        // Fail closed: a plugin pipeline that did not complete must never let the click through.
+        if dispatched.is_err() {
+            event.set_cancelled(true);
+        }
+        dispatched
+    }
+
     pub fn plugin_player_join(
         &mut self,
         game: &mut ServerGame<'_>,
@@ -1173,6 +1197,65 @@ impl<'g> ServerGame<'g> {
             event.cancelled = true;
         }
         dispatched
+    }
+
+    /// Dispatches a live `PlayerInteractEvent` for a guest's click; true when a plugin
+    /// cancelled the block interaction, so the caller skips the vanilla use.
+    pub fn plugin_player_interact(
+        &mut self,
+        conn: u32,
+        action: InteractAction,
+        hand: Hand,
+        pos: [i32; 3],
+        face: [i32; 3],
+    ) -> bool {
+        let Some(guest) = self
+            .server
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().find(|guest| guest.conn == conn))
+        else {
+            return false;
+        };
+        let held = match hand {
+            Hand::Main => guest.inventory.get(guest.selected).and_then(Option::as_ref),
+            Hand::Off => guest.offhand.as_ref(),
+        };
+        let item = held.and_then(|stack| {
+            let amount = u8::try_from(stack.count.min(99)).ok().filter(|n| *n > 0)?;
+            ItemStack::new(MaterialId::parse(&stack.item).ok()?, amount).ok()
+        });
+        let block_face = match face {
+            [0, -1, 0] => BlockFace::Down,
+            [0, 1, 0] => BlockFace::Up,
+            [0, 0, -1] => BlockFace::North,
+            [0, 0, 1] => BlockFace::South,
+            [-1, 0, 0] => BlockFace::West,
+            _ => BlockFace::East,
+        };
+        let mut event = PlayerInteractEvent {
+            player: PlayerId::new(guest.uuid),
+            world: WorldId::new(self.common.dim.id()).expect("a dimension id is a world key"),
+            action,
+            hand: match hand {
+                Hand::Main => EquipmentSlot::Hand,
+                Hand::Off => EquipmentSlot::OffHand,
+            },
+            clicked_block: Some(BlockPos::new(pos[0], pos[1], pos[2])),
+            block_face: Some(block_face),
+            item,
+            use_interacted_block: EventResult::Default,
+            use_item_in_hand: EventResult::Default,
+        };
+        let dispatched = self.with_plugin_host(
+            || Err(SdkError::PluginError("the player interact listener panicked".to_owned())),
+            "player interact",
+            |host, game| host.plugin_player_interact(game, &mut event),
+        );
+        if dispatched.is_err() {
+            event.set_cancelled(true);
+        }
+        event.is_cancelled()
     }
 
     pub fn plugin_command(

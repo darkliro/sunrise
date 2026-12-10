@@ -630,6 +630,17 @@ impl crate::game::ServerGame<'_> {
                     }
                     let face =
                         sunrise_gameplay_common::game::hit::direction(i32::from(a.direction));
+                    // Plugins hear the click first; a cancelled one digs nothing
+                    // (the ack puts the block back on the client).
+                    if self.plugin_player_interact(
+                        conn,
+                        sunrise_plugin_sdk::events::player::InteractAction::LeftClickBlock,
+                        Hand::Main,
+                        a.pos,
+                        face,
+                    ) {
+                        return;
+                    }
                     // Native mods, once the dig may start: a canceled click
                     // attacks, digs and breaks nothing (the ack puts the
                     // block back on the client).

@@ -792,6 +792,27 @@ impl crate::game::ServerGame<'_> {
                 reply(self, UseOnOutcome::default());
                 return Ok(true);
             }
+            // NeoForge fires PlayerInteractEvent before the block's own use; a plugin's
+            // cancellation leaves the world as the client last saw it.
+            if self.plugin_player_interact(
+                conn,
+                sunrise_plugin_sdk::events::player::InteractAction::RightClickBlock,
+                hand,
+                hit.pos,
+                hit.face,
+            ) {
+                reply(self, UseOnOutcome::default());
+                let view = actor.map_or_else(
+                    || LevelView::resume(self, level),
+                    |actor| actor.resume_level(self),
+                );
+                if let Some(host) = self.server.lan.as_ref() {
+                    for pos in [hit.pos, hit.beside()] {
+                        host.hub.send_authoritative_block(conn, view.world(), pos);
+                    }
+                }
+                return Ok(true);
+            }
             let logged = self.common.world.block_log.as_ref().map_or(0, Vec::len);
             let heard = self.server.pending_sounds.len();
             let action = |g: &mut Self| {
