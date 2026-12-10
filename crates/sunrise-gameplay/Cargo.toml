@@ -34,7 +34,8 @@ sunrise-threads = { path = "../sunrise-threads" }
 sunrise-world = { path = "../sunrise-world" }
 sunrise-sim = { path = "../sunrise-sim" }
 sunrise-level = { path = "../sunrise-level" }
-sunrise-plugin-sdk = { path = "/home/dark/projets/sunrise-plugin-sdk", features = ["serde"] }
+# Expects the sibling sunrise-plugin-sdk checkout next to the repo root (or a [patch] override).
+sunrise-plugin-sdk = { path = "../../../sunrise-plugin-sdk", features = ["serde"] }
 
 [dev-dependencies]
 sunrise-core = { path = "../sunrise-core", features = ["test-support"] }

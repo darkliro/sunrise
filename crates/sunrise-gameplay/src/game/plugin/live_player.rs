@@ -1,6 +1,6 @@
 //! Scoped live `Player` view over a resident `ServerGame` player.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mod_api::{
     Compound, GameMode as GameModeId, JavaString, LivingRef, PlayerRef as GamePlayerRef, Tag,
@@ -11,6 +11,7 @@ use sunrise_items::items::ItemStack as GameStack;
 use sunrise_plugin_sdk::admin::ResourcePackRequest;
 use sunrise_plugin_sdk::attribute::{Attribute, AttributeInstance};
 use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::data_components::DataComponentMap;
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::feedback::Title;
 use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, PlayerRef};
@@ -48,6 +49,12 @@ pub struct LivePlayer<'a, 'g> {
     total_experience: u32,
     inventory: Inventory,
     ender_chest: Inventory,
+    /// Original game stacks by SDK slot, for the main inventory and ender chest.
+    inventory_original: Vec<Option<GameStack>>,
+    ender_original: Vec<Option<GameStack>>,
+    /// SDK mirrors as built at construction, to detect slots the plugin never touched.
+    inventory_initial: Vec<Option<ItemStack>>,
+    ender_initial: Vec<Option<ItemStack>>,
     open_view: Option<InventoryView>,
     pdc: PersistentDataContainer,
     pdc_original: BTreeMap<NamespacedKey, PdcValue>,
@@ -114,20 +121,31 @@ impl<'a, 'g> LivePlayer<'a, 'g> {
                 ),
             };
 
-        let (inventory, ender_chest) = match game.player_handle_read(handle)? {
-            PlayerRead::Acting { .. } => (
-                inventory_from_game(
-                    &game.common.inventory,
-                    &game.common.armor,
-                    &game.common.offhand,
+        let (inventory, ender_chest, inventory_original, ender_original) =
+            match game.player_handle_read(handle)? {
+                PlayerRead::Acting { .. } => (
+                    inventory_from_game(
+                        &game.common.inventory,
+                        &game.common.armor,
+                        &game.common.offhand,
+                    ),
+                    inventory_from_list(InventoryKind::EnderChest, &game.server.ender_items),
+                    player_original_slots(
+                        &game.common.inventory,
+                        &game.common.armor,
+                        &game.common.offhand,
+                    ),
+                    list_original_slots(InventoryKind::EnderChest, &game.server.ender_items),
                 ),
-                inventory_from_list(InventoryKind::EnderChest, &game.server.ender_items),
-            ),
-            PlayerRead::Guest(g) => (
-                inventory_from_game(&g.inventory, &g.armor, &g.offhand),
-                inventory_from_list(InventoryKind::EnderChest, &g.ender_items),
-            ),
-        };
+                PlayerRead::Guest(g) => (
+                    inventory_from_game(&g.inventory, &g.armor, &g.offhand),
+                    inventory_from_list(InventoryKind::EnderChest, &g.ender_items),
+                    player_original_slots(&g.inventory, &g.armor, &g.offhand),
+                    list_original_slots(InventoryKind::EnderChest, &g.ender_items),
+                ),
+            };
+        let inventory_initial = inventory_snapshot(&inventory);
+        let ender_initial = inventory_snapshot(&ender_chest);
 
         let (allow_flight, flying, fly_speed, walk_speed) = match game.player_handle_read(handle)? {
             PlayerRead::Acting {
@@ -194,6 +212,10 @@ impl<'a, 'g> LivePlayer<'a, 'g> {
             total_experience,
             inventory,
             ender_chest,
+            inventory_original,
+            ender_original,
+            inventory_initial,
+            ender_initial,
             open_view: None,
             pdc,
             pdc_original,
@@ -244,8 +266,13 @@ impl<'a, 'g> LivePlayer<'a, 'g> {
     }
 
     fn flush_inventory_and_velocity(&mut self) {
-        let (main, armor, offhand) = inventory_to_game(&self.inventory);
-        let ender = inventory_slots(&self.ender_chest);
+        let player_slots = merged_game_slots(
+            &self.inventory,
+            &self.inventory_original,
+            &self.inventory_initial,
+        );
+        let (main, armor, offhand) = player_slots_to_game(&player_slots);
+        let ender = merged_game_slots(&self.ender_chest, &self.ender_original, &self.ender_initial);
         let velocity = GameVec3::new(self.velocity.x, self.velocity.y, self.velocity.z);
         self.game.native_as_resident_player(self.handle, |g| {
             g.common.inventory = main;
@@ -760,7 +787,8 @@ fn sdk_game_mode(id: i32) -> Option<GameMode> {
 }
 
 fn component_value(component: &Component) -> serde_json::Value {
-    serde_json::to_value(component)
+    let json = sunrise_plugin_sdk::component_json::to_mc_json(component);
+    serde_json::from_str(&json)
         .unwrap_or_else(|_| serde_json::Value::String(component.to_plain_text()))
 }
 
@@ -821,33 +849,126 @@ fn inventory_from_game(
     inventory
 }
 
-fn inventory_slots(inventory: &Inventory) -> Vec<Option<GameStack>> {
+fn inventory_snapshot(inventory: &Inventory) -> Vec<Option<ItemStack>> {
     (0..inventory.size())
-        .map(|index| {
-            inventory
-                .get(index)
-                .ok()
-                .flatten()
-                .filter(|stack| !stack.is_empty())
-                .map(|stack| GameStack::new(&stack.material.to_string(), u32::from(stack.amount)))
-        })
+        .map(|index| inventory.get(index).ok().flatten().cloned())
         .collect()
 }
 
-fn inventory_to_game(
-    inventory: &Inventory,
+fn player_original_slots(
+    main: &[Option<GameStack>],
+    armor: &[Option<GameStack>; 4],
+    offhand: &Option<GameStack>,
+) -> Vec<Option<GameStack>> {
+    let mut slots = vec![None; MAIN_SLOTS + 5];
+    for index in 0..MAIN_SLOTS {
+        slots[index] = main.get(index).and_then(|slot| slot.as_ref()).cloned();
+    }
+    // Same SDK slot order as `inventory_from_game`: feet, legs, chest, head.
+    for (sdk_slot, game_index) in [(36, 3), (37, 2), (38, 1), (39, 0)] {
+        slots[sdk_slot] = armor
+            .get(game_index)
+            .and_then(|slot| slot.as_ref())
+            .cloned();
+    }
+    slots[40] = offhand.clone();
+    slots
+}
+
+fn list_original_slots(kind: InventoryKind, slots: &[Option<GameStack>]) -> Vec<Option<GameStack>> {
+    (0..kind.size())
+        .map(|index| slots.get(index).and_then(|slot| slot.as_ref()).cloned())
+        .collect()
+}
+
+static UNSUPPORTED_COMPONENT_WRITES: AtomicU64 = AtomicU64::new(0);
+
+fn warn_unsupported_component_change(slot: usize, material: &MaterialId) {
+    UNSUPPORTED_COMPONENT_WRITES.fetch_add(1, Ordering::Relaxed);
+    // Full `DataComponentMap` <-> `StackData` serialization is deferred to Wave 7.
+    log::warn!(
+        "live_player: slot {slot} ({material}) changed item components that are not bridged yet; \
+         these changes are dropped"
+    );
+}
+
+#[cfg(test)]
+fn unsupported_component_write_count() -> u64 {
+    UNSUPPORTED_COMPONENT_WRITES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn reset_unsupported_component_write_count() {
+    UNSUPPORTED_COMPONENT_WRITES.store(0, Ordering::Relaxed);
+}
+
+fn unsupported_components_changed(
+    current: &DataComponentMap,
+    initial: Option<&DataComponentMap>,
+) -> bool {
+    let mut current = current.clone();
+    current.damage = None;
+    let mut initial = initial.cloned().unwrap_or_default();
+    initial.damage = None;
+    current != initial
+}
+
+fn merged_game_slots(
+    current: &Inventory,
+    original: &[Option<GameStack>],
+    initial: &[Option<ItemStack>],
+) -> Vec<Option<GameStack>> {
+    let mut slots = original.to_vec();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let open = current
+            .get(index)
+            .ok()
+            .flatten()
+            .filter(|stack| !stack.is_empty());
+        let was = initial.get(index).and_then(|slot| slot.as_ref());
+        if open == was {
+            // Untouched: keep the original stack whole (`damage` and `extra` included).
+            continue;
+        }
+        *slot = merged_game_slot(index, open, slot.as_ref(), was);
+    }
+    slots
+}
+
+fn merged_game_slot(
+    slot: usize,
+    open: Option<&ItemStack>,
+    original: Option<&GameStack>,
+    initial: Option<&ItemStack>,
+) -> Option<GameStack> {
+    let stack = open?;
+    let same_material = original
+        .and_then(|base| MaterialId::parse(&base.item).ok())
+        .is_some_and(|material| material == stack.material);
+    if unsupported_components_changed(&stack.components, initial.map(|s| &s.components)) {
+        warn_unsupported_component_change(slot, &stack.material);
+    }
+    if same_material && let Some(base) = original {
+        let mut merged = base.clone();
+        merged.count = u32::from(stack.amount);
+        // Damage lives outside `extra`; keep the original when the SDK never saw one.
+        merged.damage = stack.components.damage.unwrap_or(base.damage);
+        return Some(merged);
+    }
+    Some(GameStack::new(
+        &stack.material.to_string(),
+        u32::from(stack.amount),
+    ))
+}
+
+fn player_slots_to_game(
+    slots: &[Option<GameStack>],
 ) -> (
     Vec<Option<GameStack>>,
     [Option<GameStack>; 4],
     Option<GameStack>,
 ) {
-    let slot = |index: usize| {
-        inventory
-            .get(index)
-            .ok()
-            .flatten()
-            .map(|stack| GameStack::new(&stack.material.to_string(), u32::from(stack.amount)))
-    };
+    let slot = |index: usize| slots.get(index).cloned().flatten();
     let main = (0..MAIN_SLOTS).map(slot).collect();
     let armor = [slot(39), slot(38), slot(37), slot(36)];
     (main, armor, slot(40))
@@ -906,4 +1027,134 @@ fn tag_from_pdc(value: &PdcValue) -> Option<Tag> {
         PdcValue::LongArray(value) => Tag::LongArray(value.clone()),
         PdcValue::Container(_) => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use sunrise_items::item_data::StackData;
+
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_guests;
+
+    fn enchanted_named_damaged() -> GameStack {
+        let mut data = StackData::default();
+        data.custom_name = Some(Tag::String("Excalibur".into()));
+        data.enchantments = vec![("minecraft:sharpness".into(), 5)];
+        GameStack {
+            item: "minecraft:diamond_sword".into(),
+            count: 1,
+            damage: 37,
+            extra: Some(Box::new(data)),
+        }
+    }
+
+    fn set_guest_slot(game: &mut ServerGame<'_>, index: usize, stack: GameStack) {
+        let updated = game.server.lan.as_mut().and_then(|host| {
+            host.hub.guests.update_connection(12, |guest| {
+                guest.inventory[index] = Some(stack);
+            })
+        });
+        assert!(updated.is_some(), "fixture guest 12 must exist");
+    }
+
+    fn guest_slot(game: &ServerGame<'_>, index: usize) -> Option<GameStack> {
+        game.server
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(12))
+            .and_then(|guest| guest.inventory.get(index).cloned().flatten())
+    }
+
+    #[test]
+    fn untouched_slot_keeps_damage_and_extra() {
+        with_guests(|game| {
+            let original = enchanted_named_damaged();
+            set_guest_slot(game, 0, original.clone());
+            set_guest_slot(game, 1, GameStack::new("minecraft:stone", 4));
+            {
+                let mut player = LivePlayer::enter(game, PlayerId::new(12)).expect("live player");
+                let mut other = player
+                    .inventory()
+                    .get(1)
+                    .expect("slot read")
+                    .expect("slot 1")
+                    .clone();
+                other.amount = 9;
+                player
+                    .inventory_mut()
+                    .set(1, Some(other))
+                    .expect("slot 1 write");
+            }
+            assert_eq!(guest_slot(game, 0), Some(original));
+            assert_eq!(guest_slot(game, 1).map(|stack| stack.count), Some(9));
+        });
+    }
+
+    #[test]
+    fn mutating_a_damaged_stack_keeps_extra() {
+        with_guests(|game| {
+            let original = enchanted_named_damaged();
+            set_guest_slot(game, 0, original.clone());
+            {
+                let mut player = LivePlayer::enter(game, PlayerId::new(12)).expect("live player");
+                let mut stack = player
+                    .inventory()
+                    .get(0)
+                    .expect("slot read")
+                    .expect("slot 0")
+                    .clone();
+                stack.amount = 3;
+                player
+                    .inventory_mut()
+                    .set(0, Some(stack))
+                    .expect("slot 0 write");
+            }
+            let after = guest_slot(game, 0).expect("slot 0");
+            assert_eq!(after.count, 3);
+            assert_eq!(after.damage, original.damage);
+            assert_eq!(after.extra, original.extra);
+        });
+    }
+
+    #[test]
+    fn unsupported_component_change_warns() {
+        with_guests(|game| {
+            set_guest_slot(game, 0, enchanted_named_damaged());
+            reset_unsupported_component_write_count();
+            {
+                let mut player = LivePlayer::enter(game, PlayerId::new(12)).expect("live player");
+                let mut stack = player
+                    .inventory()
+                    .get(0)
+                    .expect("slot read")
+                    .expect("slot 0")
+                    .clone();
+                stack.components.custom_name = Some(Component::text("Renamed"));
+                player
+                    .inventory_mut()
+                    .set(0, Some(stack))
+                    .expect("slot 0 write");
+            }
+            assert!(
+                unsupported_component_write_count() >= 1,
+                "an unsupported component change must be diagnosed"
+            );
+        });
+    }
+
+    #[test]
+    fn component_value_matches_minecraft_wire_json() {
+        let component = Component::text("hello");
+        let expected = serde_json::from_str::<serde_json::Value>(
+            &sunrise_plugin_sdk::component_json::to_mc_json(&component),
+        )
+        .expect("to_mc_json emits valid JSON");
+        assert_eq!(component_value(&component), expected);
+        assert_eq!(
+            component_nbt(&component_value(&component)),
+            component_nbt(&expected)
+        );
+        assert_eq!(component_value(&component)["text"], "hello");
+        assert!(component_value(&component).get("content").is_none());
+    }
 }

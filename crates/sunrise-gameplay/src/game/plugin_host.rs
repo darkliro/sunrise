@@ -1,11 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sunrise_game_data::text::Text;
 use sunrise_gameplay_common::game::Dim;
 use sunrise_plugin_sdk::actor::VecMessageSink;
 use sunrise_plugin_sdk::admin::{BanList, OperatorList, Whitelist};
 use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::component_json::to_mc_json;
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::SdkError;
 use sunrise_plugin_sdk::event::{EventBus, dispatch_event};
@@ -13,14 +18,15 @@ use sunrise_plugin_sdk::events::block::BlockBreakEvent;
 use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
 use sunrise_plugin_sdk::feedback::{FeedbackSink, RecordingFeedbackSink};
 use sunrise_plugin_sdk::folia::{
-    AsyncScheduler, EntityScheduler, FoliaSchedulerHandle, GlobalRegionScheduler, RegionScheduler,
+    AsyncScheduler, EntityScheduler, FoliaSchedulerHandle, FoliaTaskHandle, FoliaTaskId,
+    FoliaTaskTarget, GlobalRegionScheduler, OnceTask, RegionScheduler, RepeatingTask,
     TestFoliaScheduler,
 };
 use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
 use sunrise_plugin_sdk::lifecycle::{LifecycleEventManager, LifecyclePhase, PluginLogger};
 use sunrise_plugin_sdk::live_host::{LiveServerBackend, LiveServerHost, PluginRuntime};
 use sunrise_plugin_sdk::manager::PluginContext;
-use sunrise_plugin_sdk::permission::PermissionProvider;
+use sunrise_plugin_sdk::permission::{MapPermissionProvider, PermissionProvider, Tristate};
 use sunrise_plugin_sdk::player::{OfflinePlayer, Player};
 use sunrise_plugin_sdk::prelude::{
     CommandActor, CommandResult, MessageSink, PluginManager, SdkResult,
@@ -42,17 +48,293 @@ mod live_world;
 pub use live_player::LivePlayer;
 pub use live_world::LiveWorld;
 
+/// Default permission provider for the live host: host-level overrides come first, then the
+/// snapshotted guest op level (`permission >= 1`, matching `LivePlayer::is_op`), then
+/// default-deny for everyone else.
+#[derive(Clone, Default)]
+pub struct LivePermissionProvider {
+    inner: Arc<Mutex<LivePermissionState>>,
+}
+
+#[derive(Default)]
+struct LivePermissionState {
+    overrides: MapPermissionProvider,
+    ops: BTreeSet<PlayerId>,
+}
+
+impl LivePermissionProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LivePermissionState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_override(&self, player: PlayerId, node: impl Into<String>, value: Tristate) {
+        self.lock().overrides.set(player, node, value);
+    }
+
+    pub fn clear_override(&self, player: PlayerId, node: &str) -> Option<Tristate> {
+        self.lock().overrides.remove(player, node)
+    }
+
+    /// Replaces the operator snapshot with the guests currently at `permission >= 1`.
+    pub fn replace_ops(&self, ops: impl IntoIterator<Item = PlayerId>) {
+        let mut state = self.lock();
+        state.ops.clear();
+        state.ops.extend(ops);
+    }
+
+    pub fn is_op(&self, player: PlayerId) -> bool {
+        self.lock().ops.contains(&player)
+    }
+}
+
+impl PermissionProvider for LivePermissionProvider {
+    fn check_permission(&self, player: PlayerId, node: &str) -> Tristate {
+        let state = self.lock();
+        if let Some(value) = state.overrides.check_permission(player, node).as_option() {
+            return Tristate::from(value);
+        }
+        if state.ops.contains(&player) {
+            Tristate::True
+        } else {
+            Tristate::False
+        }
+    }
+}
+
+/// Façade ids live above every id the real scheduler or its handle can hand out, so a stable id
+/// never collides with a `TestFoliaScheduler`/`FoliaSchedulerHandle` id (those start at 1).
+const FORWARDED_ID_BIT: u64 = 1 << 63;
+
+/// Stable, cancellation-safe façade over the Folia global scheduler.
+///
+/// The real scheduler hands out ids that it reuses across batches, so a plugin cannot cancel a
+/// task it scheduled from inside another task. This façade submits a wrapper into the real
+/// scheduler's handle queue and returns a high-bit id backed by a cancel flag: cancelling by that
+/// id is always `Ok` while the task is pending and `TaskNotFound` once it has finished.
+pub struct ForwardingGlobalScheduler {
+    handle: FoliaSchedulerHandle,
+    state: Arc<ForwardingState>,
+}
+
+#[derive(Default)]
+struct ForwardingState {
+    next: AtomicU64,
+    tasks: Mutex<BTreeMap<FoliaTaskId, ForwardingEntry>>,
+}
+
+struct ForwardingEntry {
+    plugin: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ForwardingState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<FoliaTaskId, ForwardingEntry>> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_cancelled(&self, id: FoliaTaskId) -> bool {
+        match self.lock().get(&id) {
+            Some(entry) => entry.cancelled.load(Ordering::SeqCst),
+            // Cancelling removes the entry so a queued wrapper notices it was withdrawn.
+            None => true,
+        }
+    }
+
+    fn finish(&self, id: FoliaTaskId) {
+        self.lock().remove(&id);
+    }
+}
+
+enum ForwardedCallback {
+    Once(OnceTask),
+    Repeating(RepeatingTask),
+}
+
+struct ForwardedJob {
+    id: FoliaTaskId,
+    handle: FoliaSchedulerHandle,
+    state: Arc<ForwardingState>,
+    remaining: u64,
+    period: u64,
+    callback: Arc<Mutex<Option<ForwardedCallback>>>,
+}
+
+impl ForwardedJob {
+    /// Queues one wrapper run; every run re-arms itself until it is due, repeating, or cancelled.
+    fn arm(self) {
+        let handle = self.handle.clone();
+        handle.submit(FoliaTaskTarget::Global, Box::new(move |ctx| self.run(ctx)));
+    }
+
+    fn run(mut self, ctx: &mut dyn ServerContext) {
+        if self.state.is_cancelled(self.id) {
+            self.state.finish(self.id);
+            return;
+        }
+        if self.remaining > 1 {
+            self.remaining -= 1;
+            self.arm();
+            return;
+        }
+        let callback = {
+            let mut slot = self
+                .callback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.take()
+        };
+        match callback {
+            Some(ForwardedCallback::Once(task)) => {
+                task(ctx);
+                self.state.finish(self.id);
+            }
+            Some(ForwardedCallback::Repeating(mut task)) => {
+                let mut handle = FoliaTaskHandle::new(self.id);
+                task(ctx, &mut handle);
+                if handle.is_cancelled() || self.state.is_cancelled(self.id) {
+                    self.state.finish(self.id);
+                    return;
+                }
+                *self
+                    .callback
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some(ForwardedCallback::Repeating(task));
+                self.remaining = self.period;
+                self.arm();
+            }
+            None => self.state.finish(self.id),
+        }
+    }
+}
+
+impl ForwardingGlobalScheduler {
+    fn new(handle: FoliaSchedulerHandle) -> Self {
+        Self {
+            handle,
+            state: Arc::new(ForwardingState::default()),
+        }
+    }
+
+    /// Points the façade at the real scheduler's queue for the duration of a tick.
+    fn set_handle(&mut self, handle: FoliaSchedulerHandle) {
+        self.handle = handle;
+    }
+
+    fn enqueue(
+        &mut self,
+        plugin: &str,
+        remaining: u64,
+        period: u64,
+        callback: ForwardedCallback,
+    ) -> FoliaTaskId {
+        let id = FoliaTaskId(FORWARDED_ID_BIT | self.state.next.fetch_add(1, Ordering::SeqCst));
+        self.state.lock().insert(
+            id,
+            ForwardingEntry {
+                plugin: plugin.to_owned(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        ForwardedJob {
+            id,
+            handle: self.handle.clone(),
+            state: Arc::clone(&self.state),
+            remaining,
+            period,
+            callback: Arc::new(Mutex::new(Some(callback))),
+        }
+        .arm();
+        id
+    }
+}
+
+impl GlobalRegionScheduler for ForwardingGlobalScheduler {
+    fn run(&mut self, plugin: &str, task: OnceTask) -> SdkResult<FoliaTaskId> {
+        Ok(self.enqueue(plugin, 1, 1, ForwardedCallback::Once(task)))
+    }
+
+    fn run_delayed(&mut self, plugin: &str, delay: u64, task: OnceTask) -> SdkResult<FoliaTaskId> {
+        if delay == 0 {
+            return Err(SdkError::InvalidArgument(
+                "folia tick delay must be >= 1".to_string(),
+            ));
+        }
+        Ok(self.enqueue(plugin, delay, 1, ForwardedCallback::Once(task)))
+    }
+
+    fn run_at_fixed_rate(
+        &mut self,
+        plugin: &str,
+        delay: u64,
+        period: u64,
+        task: RepeatingTask,
+    ) -> SdkResult<FoliaTaskId> {
+        if delay == 0 {
+            return Err(SdkError::InvalidArgument(
+                "folia tick delay must be >= 1".to_string(),
+            ));
+        }
+        if period == 0 {
+            return Err(SdkError::InvalidArgument(
+                "folia tick period must be >= 1".to_string(),
+            ));
+        }
+        Ok(self.enqueue(plugin, delay, period, ForwardedCallback::Repeating(task)))
+    }
+
+    fn cancel(&mut self, id: FoliaTaskId) -> SdkResult<()> {
+        match self.state.lock().remove(&id) {
+            Some(entry) => {
+                entry.cancelled.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            None => Err(SdkError::TaskNotFound(id.0)),
+        }
+    }
+
+    fn cancel_plugin(&mut self, plugin: &str) -> usize {
+        let mut tasks = self.state.lock();
+        let ids: Vec<FoliaTaskId> = tasks
+            .iter()
+            .filter_map(|(&id, entry)| (entry.plugin == plugin).then_some(id))
+            .collect();
+        for id in &ids {
+            if let Some(entry) = tasks.remove(id) {
+                entry.cancelled.store(true, Ordering::SeqCst);
+            }
+        }
+        ids.len()
+    }
+}
+
 pub struct SunriseLiveServer<'a, 'g> {
     game: &'a mut ServerGame<'g>,
     host: &'a mut LiveServerHost,
+    global_scheduler: &'a mut ForwardingGlobalScheduler,
+    folia_handle: Option<FoliaSchedulerHandle>,
     broadcasts: Vec<Component>,
 }
 
 impl<'a, 'g> SunriseLiveServer<'a, 'g> {
-    pub fn new(game: &'a mut ServerGame<'g>, host: &'a mut LiveServerHost) -> Self {
+    pub fn new(
+        game: &'a mut ServerGame<'g>,
+        host: &'a mut LiveServerHost,
+        global_scheduler: &'a mut ForwardingGlobalScheduler,
+    ) -> Self {
         Self {
             game,
             host,
+            global_scheduler,
+            folia_handle: None,
             broadcasts: Vec::new(),
         }
     }
@@ -91,7 +373,15 @@ impl<'a, 'g> SunriseLiveServer<'a, 'g> {
 
     pub fn tick_folia(&mut self) {
         let mut folia = std::mem::take(self.host.runtime_mut().folia_mut());
+        let handle = folia.folia_handle();
+        self.global_scheduler.set_handle(handle.clone());
+        self.folia_handle = Some(handle);
+        let advanced = catch_unwind(AssertUnwindSafe(|| {
+            folia.advance_async(Duration::from_millis(50));
+        }));
+        contain("async", advanced);
         let ticked = catch_unwind(AssertUnwindSafe(|| folia.tick_with(self)));
+        self.folia_handle = None;
         *self.host.runtime_mut().folia_mut() = folia;
         contain("tick", ticked);
     }
@@ -114,14 +404,31 @@ fn plugin_online_players(game: &ServerGame<'_>) -> Vec<(u128, String)> {
         .unwrap_or_default()
 }
 
+fn guest_operators(game: &ServerGame<'_>) -> Vec<PlayerId> {
+    game.server
+        .lan
+        .as_ref()
+        .map(|host| {
+            host.hub
+                .online_players()
+                .filter(|guest| guest.permission >= 1)
+                .map(|guest| PlayerId::new(guest.uuid))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn broadcast_packet(msg: &Component) -> C {
-    let content = serde_json::to_value(msg)
-        .map(|value| component_nbt(&value))
-        .unwrap_or_else(|_| component_nbt(&serde_json::Value::String(msg.to_plain_text())));
     C::SystemChat(play::SystemChat {
-        content,
+        content: component_nbt(&component_value(msg)),
         overlay: false,
     })
+}
+
+/// Minecraft wire JSON for a component, which is what the network NBT projection expects.
+fn component_value(component: &Component) -> serde_json::Value {
+    serde_json::from_str(&to_mc_json(component))
+        .unwrap_or_else(|_| serde_json::Value::String(component.to_plain_text()))
 }
 
 /// Logs a plugin panic so a hook can carry on with its state intact.
@@ -150,12 +457,15 @@ impl ServerContext for SunriseLiveServer<'_, '_> {
                 _ => return false,
             }
         };
-        {
+        let result = catch_unwind(AssertUnwindSafe(|| {
             let mut world = LiveWorld::new(&mut *self.game, id.clone());
             f(&mut world);
-        }
+        }));
         if let Some(back) = back {
             let _ = self.game.enter_command_level(back);
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
         }
         true
     }
@@ -239,7 +549,9 @@ impl ServerContext for SunriseLiveServer<'_, '_> {
     }
 
     fn folia_handle(&self) -> FoliaSchedulerHandle {
-        self.host.server().folia_handle()
+        self.folia_handle
+            .clone()
+            .unwrap_or_else(|| self.host.server().folia_handle())
     }
 
     fn scheduler_mut(&mut self) -> &mut dyn DynScheduler {
@@ -306,7 +618,7 @@ impl ServerContext for SunriseLiveServer<'_, '_> {
     }
 
     fn global_scheduler_mut(&mut self) -> &mut dyn GlobalRegionScheduler {
-        self.host.runtime_mut().folia_mut()
+        self.global_scheduler
     }
 
     fn region_scheduler_mut(&mut self) -> &mut dyn RegionScheduler {
@@ -342,6 +654,8 @@ impl CommandHost for SunriseLiveServer<'_, '_> {
 
 pub struct SunrisePluginHost {
     host: LiveServerHost,
+    permissions: LivePermissionProvider,
+    global_scheduler: ForwardingGlobalScheduler,
     ticks: u64,
     booted: bool,
     shutdown: bool,
@@ -355,12 +669,32 @@ impl Default for SunrisePluginHost {
 
 impl SunrisePluginHost {
     pub fn new() -> Self {
+        let mut host = LiveServerHost::new();
+        let permissions = LivePermissionProvider::new();
+        host.server_mut()
+            .set_permission_provider(Box::new(permissions.clone()));
+        let global_scheduler = ForwardingGlobalScheduler::new(host.folia().folia_handle());
         Self {
-            host: LiveServerHost::new(),
+            host,
+            permissions,
+            global_scheduler,
             ticks: 0,
             booted: false,
             shutdown: false,
         }
+    }
+
+    /// Sets a host permission override ahead of the snapshotted guest op level.
+    ///
+    /// `set_permission_provider` on the live host stays the full-replacement escape hatch;
+    /// these overrides only apply while the default [`LivePermissionProvider`] is installed.
+    pub fn set_permission_override(
+        &mut self,
+        player: PlayerId,
+        node: impl Into<String>,
+        value: Tristate,
+    ) {
+        self.permissions.set_override(player, node, value);
     }
 
     pub fn boot(&mut self) -> SdkResult<Vec<String>> {
@@ -415,6 +749,10 @@ impl SunrisePluginHost {
     }
 
     pub fn tick_folia(&mut self) {
+        self.host
+            .runtime_mut()
+            .folia_mut()
+            .advance_async(Duration::from_millis(50));
         self.host.tick_folia();
     }
 
@@ -427,7 +765,8 @@ impl SunrisePluginHost {
         game: &mut ServerGame<'_>,
         f: impl FnOnce(&mut SunriseLiveServer<'_, '_>) -> R,
     ) -> R {
-        let mut live = SunriseLiveServer::new(game, &mut self.host);
+        self.permissions.replace_ops(guest_operators(game));
+        let mut live = SunriseLiveServer::new(game, &mut self.host, &mut self.global_scheduler);
         f(&mut live)
     }
 
@@ -1805,5 +2144,354 @@ mod tests {
             assert_eq!(game.plugin_host().commands().command_count(), 0);
             assert_eq!(state.periodic_ticks(), 0);
         });
+    }
+
+    fn set_guest_permission(game: &mut ServerGame<'_>, conn: u32, permission: u8) {
+        game.server
+            .lan
+            .as_mut()
+            .expect("fixture hub")
+            .hub
+            .guests
+            .update_connection(conn, |guest| guest.permission = permission)
+            .expect("guest is online");
+    }
+
+    fn tick_live(host: &mut SunrisePluginHost, game: &mut ServerGame<'_>, ticks: usize) {
+        host.with_live_server(game, |live| {
+            for _ in 0..ticks {
+                live.tick_folia();
+            }
+        });
+    }
+
+    #[test]
+    fn live_permissions_default_to_the_guest_op_level() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let guest = PlayerId::new(12);
+
+            // Non-op, no override: default-deny without injecting a MapPermissionProvider.
+            host.with_live_server(game, |live| {
+                assert!(!live.permissions().has_permission(guest, "sunrise.fly"));
+            });
+
+            set_guest_permission(game, 12, 4);
+            host.with_live_server(game, |live| {
+                assert!(live.permissions().has_permission(guest, "sunrise.fly"));
+            });
+        });
+    }
+
+    #[test]
+    fn live_permission_overrides_beat_the_guest_op_level() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let guest = PlayerId::new(12);
+
+            // Non-op plus an explicit allow.
+            host.set_permission_override(guest, "sunrise.fly", Tristate::True);
+            host.with_live_server(game, |live| {
+                assert!(live.permissions().has_permission(guest, "sunrise.fly"));
+                assert!(!live.permissions().has_permission(guest, "sunrise.other"));
+            });
+
+            // Op plus an explicit deny.
+            set_guest_permission(game, 12, 4);
+            host.set_permission_override(guest, "sunrise.fly", Tristate::False);
+            host.with_live_server(game, |live| {
+                assert!(!live.permissions().has_permission(guest, "sunrise.fly"));
+                assert!(live.permissions().has_permission(guest, "sunrise.other"));
+            });
+        });
+    }
+
+    struct AsyncPlugin {
+        meta: PluginMeta,
+        hops: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for AsyncPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let hops = Arc::clone(&self.hops);
+            ctx.server().async_scheduler_mut().run_now(
+                "async",
+                Box::new(move |handle| {
+                    let hops = Arc::clone(&hops);
+                    handle.submit(
+                        FoliaTaskTarget::Global,
+                        Box::new(move |_server| {
+                            hops.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    );
+                }),
+            )?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn async_tasks_run_and_hop_back_to_the_global_scheduler_within_one_tick() {
+        with_guests(|game| {
+            let hops = Arc::new(AtomicUsize::new(0));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(AsyncPlugin {
+                    meta: PluginMeta::new("async", "1.0.0"),
+                    hops: Arc::clone(&hops),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            assert_eq!(hops.load(Ordering::SeqCst), 0);
+
+            game.tick_server(false).unwrap();
+            assert_eq!(
+                hops.load(Ordering::SeqCst),
+                1,
+                "the async task ran and its submission drained in the same tick"
+            );
+        });
+    }
+
+    #[test]
+    fn a_task_can_cancel_the_task_it_scheduled_through_the_global_facade() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let runs = Arc::new(AtomicUsize::new(0));
+            let inner_id = Arc::new(Mutex::new(None));
+            let runs_task = Arc::clone(&runs);
+            let slot = Arc::clone(&inner_id);
+
+            let outer = host
+                .with_live_server(game, |live| {
+                    live.global_scheduler_mut().run(
+                        "facade",
+                        Box::new(move |server| {
+                            let runs = Arc::clone(&runs_task);
+                            let id = server
+                                .global_scheduler_mut()
+                                .run(
+                                    "facade",
+                                    Box::new(move |_server| {
+                                        runs.fetch_add(1, Ordering::SeqCst);
+                                    }),
+                                )
+                                .expect("the inner task schedules");
+                            *slot.lock().unwrap() = Some(id);
+                        }),
+                    )
+                })
+                .expect("the outer task schedules");
+
+            tick_live(&mut host, game, 1);
+            let inner = inner_id.lock().unwrap().expect("the outer task ran");
+
+            host.with_live_server(game, |live| {
+                live.global_scheduler_mut()
+                    .cancel(inner)
+                    .expect("the inner task is still pending");
+            });
+            tick_live(&mut host, game, 2);
+            assert_eq!(
+                runs.load(Ordering::SeqCst),
+                0,
+                "the cancelled task never ran"
+            );
+
+            host.with_live_server(game, |live| {
+                assert_eq!(
+                    live.global_scheduler_mut().cancel(inner),
+                    Err(SdkError::TaskNotFound(inner.as_u64()))
+                );
+                assert_eq!(
+                    live.global_scheduler_mut().cancel(outer),
+                    Err(SdkError::TaskNotFound(outer.as_u64()))
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn a_delayed_task_can_be_cancelled_by_its_facade_id() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let runs = Arc::new(AtomicUsize::new(0));
+            let delayed_id = Arc::new(Mutex::new(None));
+            let runs_task = Arc::clone(&runs);
+            let slot = Arc::clone(&delayed_id);
+
+            host.with_live_server(game, |live| {
+                live.global_scheduler_mut().run(
+                    "facade",
+                    Box::new(move |server| {
+                        let runs = Arc::clone(&runs_task);
+                        let id = server
+                            .global_scheduler_mut()
+                            .run_delayed(
+                                "facade",
+                                3,
+                                Box::new(move |_server| {
+                                    runs.fetch_add(1, Ordering::SeqCst);
+                                }),
+                            )
+                            .expect("the delayed task schedules");
+                        *slot.lock().unwrap() = Some(id);
+                    }),
+                )
+            })
+            .expect("the outer task schedules");
+
+            tick_live(&mut host, game, 1);
+            let delayed = delayed_id.lock().unwrap().expect("the outer task ran");
+            host.with_live_server(game, |live| {
+                live.global_scheduler_mut()
+                    .cancel(delayed)
+                    .expect("the delayed task is still pending");
+            });
+            tick_live(&mut host, game, 4);
+            assert_eq!(runs.load(Ordering::SeqCst), 0, "the delayed task never ran");
+        });
+    }
+
+    #[test]
+    fn a_fixed_rate_task_streamed_through_the_facade_stops_when_cancelled() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let runs = Arc::new(AtomicUsize::new(0));
+            let rate_id = Arc::new(Mutex::new(None));
+            let runs_task = Arc::clone(&runs);
+            let slot = Arc::clone(&rate_id);
+
+            host.with_live_server(game, |live| {
+                live.global_scheduler_mut().run(
+                    "facade",
+                    Box::new(move |server| {
+                        let runs = Arc::clone(&runs_task);
+                        let id = server
+                            .global_scheduler_mut()
+                            .run_at_fixed_rate(
+                                "facade",
+                                1,
+                                1,
+                                Box::new(move |_server, _handle| {
+                                    runs.fetch_add(1, Ordering::SeqCst);
+                                }),
+                            )
+                            .expect("the repeating task schedules");
+                        *slot.lock().unwrap() = Some(id);
+                    }),
+                )
+            })
+            .expect("the outer task schedules");
+
+            tick_live(&mut host, game, 3);
+            assert_eq!(
+                runs.load(Ordering::SeqCst),
+                2,
+                "two executions before the cancel"
+            );
+
+            let rate = rate_id.lock().unwrap().expect("the outer task ran");
+            host.with_live_server(game, |live| {
+                live.global_scheduler_mut()
+                    .cancel(rate)
+                    .expect("the repeating task is still pending");
+            });
+            tick_live(&mut host, game, 3);
+            assert_eq!(runs.load(Ordering::SeqCst), 2, "the repeating task stopped");
+        });
+    }
+
+    #[test]
+    fn facade_ids_never_collide_with_handle_ids() {
+        with_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let facade_runs = Arc::new(AtomicUsize::new(0));
+            let handle_runs = Arc::new(AtomicUsize::new(0));
+
+            let (facade_id, real_id) = host.with_live_server(game, |live| {
+                let facade_runs = Arc::clone(&facade_runs);
+                let facade = live
+                    .global_scheduler_mut()
+                    .run(
+                        "facade",
+                        Box::new(move |_server| {
+                            facade_runs.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    )
+                    .expect("the façade task schedules");
+                let handle_runs = Arc::clone(&handle_runs);
+                let real = live.folia_handle().submit(
+                    FoliaTaskTarget::Global,
+                    Box::new(move |_server| {
+                        handle_runs.fetch_add(1, Ordering::SeqCst);
+                    }),
+                );
+                (facade, real)
+            });
+
+            assert!(facade_id.as_u64() >= FORWARDED_ID_BIT);
+            assert!(real_id.as_u64() < FORWARDED_ID_BIT);
+            assert_ne!(facade_id, real_id);
+
+            host.with_live_server(game, |live| {
+                assert_eq!(
+                    live.global_scheduler_mut().cancel(real_id),
+                    Err(SdkError::TaskNotFound(real_id.as_u64()))
+                );
+                let real: &mut dyn GlobalRegionScheduler = live.host_mut().folia_mut();
+                assert_eq!(
+                    real.cancel(facade_id),
+                    Err(SdkError::TaskNotFound(facade_id.as_u64()))
+                );
+            });
+
+            tick_live(&mut host, game, 1);
+            assert_eq!(facade_runs.load(Ordering::SeqCst), 1);
+            assert_eq!(handle_runs.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn with_world_restores_the_dimension_when_the_callback_panics() {
+        with_guests(|game| {
+            let before = game.common.dim;
+            let entered = Dim::all()
+                .into_iter()
+                .find(|&dim| dim != before && game.enter_command_level(dim).is_some());
+            let Some(other) = entered else {
+                panic!("the fixture opens no second dimension");
+            };
+            assert!(game.enter_command_level(before).is_some());
+
+            let mut host = SunrisePluginHost::new();
+            let world = WorldId::new(other.id()).expect("valid world id");
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                host.with_live_server(game, |live| {
+                    live.with_world(&world, &mut |_world| {
+                        panic!("the plugin panicked inside with_world");
+                    });
+                });
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(game.common.dim, before, "the original dimension is back");
+        });
+    }
+
+    #[test]
+    fn broadcast_emits_minecraft_wire_json() {
+        let component = Component::text("hello");
+        let content = match broadcast_packet(&component) {
+            C::SystemChat(chat) => chat.content,
+            _ => panic!("the broadcast is a system chat"),
+        };
+        let wire: serde_json::Value =
+            serde_json::from_str(&to_mc_json(&component)).expect("to_mc_json emits valid JSON");
+        assert_eq!(wire.get("text"), Some(&serde_json::Value::from("hello")));
+        assert_eq!(content, component_nbt(&wire));
     }
 }
