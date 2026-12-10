@@ -779,10 +779,12 @@ mod tests {
     use sunrise_plugin_sdk::command::{CommandContext, CommandHandler, CommandSpec};
     use sunrise_plugin_sdk::environment::{Difficulty, WeatherState, WorldBorder};
     use sunrise_plugin_sdk::event::EventPriority;
+    use sunrise_plugin_sdk::feedback::FeedbackEvent;
     use sunrise_plugin_sdk::identity::PlayerId;
     use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
     use sunrise_plugin_sdk::manager::Plugin;
     use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue};
+    use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
     use sunrise_plugin_sdk::plugin::{CommandResult, PluginMeta};
     use sunrise_plugin_sdk::spatial::{BlockPos, ChunkPos, Location};
     use sunrise_plugin_sdk::world::BlockState;
@@ -790,10 +792,12 @@ mod tests {
     use sunrise_protocol::packets::configuration::ClientInformation;
     use sunrise_sim::lan::{Joined, Out, PlayerSender, guest::Guest};
     use sunrise_world::chunk::BlockState as GameBlockState;
+    use sunrise_world::registry::BlockStateId;
 
     use super::*;
     use crate::game::ServerRunOutcome;
     use crate::game::native_guest_turn_tests::{with_guests, with_resident_guests};
+    use crate::game::protection_demo::{PERIOD_TICKS, ProtectionDemoPlugin, ProtectionState};
 
     fn push_guest(game: &mut ServerGame<'_>, conn: u32, name: &str) -> mpsc::Receiver<Out> {
         game.server.next_entity = game.server.next_entity.max(conn);
@@ -1535,6 +1539,271 @@ mod tests {
                     .collect();
                 assert_eq!(ids, expected);
             });
+        });
+    }
+
+    fn register_protection(game: &mut ServerGame<'_>) -> ProtectionState {
+        let plugin = ProtectionDemoPlugin::new();
+        let state = plugin.state();
+        game.plugin_host_mut()
+            .plugins_mut()
+            .register(Box::new(plugin))
+            .unwrap();
+        state
+    }
+
+    fn allow_protect_command(game: &mut ServerGame<'_>, players: &[u32]) {
+        let mut provider = MapPermissionProvider::new();
+        for player in players {
+            provider.set(
+                PlayerId::new(u128::from(*player)),
+                "protection.toggle",
+                Tristate::True,
+            );
+        }
+        game.plugin_host_mut()
+            .live_host_mut()
+            .server_mut()
+            .set_permission_provider(Box::new(provider));
+    }
+
+    fn set_creative(game: &mut ServerGame<'_>, conn: u32) {
+        game.server
+            .lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update_connection(conn, |guest| guest.game_mode = 1)
+            .unwrap();
+    }
+
+    fn place_stone(game: &mut ServerGame<'_>, pos: [i32; 3]) -> BlockStateId {
+        let stone = game
+            .common
+            .pack
+            .assets
+            .registry
+            .resolve(&GameBlockState {
+                name: "minecraft:stone".into(),
+                properties: Default::default(),
+            })
+            .unwrap();
+        game.common
+            .world
+            .set(pos[0], pos[1], pos[2], stone)
+            .unwrap();
+        stone
+    }
+
+    #[test]
+    fn protection_demo_join_listener_greets_the_live_guest() {
+        with_guests(|game| {
+            let state = register_protection(game);
+            game.plugin_boot().unwrap();
+            let rx = push_guest(game, 21, "joiner");
+
+            game.lan_guest_joined(21, &[], [3.0, 64.0, 5.0], None);
+
+            assert_eq!(state.joins(), [PlayerId::new(21)]);
+            assert!(
+                rx.try_iter().count() >= 1,
+                "the guest received the join message"
+            );
+        });
+    }
+
+    #[test]
+    fn protection_demo_toggles_for_permitted_players_and_denies_others() {
+        with_guests(|game| {
+            let state = register_protection(game);
+            allow_protect_command(game, &[12]);
+            game.plugin_boot().unwrap();
+            let op = PlayerId::new(12);
+
+            assert!(
+                game.as_guest(12, |game| game.run_command("protect"))
+                    .unwrap()
+            );
+            assert!(state.is_protected(op));
+            assert!(
+                matches!(
+                    game.plugin_host().feedback().events().last(),
+                    Some(FeedbackEvent::ActionBar { player, text })
+                        if *player == op && text.to_plain_text() == "Protection enabled"
+                ),
+                "the toggle reached the action bar"
+            );
+
+            assert!(
+                !game
+                    .as_guest(12, |game| game.run_command("protect maybe"))
+                    .unwrap()
+            );
+            assert!(state.is_protected(op), "a bad argument does not toggle");
+
+            assert!(
+                game.as_guest(12, |game| game.run_command("protect"))
+                    .unwrap()
+            );
+            assert!(!state.is_protected(op));
+
+            assert!(
+                !game
+                    .as_guest(13, |game| game.run_command("protect"))
+                    .unwrap()
+            );
+            assert!(!state.is_protected(PlayerId::new(13)));
+
+            let actor = CommandActor::player(PlayerRef::new(PlayerId::new(13), "guest13"), None);
+            let mut sink = VecMessageSink::new();
+            let error = game
+                .plugin_command(&actor, "protect", &mut sink)
+                .unwrap_err();
+            assert_eq!(
+                error,
+                SdkError::PermissionDenied {
+                    node: "protection.toggle".to_owned()
+                }
+            );
+            assert!(
+                sink.messages()
+                    .iter()
+                    .any(|message| message.contains("protection.toggle"))
+            );
+        });
+    }
+
+    #[test]
+    fn protection_demo_block_break_is_cancelled_only_while_protected() {
+        with_resident_guests(|game| {
+            let state = register_protection(game);
+            allow_protect_command(game, &[12]);
+            game.plugin_boot().unwrap();
+            set_creative(game, 12);
+            let stone = place_stone(game, [3, 64, 5]);
+
+            assert!(
+                game.as_guest(12, |game| game.run_command("protect"))
+                    .unwrap()
+            );
+            assert!(state.is_protected(PlayerId::new(12)));
+            let blocked = game
+                .as_guest(12, |game| game.player_break_block([3, 64, 5], None))
+                .unwrap()
+                .unwrap();
+            assert!(!blocked, "a protected player cannot break blocks");
+            assert_eq!(game.common.world.block(3, 64, 5), stone);
+
+            assert!(
+                game.as_guest(12, |game| game.run_command("protect"))
+                    .unwrap()
+            );
+            assert!(!state.is_protected(PlayerId::new(12)));
+            let broke = game
+                .as_guest(12, |game| game.player_break_block([3, 64, 5], None))
+                .unwrap()
+                .unwrap();
+            assert!(broke, "an unprotected player breaks the same block");
+            assert_ne!(game.common.world.block(3, 64, 5), stone);
+        });
+    }
+
+    #[test]
+    fn protection_demo_periodic_task_ticks_on_the_server_clock() {
+        with_guests(|game| {
+            let state = register_protection(game);
+            game.plugin_boot().unwrap();
+            assert_eq!(state.periodic_ticks(), 0);
+
+            for _ in 0..(PERIOD_TICKS - 1) {
+                game.tick_server(false).unwrap();
+            }
+            assert_eq!(state.periodic_ticks(), 0);
+            assert_eq!(state.boot_probes(), 1, "the handle submission ran once");
+
+            game.tick_server(false).unwrap();
+            assert_eq!(state.periodic_ticks(), 1);
+
+            for _ in 0..PERIOD_TICKS {
+                game.tick_server(false).unwrap();
+            }
+            assert_eq!(state.periodic_ticks(), 2);
+        });
+    }
+
+    #[test]
+    fn protection_demo_shutdown_unregisters_the_command_and_stops_tasks() {
+        with_guests(|game| {
+            let state = register_protection(game);
+            game.plugin_boot().unwrap();
+            state.set_protected(PlayerId::new(12), true);
+            let task = state.task_id().expect("the repeating task was scheduled");
+            assert_eq!(game.plugin_host().commands().command_count(), 1);
+
+            game.plugin_shutdown().unwrap();
+
+            assert_eq!(state.disables(), 1);
+            assert_eq!(game.plugin_host().commands().command_count(), 0);
+            assert!(game.plugin_host().folia().task_state(task).is_none());
+
+            let before = state.periodic_ticks();
+            for _ in 0..PERIOD_TICKS {
+                game.plugin_host_mut().tick_folia();
+            }
+            assert_eq!(state.periodic_ticks(), before);
+            assert_eq!(game.run_plugin_command("protect"), None);
+
+            let mut event = BlockBreakEvent {
+                pos: BlockPos::new(3, 64, 5),
+                world: WorldId::new("minecraft:overworld").unwrap(),
+                block: BlockState::new(MaterialId::minecraft("stone").unwrap()),
+                player: PlayerId::new(12),
+                drop_items: true,
+                exp_to_drop: 0,
+                cancelled: false,
+            };
+            game.plugin_block_break(&mut event).unwrap();
+            assert!(!event.cancelled, "the listener was unsubscribed");
+        });
+    }
+
+    #[test]
+    fn protection_demo_runs_through_the_server_lifecycle() {
+        with_resident_guests(|game| {
+            let state = register_protection(game);
+            allow_protect_command(game, &[12]);
+            let stone = place_stone(game, [3, 64, 5]);
+            let mut command_ran = false;
+            let mut protected = false;
+            let mut broke_while_protected = None;
+            let mut block_after = stone;
+
+            game.run_server_lifecycle(false, |game| {
+                assert!(game.plugin_host().is_booted());
+                game.lan_guest_joined(12, &[], [3.0, 64.0, 5.0], None);
+                set_creative(game, 12);
+                game.tick_server(false)?;
+                command_ran = game
+                    .as_guest(12, |game| game.run_command("protect"))
+                    .unwrap_or(false);
+                protected = state.is_protected(PlayerId::new(12));
+                broke_while_protected = game
+                    .as_guest(12, |game| game.player_break_block([3, 64, 5], None))
+                    .and_then(Result::ok);
+                block_after = game.common.world.block(3, 64, 5);
+                Ok(ServerRunOutcome::Orderly)
+            })
+            .unwrap();
+
+            assert!(command_ran);
+            assert!(protected);
+            assert_eq!(broke_while_protected, Some(false));
+            assert_eq!(block_after, stone);
+            assert_eq!(state.enables(), 1);
+            assert_eq!(state.disables(), 1);
+            assert_eq!(game.plugin_host().commands().command_count(), 0);
+            assert_eq!(state.periodic_ticks(), 0);
         });
     }
 }

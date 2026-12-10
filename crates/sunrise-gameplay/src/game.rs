@@ -15,6 +15,9 @@ mod entity_tick_schedule_tests;
 mod lava_cauldron_contact_tests;
 #[path = "game/plugin_host.rs"]
 pub mod plugin_host;
+#[cfg(test)]
+#[path = "game/plugin/protection_demo.rs"]
+mod protection_demo;
 #[path = "game/state_seam.rs"]
 mod state_seam;
 #[allow(unused_imports)]
