@@ -29,6 +29,7 @@ members = [
     "crates/sunrise-entity-data",
     "crates/sunrise-client",
     "crates/sunrise-parity-fixtures",
+    "crates/sunrise-pentest",
     "crates/sunrise-internals",
     "crates/sunrise-client-lib",
     "crates/sunrise-gameplay-common",

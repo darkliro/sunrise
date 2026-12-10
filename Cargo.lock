@@ -5539,6 +5539,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-pentest"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sunrise-core",
+ "sunrise-gameplay",
+ "sunrise-mod-api",
+ "sunrise-plugin-sdk",
+ "sunrise-protocol",
+ "sunrise-sim",
+ "tempfile",
+]
+
+[[package]]
 name = "sunrise-perf"
 version = "0.1.0"
 dependencies = [
