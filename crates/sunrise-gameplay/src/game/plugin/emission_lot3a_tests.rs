@@ -298,6 +298,20 @@ impl Plugin for Recorder {
             },
         );
 
+        let c = Arc::clone(&self.control);
+        ctx.subscribe::<sunrise_plugin_sdk::events::world::PortalCreateEvent>(
+            EventPriority::Normal,
+            move |event, _server| {
+                c.push(format!(
+                    "portal:{}:{}:{:?}",
+                    event.world,
+                    event.blocks.len(),
+                    event.reason
+                ));
+                maybe_cancel(event, &c, "portal");
+            },
+        );
+
         Ok(())
     }
 }
@@ -891,6 +905,35 @@ fn engine_campfire_start_cancellation_keeps_the_slot_empty() {
         assert_eq!(
             some_line(&control.lines(), "campfire:"),
             "campfire:3:64:5:minecraft:beef:Some(12)"
+        );
+    });
+}
+
+/// A portal creation is announced before the frame is written; a veto builds nothing. The
+/// engine finds the target column inside the world's placement search, so the pre-event has no
+/// block list yet.
+#[test]
+fn engine_portal_create_cancellation_builds_nothing() {
+    use crate::game::nether_portal::Plan;
+    use sunrise_core::{geometry::Vec3, position::BlockPos};
+    with_resident_guests(|game| {
+        let control = record(game);
+        cancel(&control, "portal");
+        let plan = Plan {
+            dim: sunrise_gameplay_common::game::Dim::Nether,
+            approximate: BlockPos::new(3, 64, 5),
+            entry_x_axis: true,
+            offset: Vec3::ZERO,
+            width: 0.6,
+            height: 1.8,
+            end: false,
+            from_end: false,
+        };
+        assert!(game.create_exit_portal(&plan).is_none());
+        assert!(
+            some_line(&control.lines(), "portal:").contains("NetherPair"),
+            "{:?}",
+            control.lines()
         );
     });
 }

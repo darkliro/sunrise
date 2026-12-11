@@ -674,6 +674,22 @@ impl crate::game::ServerGame<'_> {
     /// `PortalForcer.createPortal` for `plan` in the loaded dimension, then the
     /// `portal_create` hook, which hears a portal whose blocks are in the world.
     pub(in crate::game) fn create_exit_portal(&mut self, plan: &Plan) -> Option<FoundRectangle> {
+        // Announced before the world writes; a veto builds nothing, and placement finds the column.
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::world::PortalCreateEvent>()
+        {
+            let mut event = sunrise_plugin_sdk::events::world::PortalCreateEvent::new(
+                self.plugin_world_id(),
+                Vec::new(),
+                sunrise_plugin_sdk::events::world::PortalCreateReason::NetherPair,
+                None,
+            );
+            self.plugin_dispatch(&mut event);
+            if sunrise_plugin_sdk::event::Cancellable::is_cancelled(&event) {
+                return None;
+            }
+        }
         let to_nether = plan.dim == Dim::Nether;
         let border = self.border_bounds();
         let logical = if to_nether { 128 } else { 384 };
