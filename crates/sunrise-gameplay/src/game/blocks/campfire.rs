@@ -26,10 +26,7 @@ impl ServerGame<'_> {
     /// whether or not there was room. A client of a server leaves the placing
     /// to the server. Whether the food went in; None when this isn't a
     /// campfire use, so the item's own use runs.
-    pub(in crate::game::server_side) fn use_on_campfire(
-        &mut self,
-        pos: [i32; 3],
-    ) -> Result<Option<bool>> {
+    pub(in crate::game) fn use_on_campfire(&mut self, pos: [i32; 3]) -> Result<Option<bool>> {
         // `ServerPlayerGameMode.useItemOn`'s `suppressUsingBlock`: sneaking
         // with a stack in either hand never reaches the block's `useItemOn`,
         // so the food stays in the hand and the item's own use (eating)
@@ -56,6 +53,31 @@ impl ServerGame<'_> {
             return Ok(Some(true));
         }
         let key = (pos[0], pos[1], pos[2]);
+        // The start is announced before the food goes in; a veto keeps the slot empty.
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::block::CampfireStartEvent>()
+            && let Ok(material) = sunrise_plugin_sdk::item::MaterialId::parse(&held.item)
+            && let Ok(source) = sunrise_plugin_sdk::item::ItemStack::new(
+                material,
+                u8::try_from(held.count.min(99)).unwrap_or(1),
+            )
+        {
+            let mut event = sunrise_plugin_sdk::events::block::CampfireStartEvent {
+                pos: sunrise_plugin_sdk::spatial::BlockPos::new(pos[0], pos[1], pos[2]),
+                world: self.plugin_world_id(),
+                source,
+                player: self
+                    .server
+                    .lan_acting_uuid
+                    .map(sunrise_plugin_sdk::identity::PlayerId::new),
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                return Ok(Some(false));
+            }
+        }
         let placed = match self.common.world.block_entities.get_mut(&key) {
             Some(BlockEntity::Campfire(c)) => {
                 let mut one = held.clone();

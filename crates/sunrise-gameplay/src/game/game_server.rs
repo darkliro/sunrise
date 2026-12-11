@@ -1968,7 +1968,7 @@ impl crate::game::ServerGame<'_> {
         Ok(true)
     }
     /// Block tool use: distinguish success, failure and fall-through for hand feedback.
-    pub(in crate::game::server_side) fn use_tool(
+    pub(in crate::game) fn use_tool(
         &mut self,
         stack: &ItemStack,
         allow_block_actions: bool,
@@ -1995,6 +1995,9 @@ impl crate::game::ServerGame<'_> {
             };
             // `BucketItem.use`: `level.mayInteract` and `mayUseItemAt`.
             if self.bucket_use_refused(hit.pos) {
+                return Ok(UseResult::Fail);
+            }
+            if self.bucket_fill_event(stack, &hit) {
                 return Ok(UseResult::Fail);
             }
             let mut canceled = false;
@@ -2058,7 +2061,8 @@ impl crate::game::ServerGame<'_> {
             // it to the block beside, so a mod hears that block too (powder
             // snow places like a block and never goes there).
             let beside_too = content != BucketContent::Powder && hit.beside() != target;
-            if self.bucket_empty_cancelled(stack, target)
+            if self.bucket_empty_event(stack, target, &hit)
+                || self.bucket_empty_cancelled(stack, target)
                 || beside_too && self.bucket_empty_cancelled(stack, hit.beside())
             {
                 return Ok(UseResult::Fail);

@@ -238,6 +238,66 @@ impl Plugin for Recorder {
             maybe_cancel(event, &c, "hang_break");
         });
 
+        let c = Arc::clone(&self.control);
+        ctx.subscribe::<sunrise_plugin_sdk::events::block::BlockDispenseEvent>(
+            EventPriority::Normal,
+            move |event, _server| {
+                c.push(format!(
+                    "dispense:{}:{}:{}:{}",
+                    event.pos.x, event.pos.y, event.pos.z, event.item.material
+                ));
+                maybe_cancel(event, &c, "dispense");
+            },
+        );
+
+        let c = Arc::clone(&self.control);
+        ctx.subscribe::<sunrise_plugin_sdk::events::block::CampfireStartEvent>(
+            EventPriority::Normal,
+            move |event, _server| {
+                c.push(format!(
+                    "campfire:{}:{}:{}:{}:{:?}",
+                    event.pos.x,
+                    event.pos.y,
+                    event.pos.z,
+                    event.source.material,
+                    event.player.map(|p| p.as_u128())
+                ));
+                maybe_cancel(event, &c, "campfire");
+            },
+        );
+
+        let c = Arc::clone(&self.control);
+        ctx.subscribe::<sunrise_plugin_sdk::events::player::PlayerBucketEmptyEvent>(
+            EventPriority::Normal,
+            move |event, _server| {
+                c.push(format!(
+                    "bucket_empty:{}:{}:{}:{}:{}",
+                    event.player.as_u128(),
+                    event.block.x,
+                    event.block.y,
+                    event.block.z,
+                    event.bucket.material
+                ));
+                maybe_cancel(event, &c, "bucket_empty");
+            },
+        );
+
+        let c = Arc::clone(&self.control);
+        ctx.subscribe::<sunrise_plugin_sdk::events::player::PlayerBucketFillEvent>(
+            EventPriority::Normal,
+            move |event, _server| {
+                c.push(format!(
+                    "bucket_fill:{}:{}:{}:{}:{}",
+                    event.player.as_u128(),
+                    event.block.x,
+                    event.block.y,
+                    event.block.z,
+                    event.bucket.material
+                ));
+                maybe_cancel(event, &c, "bucket_fill");
+            },
+        );
+
         Ok(())
     }
 }
@@ -674,6 +734,163 @@ fn engine_hanging_break_cancellation_keeps_the_frame() {
             game.common.entities.item_frames.len(),
             1,
             "the veto keeps the frame"
+        );
+    });
+}
+
+/// A dispenser's item is announced before its behaviour runs; a veto leaves it in the slot.
+#[test]
+fn engine_dispense_cancellation_keeps_the_item() {
+    use std::ops::ControlFlow;
+    use sunrise_core::geometry::Direction;
+    with_guests(|game| {
+        let control = record(game);
+        cancel(&control, "dispense");
+        let stack = sunrise_items::items::ItemStack::new("minecraft:arrow", 1);
+        let result = game
+            .dispense_item((3, 64, 5), Direction::Down, stack.clone())
+            .unwrap();
+        let ControlFlow::Continue(Some(left)) = result else {
+            panic!("a cancelled dispense returns the slot's stack")
+        };
+        assert_eq!(left.count, 1);
+        assert!(game.common.entities.projectiles.is_empty());
+        assert_eq!(
+            some_line(&control.lines(), "dispense:"),
+            "dispense:3:64:5:minecraft:arrow"
+        );
+    });
+}
+
+/// A full bucket's pour is announced before the fluid is written; a veto keeps both the
+/// water source out of the world and the full bucket in the hand.
+#[test]
+fn engine_bucket_empty_cancellation_keeps_the_bucket() {
+    use sunrise_gameplay_common::hit::Hit;
+    with_resident_guests(|game| {
+        let control = record(game);
+        cancel(&control, "bucket_empty");
+        let stone = game
+            .common
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        game.common.world.set(3, 63, 5, stone).unwrap();
+        let air = game
+            .common
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:air")
+            .unwrap();
+        let stack = sunrise_items::items::ItemStack::new("minecraft:water_bucket", 1);
+        game.as_guest(12, |g| {
+            g.common.creative = false;
+            *g.common.held_mut() = Some(stack.clone());
+            g.server.forced_hit = Some(Hit {
+                pos: [3, 63, 5],
+                face: [0, 1, 0],
+                point: [3.5, 64.0, 5.5],
+                inside: false,
+            });
+            g.use_tool(&stack, true).unwrap();
+            g.server.forced_hit = None;
+            assert_eq!(g.world.block(3, 64, 5), air, "nothing was poured");
+            assert_eq!(
+                g.common.held().map(|s| &*s.item),
+                Some("minecraft:water_bucket"),
+                "the veto keeps the full bucket"
+            );
+        });
+        assert_eq!(
+            some_line(&control.lines(), "bucket_empty:"),
+            "bucket_empty:12:3:64:5:minecraft:water_bucket"
+        );
+    });
+}
+
+/// An empty bucket's fill is announced before the fluid is taken; a veto keeps the source
+/// and the empty bucket.
+#[test]
+fn engine_bucket_fill_cancellation_keeps_the_source() {
+    use sunrise_gameplay_common::hit::Hit;
+    with_resident_guests(|game| {
+        let control = record(game);
+        cancel(&control, "bucket_fill");
+        let water = game
+            .common
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:water")
+            .unwrap();
+        game.common.world.set(3, 64, 5, water).unwrap();
+        let stack = sunrise_items::items::ItemStack::new("minecraft:bucket", 1);
+        game.as_guest(12, |g| {
+            g.common.creative = false;
+            *g.common.held_mut() = Some(stack.clone());
+            g.server.forced_hit = Some(Hit {
+                pos: [3, 64, 5],
+                face: [0, 1, 0],
+                point: [3.5, 65.0, 5.5],
+                inside: false,
+            });
+            g.use_tool(&stack, true).unwrap();
+            g.server.forced_hit = None;
+            assert_eq!(g.world.block(3, 64, 5), water, "the source stays");
+            assert_eq!(
+                g.common.held().map(|s| &*s.item),
+                Some("minecraft:bucket"),
+                "the veto keeps the empty bucket"
+            );
+        });
+        assert_eq!(
+            some_line(&control.lines(), "bucket_fill:"),
+            "bucket_fill:12:3:64:5:minecraft:bucket"
+        );
+    });
+}
+
+/// Placing food on a campfire is announced before the slot fills; a veto keeps it empty.
+#[test]
+fn engine_campfire_start_cancellation_keeps_the_slot_empty() {
+    use sunrise_level::containers::{BlockEntity, Campfire};
+    with_resident_guests(|game| {
+        let control = record(game);
+        cancel(&control, "campfire");
+        let state = game
+            .common
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:campfire")
+            .unwrap();
+        game.common.world.set(3, 64, 5, state).unwrap();
+        game.common.world.block_entities.insert(
+            (3, 64, 5),
+            BlockEntity::Campfire(Box::new(Campfire {
+                items: std::array::from_fn(|_| None),
+                progress: [0; 4],
+                total: [0; 4],
+            })),
+        );
+        let stack = sunrise_items::items::ItemStack::new("minecraft:beef", 1);
+        game.as_guest(12, |g| {
+            *g.common.held_mut() = Some(stack.clone());
+            assert_eq!(g.use_on_campfire([3, 64, 5]).unwrap(), Some(false));
+        });
+        let Some(BlockEntity::Campfire(c)) = game.world.block_entities.get(&(3, 64, 5)) else {
+            panic!("the campfire is still there")
+        };
+        assert!(
+            c.items.iter().all(Option::is_none),
+            "the veto leaves every slot empty"
+        );
+        assert_eq!(
+            some_line(&control.lines(), "campfire:"),
+            "campfire:3:64:5:minecraft:beef:Some(12)"
         );
     });
 }

@@ -493,6 +493,29 @@ impl crate::game::ServerGame<'_> {
         facing: Direction,
         stack: ItemStack,
     ) -> Result<ControlFlow<(), Option<ItemStack>>> {
+        // The dispense is announced before the behaviour runs; a veto leaves the
+        // stack in the dispenser untouched.
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::block::BlockDispenseEvent>()
+            && let Ok(material) = sunrise_plugin_sdk::item::MaterialId::parse(&stack.item)
+            && let Ok(item) = sunrise_plugin_sdk::item::ItemStack::new(
+                material,
+                u8::try_from(stack.count.min(99)).unwrap_or(1),
+            )
+        {
+            let mut event = sunrise_plugin_sdk::events::block::BlockDispenseEvent {
+                pos: sunrise_plugin_sdk::spatial::BlockPos::new(pos.0, pos.1, pos.2),
+                world: self.plugin_world_id(),
+                item,
+                velocity: sunrise_plugin_sdk::spatial::Vec3::new(0.0, 0.0, 0.0),
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                return Ok(ControlFlow::Continue(Some(stack)));
+            }
+        }
         let outer = self.server.dispense_source.replace(DispenseSource {
             dim: self.common.dim,
             pos,
