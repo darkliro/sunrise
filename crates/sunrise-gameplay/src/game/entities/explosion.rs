@@ -2068,6 +2068,38 @@ impl crate::game::ServerGame<'_> {
         let outer_ids = std::mem::take(&mut self.server.combat.0.blast_hit_ids);
         let outer_turn = self.server.combat.0.blast_turn.take();
         self.explosion_detonate(center, radius, &mut targets);
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::block::BlockExplodeEvent>()
+        {
+            let block = [
+                center[0].floor() as i32,
+                center[1].floor() as i32,
+                center[2].floor() as i32,
+            ];
+            let state = self.common.world.block(block[0], block[1], block[2]);
+            let mut event = sunrise_plugin_sdk::events::block::BlockExplodeEvent {
+                pos: sunrise_plugin_sdk::spatial::BlockPos::new(block[0], block[1], block[2]),
+                world: self.plugin_world_id(),
+                block: self.plugin_block_state(state),
+                affected_blocks: targets
+                    .iter()
+                    .map(|pos| sunrise_plugin_sdk::spatial::BlockPos::new(pos[0], pos[1], pos[2]))
+                    .collect(),
+                yield_ratio: 1.0,
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                targets.clear();
+            } else {
+                targets = event
+                    .affected_blocks
+                    .iter()
+                    .map(|pos| [pos.x, pos.y, pos.z])
+                    .collect();
+            }
+        }
         let pushed = self.explosion_hurt_entities(
             center,
             radius,

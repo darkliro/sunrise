@@ -17,7 +17,9 @@ use sunrise_plugin_sdk::entity::EquipmentSlot;
 use sunrise_plugin_sdk::error::SdkError;
 use sunrise_plugin_sdk::event::{Cancellable, EventBus, dispatch_event};
 use sunrise_plugin_sdk::events::block::BlockBreakEvent;
-use sunrise_plugin_sdk::events::player::{EventResult, InteractAction, PlayerInteractEvent, PlayerJoinEvent};
+use sunrise_plugin_sdk::events::player::{
+    EventResult, InteractAction, PlayerInteractEvent, PlayerJoinEvent,
+};
 use sunrise_plugin_sdk::feedback::{FeedbackSink, RecordingFeedbackSink};
 use sunrise_plugin_sdk::folia::{
     AsyncScheduler, EntityScheduler, FoliaHost, FoliaOwner, FoliaSchedulerHandle, FoliaTaskHandle,
@@ -38,10 +40,11 @@ use sunrise_plugin_sdk::recipe::RecipeRegistry;
 use sunrise_plugin_sdk::scoreboard::Scoreboard;
 use sunrise_plugin_sdk::server::{CommandHost, DynScheduler, PluginHost, ServerContext};
 use sunrise_plugin_sdk::spatial::{BlockPos, Location};
-use sunrise_plugin_sdk::world::World;
+use sunrise_plugin_sdk::world::{BlockState, World};
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::first_person_sim::Hand;
 use sunrise_sim::lan::data::component_nbt;
+use sunrise_world::registry::BlockStateId;
 
 use crate::game::ServerGame;
 
@@ -578,6 +581,32 @@ impl ServerContext for SunriseLiveServer<'_, '_> {
         }
     }
 
+    fn send_plugin_message(
+        &mut self,
+        player: PlayerId,
+        channel: &str,
+        data: &[u8],
+    ) -> SdkResult<()> {
+        let Some(guest) = self.game.server.lan.as_ref().and_then(|host| {
+            host.hub
+                .guests
+                .iter()
+                .find(|guest| guest.uuid == player.as_u128() && guest.participates_online())
+        }) else {
+            return Err(SdkError::PluginError(format!(
+                "player {} is not online",
+                player.as_u128()
+            )));
+        };
+        guest.send(&C::CustomPayload(
+            sunrise_protocol::packets::configuration::CustomPayload {
+                channel: channel.to_owned(),
+                data: data.to_vec(),
+            },
+        ));
+        Ok(())
+    }
+
     fn feedback_mut(&mut self) -> &mut dyn FeedbackSink {
         self.host.feedback_mut()
     }
@@ -996,6 +1025,12 @@ impl SunrisePluginHost {
         self.with_live_server(game, |live| live.dispatch_event(event))
     }
 
+    /// Whether any enabled plugin listens for `E`. Hot engine paths must call this before
+    /// building an event, so a server with no interested plugin pays one map lookup.
+    pub fn event_listeners<E: 'static>(&self) -> bool {
+        self.booted && self.host.runtime().event_bus().listener_count_for::<E>() > 0
+    }
+
     pub fn dispatch_command(
         &mut self,
         game: &mut ServerGame<'_>,
@@ -1183,6 +1218,30 @@ impl<'g> ServerGame<'g> {
         )
     }
 
+    /// Dispatches an engine event only when a plugin subscribed to it. Returns true when the
+    /// event reached the plugin bus; false when nobody listens or the dispatch panicked.
+    pub fn plugin_dispatch<E: 'static>(&mut self, event: &mut E) -> bool {
+        if !self.plugin_host.event_listeners::<E>() {
+            return false;
+        }
+        self.with_plugin_host(
+            || false,
+            "event",
+            |host, game| host.with_live_server(game, |live| live.dispatch_event(event).is_ok()),
+        )
+    }
+
+    /// The SDK view of an engine block state, for plugin event payloads.
+    pub fn plugin_block_state(&self, state: BlockStateId) -> BlockState {
+        let name = &self.common.res.facts().get(state).name;
+        BlockState::new(MaterialId::parse(name).unwrap_or(MaterialId::STONE))
+    }
+
+    /// The SDK view of the current dimension.
+    pub fn plugin_world_id(&self) -> WorldId {
+        WorldId::new(self.common.dim.id()).expect("a dimension id is a world key")
+    }
+
     pub fn plugin_block_break(&mut self, event: &mut BlockBreakEvent) -> SdkResult<()> {
         let dispatched = self.with_plugin_host(
             || {
@@ -1248,7 +1307,11 @@ impl<'g> ServerGame<'g> {
             use_item_in_hand: EventResult::Default,
         };
         let dispatched = self.with_plugin_host(
-            || Err(SdkError::PluginError("the player interact listener panicked".to_owned())),
+            || {
+                Err(SdkError::PluginError(
+                    "the player interact listener panicked".to_owned(),
+                ))
+            },
             "player interact",
             |host, game| host.plugin_player_interact(game, &mut event),
         );
@@ -2826,5 +2889,387 @@ mod tests {
             serde_json::from_str(&to_mc_json(&component)).expect("to_mc_json emits valid JSON");
         assert_eq!(wire.get("text"), Some(&serde_json::Value::from("hello")));
         assert_eq!(content, component_nbt(&wire));
+    }
+
+    struct PlaceRecorder {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<(i32, i32, i32, u128, String, String)>>>,
+    }
+
+    impl Plugin for PlaceRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<sunrise_plugin_sdk::events::block::BlockPlaceEvent>(
+                EventPriority::Monitor,
+                move |event, _server| {
+                    seen.lock().unwrap().push((
+                        event.pos.x,
+                        event.pos.y,
+                        event.pos.z,
+                        event.player.as_u128(),
+                        event.block.material.to_string(),
+                        event.replaced_state.material.to_string(),
+                    ));
+                },
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn engine_block_place_fires_a_plugin_listener_with_the_replaced_state() {
+        with_guests(|game| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(PlaceRecorder {
+                    meta: PluginMeta::new("place-watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            let stack = sunrise_items::items::ItemStack::new("minecraft:stone", 1);
+            let ctx = sunrise_world::level::PlaceContext {
+                clicked_pos: sunrise_core::position::BlockPos::new(3, 63, 5),
+                face: sunrise_core::geometry::Direction::Up,
+                hit: sunrise_core::geometry::Vec3::new(3.5, 64.0, 5.5),
+                inside: false,
+                source: sunrise_world::level::PlacementSource::Player {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    sneaking: false,
+                    rotation: None,
+                },
+                item: "minecraft:stone".to_owned(),
+                can_use_game_master_blocks: false,
+            };
+            let placed = game
+                .as_guest(12, |game| game.place_item_block(&ctx, true, &stack))
+                .unwrap();
+            assert!(placed.unwrap().is_some(), "the stone was placed");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![(
+                    3,
+                    64,
+                    5,
+                    12,
+                    "minecraft:stone".to_owned(),
+                    "minecraft:air".to_owned()
+                )]
+            );
+        });
+    }
+
+    struct ExplodeRecorder {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<(i32, i32, i32, usize)>>>,
+    }
+
+    impl Plugin for ExplodeRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<sunrise_plugin_sdk::events::block::BlockExplodeEvent>(
+                EventPriority::Monitor,
+                move |event, _server| {
+                    seen.lock().unwrap().push((
+                        event.pos.x,
+                        event.pos.y,
+                        event.pos.z,
+                        event.affected_blocks.len(),
+                    ));
+                },
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn engine_explosion_fires_a_block_explode_listener_with_the_affected_blocks() {
+        with_guests(|game| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(ExplodeRecorder {
+                    meta: PluginMeta::new("explode-watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            place_stone(game, [3, 64, 5]);
+            game.server_explode(
+                [3.5, 64.5, 5.5],
+                2.0,
+                crate::game::explosion::BlockInteraction::Destroy,
+                false,
+            )
+            .unwrap();
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "one blast, one event");
+            assert_eq!((seen[0].0, seen[0].1, seen[0].2), (3, 64, 5));
+            assert!(seen[0].3 > 0, "the blast lists the blocks it breaks");
+        });
+    }
+
+    struct CommandRecorder {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<(u128, String)>>>,
+    }
+
+    impl Plugin for CommandRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<sunrise_plugin_sdk::events::player::PlayerCommandPreprocessEvent>(
+                EventPriority::Monitor,
+                move |event, _server| {
+                    seen.lock()
+                        .unwrap()
+                        .push((event.player.as_u128(), event.message.clone()));
+                },
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn engine_command_fires_a_preprocess_listener() {
+        with_guests(|game| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(CommandRecorder {
+                    meta: PluginMeta::new("command-watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            game.guest_command(12, "list", None);
+            assert_eq!(*seen.lock().unwrap(), vec![(12, "list".to_owned())]);
+        });
+    }
+
+    struct DropRecorder {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<(u128, String, u8)>>>,
+    }
+
+    impl Plugin for DropRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<sunrise_plugin_sdk::events::player::PlayerDropItemEvent>(
+                EventPriority::Monitor,
+                move |event, _server| {
+                    seen.lock().unwrap().push((
+                        event.player.as_u128(),
+                        event.item.material.to_string(),
+                        event.item.amount,
+                    ));
+                },
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn engine_drop_fires_a_player_drop_item_listener() {
+        with_guests(|game| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(DropRecorder {
+                    meta: PluginMeta::new("drop-watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update_connection(12, |guest| {
+                    guest.inventory[0] =
+                        Some(sunrise_items::items::ItemStack::new("minecraft:dirt", 2));
+                    guest.selected = 0;
+                })
+                .unwrap();
+            let gi = game.guest_index(12).unwrap();
+            game.guest_drop_held(gi, 12, false);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![(12, "minecraft:dirt".to_owned(), 1)]
+            );
+        });
+    }
+
+    struct ItemBreakRecorder {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<(u128, String)>>>,
+    }
+
+    impl Plugin for ItemBreakRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<sunrise_plugin_sdk::events::player::PlayerItemBreakEvent>(
+                EventPriority::Monitor,
+                move |event, _server| {
+                    seen.lock()
+                        .unwrap()
+                        .push((event.player.as_u128(), event.item.material.to_string()));
+                },
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn engine_item_break_fires_a_player_item_break_listener() {
+        with_guests(|game| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(ItemBreakRecorder {
+                    meta: PluginMeta::new("break-watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            let tool = sunrise_items::items::ItemStack::new("minecraft:diamond_pickaxe", 1);
+            let (_left, broken) = game
+                .as_guest(12, |game| game.damage_stack(&tool, 10_000, true))
+                .unwrap();
+            assert!(broken.is_some(), "the pickaxe broke");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![(12, "minecraft:diamond_pickaxe".to_owned())]
+            );
+        });
+    }
+
+    struct SignRecorder {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Plugin for SignRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<sunrise_plugin_sdk::events::block::SignChangeEvent>(
+                EventPriority::Monitor,
+                move |event, _server| {
+                    seen.lock().unwrap().push(
+                        event
+                            .lines
+                            .iter()
+                            .map(|line| line.to_plain_text())
+                            .collect::<Vec<_>>()
+                            .join("|"),
+                    );
+                },
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn engine_sign_update_fires_a_sign_change_listener() {
+        with_guests(|game| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(SignRecorder {
+                    meta: PluginMeta::new("sign-watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            game.common.world.block_entities.insert(
+                (3, 64, 5),
+                BlockEntity::Sign(sunrise_level::signs_data::SignData {
+                    allowed_editor: Some(12),
+                    ..Default::default()
+                }),
+            );
+            game.lan_sign_update(
+                12,
+                sunrise_protocol::packets::play::SignUpdate {
+                    pos: [3, 64, 5],
+                    lines: [
+                        "a".to_owned(),
+                        "b".to_owned(),
+                        "c".to_owned(),
+                        "d".to_owned(),
+                    ],
+                    front: true,
+                },
+            );
+            assert_eq!(*seen.lock().unwrap(), vec!["a|b|c|d".to_owned()]);
+        });
+    }
+
+    struct PluginMessagePlugin {
+        meta: PluginMeta,
+    }
+
+    impl Plugin for PluginMessagePlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            ctx.server()
+                .send_plugin_message(PlayerId::new(21), "coreprotect:test", &[1, 2, 3])
+        }
+    }
+
+    #[test]
+    fn send_plugin_message_reaches_the_live_guest() {
+        with_guests(|game| {
+            let rx = push_guest(game, 21, "channel-guest");
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(PluginMessagePlugin {
+                    meta: PluginMeta::new("channel-sender", "1.0.0"),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            let channel = b"coreprotect:test";
+            let found = rx.try_iter().any(|out| {
+                let bodies = match out {
+                    Out::Packet(body) => vec![body],
+                    Out::Packets(bodies) => bodies,
+                    Out::Disconnect(_) => Vec::new(),
+                };
+                bodies
+                    .iter()
+                    .any(|body| body.windows(channel.len()).any(|window| window == channel))
+            });
+            assert!(found, "the guest received the plugin-channel payload");
+        });
     }
 }

@@ -625,6 +625,34 @@ impl crate::game::ServerGame<'_> {
                 return Ok(None);
             }
         }
+        // A plugin hears the placement before it is written and may veto it. Only a
+        // player's own placement is announced; dispensers and mobs are not players.
+        if by_player
+            && self
+                .plugin_host
+                .event_listeners::<sunrise_plugin_sdk::events::block::BlockPlaceEvent>()
+        {
+            let replaced = self.world.block(preview.pos.x, preview.pos.y, preview.pos.z);
+            let mut event = sunrise_plugin_sdk::events::block::BlockPlaceEvent {
+                pos: sunrise_plugin_sdk::spatial::BlockPos::new(
+                    preview.pos.x,
+                    preview.pos.y,
+                    preview.pos.z,
+                ),
+                world: self.plugin_world_id(),
+                block: self.plugin_block_state(preview.state),
+                replaced_state: self.plugin_block_state(replaced),
+                player: sunrise_plugin_sdk::identity::PlayerId::new(
+                    sunrise_sim::lan::playerdata::ints_uuid(self.acting_player_uuid()),
+                ),
+                hand: sunrise_plugin_sdk::entity::EquipmentSlot::Hand,
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                return Ok(None);
+            }
+        }
         let Some(placed) = self
             .with_level(|b, level, ticks| b.apply_placement(level, ticks, decision, stack_state))
         else {

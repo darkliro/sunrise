@@ -78,6 +78,27 @@ impl crate::game::ServerGame<'_> {
         );
         for shot in picked {
             if let Some(arrow) = shot.arrow.as_ref() {
+                if self
+                    .plugin_host
+                    .event_listeners::<sunrise_plugin_sdk::events::player::PlayerPickupArrowEvent>()
+                    && let Ok(material) =
+                        sunrise_plugin_sdk::item::MaterialId::parse(&arrow.pickup_item.item)
+                    && let Ok(item) = sunrise_plugin_sdk::item::ItemStack::new(
+                        material,
+                        u8::try_from(arrow.pickup_item.count.min(99)).unwrap_or(1),
+                    )
+                {
+                    let mut event = sunrise_plugin_sdk::events::player::PlayerPickupArrowEvent {
+                        player: sunrise_plugin_sdk::identity::PlayerId::new(player),
+                        arrow: sunrise_plugin_sdk::entity::EntityId::new(u64::from(shot.core.id)),
+                        item,
+                        cancelled: false,
+                    };
+                    self.plugin_dispatch(&mut event);
+                    if event.cancelled {
+                        continue;
+                    }
+                }
                 self.native_player_pickup_arrow(
                     player,
                     &name,

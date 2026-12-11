@@ -367,11 +367,7 @@ impl crate::game::ServerGame<'_> {
     /// codes stripped, go on the sign the guest may write on unless it is
     /// waxed (`SignBlockEntity.updateSignText`); a guest gone out of reach
     /// may no longer write (`playerIsTooFarAwayToEdit`).
-    pub(in crate::game::server_side) fn lan_sign_update(
-        &mut self,
-        conn: u32,
-        mut p: play::SignUpdate,
-    ) {
+    pub(in crate::game) fn lan_sign_update(&mut self, conn: u32, mut p: play::SignUpdate) {
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
@@ -430,6 +426,32 @@ impl crate::game::ServerGame<'_> {
             .is_none()
         {
             return;
+        }
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::block::SignChangeEvent>()
+        {
+            let lines = std::array::from_fn(|i| {
+                sunrise_plugin_sdk::component::Component::text(
+                    p.lines.get(i).cloned().unwrap_or_default(),
+                )
+            });
+            let mut event = sunrise_plugin_sdk::events::block::SignChangeEvent {
+                pos: sunrise_plugin_sdk::spatial::BlockPos::new(key.0, key.1, key.2),
+                world: self.plugin_world_id(),
+                player: sunrise_plugin_sdk::identity::PlayerId::new(uuid),
+                lines,
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                self.common.world.block_entities.set_sign_editor(key, None);
+                self.mark_block_entity_updated(key);
+                return;
+            }
+            for (line, new) in p.lines.iter_mut().zip(event.lines) {
+                *line = new.to_plain_text();
+            }
         }
         // A hook may have broken the sign.
         let Some(BlockEntity::Sign(sign)) = self.common.world.block_entities.get_mut(&key) else {

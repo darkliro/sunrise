@@ -53,6 +53,25 @@ impl DurabilityWorld for World<'_, '_> {
     fn broken(&mut self, _: &mut DurabilityStack, copy: DurabilityStack) -> Result<(), Infallible> {
         let mut stack = self.original.clone();
         stack.damage = copy.damage.unwrap_or(0) as u32;
+        if self.wearer == Wearer::Player
+            && self
+                .game
+                .plugin_host
+                .event_listeners::<sunrise_plugin_sdk::events::player::PlayerItemBreakEvent>()
+            && let Ok(material) = sunrise_plugin_sdk::item::MaterialId::parse(&stack.item)
+            && let Ok(item) = sunrise_plugin_sdk::item::ItemStack::new(
+                material,
+                u8::try_from(stack.count.min(99)).unwrap_or(1),
+            )
+        {
+            let mut event = sunrise_plugin_sdk::events::player::PlayerItemBreakEvent {
+                player: sunrise_plugin_sdk::identity::PlayerId::new(
+                    sunrise_sim::lan::playerdata::ints_uuid(self.game.acting_player_uuid()),
+                ),
+                item,
+            };
+            self.game.plugin_dispatch(&mut event);
+        }
         self.broken = Some(stack);
         Ok(())
     }

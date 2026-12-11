@@ -1425,6 +1425,29 @@ impl crate::game::ServerGame<'_> {
                             }
                         }
                     }
+                    if self
+                        .plugin_host
+                        .event_listeners::<sunrise_plugin_sdk::events::player::AsyncChatEvent>()
+                    {
+                        let mut event = sunrise_plugin_sdk::events::player::AsyncChatEvent {
+                            player: sunrise_plugin_sdk::identity::PlayerId::new(sender),
+                            message: sunrise_plugin_sdk::component::Component::text(raw.clone()),
+                            original_message: sunrise_plugin_sdk::component::Component::text(
+                                raw.clone(),
+                            ),
+                            viewers: Vec::new(),
+                            renderer: None,
+                            cancelled: false,
+                        };
+                        self.plugin_dispatch(&mut event);
+                        if event.cancelled {
+                            continue;
+                        }
+                        let shown = event.message.to_plain_text();
+                        if shown != raw {
+                            text = Text::untrusted(shown);
+                        }
+                    }
                     // The mods' replies reach the sender alone, as a
                     // command's do, before the message (if any) goes out.
                     if !engine_replies.is_empty() {

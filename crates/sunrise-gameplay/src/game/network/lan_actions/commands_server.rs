@@ -10,6 +10,29 @@ impl crate::game::ServerGame<'_> {
         command: &str,
         signed: Option<Vec<(String, sunrise_sim::lan::hub::chat::ChatMessage)>>,
     ) {
+        let mut command = command.to_owned();
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::player::PlayerCommandPreprocessEvent>()
+            && let Some(uuid) = self
+                .server
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn))
+                .map(|guest| guest.uuid)
+        {
+            let mut event = sunrise_plugin_sdk::events::player::PlayerCommandPreprocessEvent {
+                player: sunrise_plugin_sdk::identity::PlayerId::new(uuid),
+                message: command.clone(),
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                return;
+            }
+            command = event.message;
+        }
+        let command = command.as_str();
         // The mods hear every command first, and may stop it.
         let mut canceled = false;
         let mut replies = Vec::new();

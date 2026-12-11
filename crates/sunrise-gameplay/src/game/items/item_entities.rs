@@ -1338,6 +1338,34 @@ impl crate::game::ServerGame<'_> {
     /// A guest's drop key. A drop the held item's Part refused sends the
     /// inventory back, undoing the removal the client predicted.
     pub fn guest_drop_held(&mut self, gi: usize, conn: u32, all: bool) {
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::player::PlayerDropItemEvent>()
+            && let Some(guest) = self
+                .server
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn))
+            && let Some(held) = guest.inventory.get(guest.selected).and_then(Option::as_ref)
+            && let Ok(material) = sunrise_plugin_sdk::item::MaterialId::parse(&held.item)
+            && let Ok(item) = sunrise_plugin_sdk::item::ItemStack::new(
+                material,
+                u8::try_from(if all { held.count } else { 1 }).unwrap_or(1),
+            )
+        {
+            let mut event = sunrise_plugin_sdk::events::player::PlayerDropItemEvent {
+                player: sunrise_plugin_sdk::identity::PlayerId::new(guest.uuid),
+                item,
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                if let Some(host) = self.server.lan.as_mut() {
+                    host.hub.send_inventory(gi);
+                }
+                return;
+            }
+        }
         let kept = self.as_guest(conn, |g| g.drop_held_item(all)) == Some(true);
         if let Some(host) = self.server.lan.as_mut() {
             if kept {
