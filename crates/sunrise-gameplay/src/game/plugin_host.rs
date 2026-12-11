@@ -3239,6 +3239,273 @@ mod tests {
         });
     }
 
+    struct ChatRecorder {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<(u128, String, String)>>>,
+    }
+
+    impl Plugin for ChatRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<sunrise_plugin_sdk::events::player::AsyncChatEvent>(
+                EventPriority::Normal,
+                move |event, _server| {
+                    seen.lock().unwrap().push((
+                        event.player.as_u128(),
+                        event.message.to_plain_text(),
+                        event.original_message.to_plain_text(),
+                    ));
+                    match event.message.to_plain_text().as_str() {
+                        "rewrite me" => event.message = Component::text("rewritten"),
+                        "cancel me" => event.cancelled = true,
+                        _ => {}
+                    }
+                },
+            );
+            Ok(())
+        }
+    }
+
+    fn player_chats(rx: &mpsc::Receiver<Out>) -> Vec<play::PlayerChat> {
+        let mut chats = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            let bodies = match out {
+                Out::Packet(body) => vec![body],
+                Out::Packets(bodies) => bodies,
+                Out::Disconnect(_) => Vec::new(),
+            };
+            for body in bodies {
+                let mut reader = sunrise_protocol::buf::Reader::new(&body);
+                let id = reader.varint().unwrap();
+                if let Ok(play::Clientbound::PlayerChat(chat)) =
+                    play::Clientbound::decode(id, reader.rest())
+                {
+                    chats.push(chat);
+                }
+            }
+        }
+        chats
+    }
+
+    /// `AsyncChatEvent` reaches the listener from the real `ChatSubmitted` path. The engine
+    /// applies a rewrite as plain text only (it rebuilds the line from `to_plain_text`), and a
+    /// cancellation stops the broadcast.
+    #[test]
+    fn engine_async_chat_fires_a_plugin_listener_and_rewrites_plain_text_only() {
+        use sunrise_sim::lan::hub::{HostEvent, chat::ChatMessage};
+        with_guests(|game| {
+            let rx = push_guest(game, 21, "chatter");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(ChatRecorder {
+                    meta: PluginMeta::new("chat-watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            let submit = |game: &mut ServerGame<'_>, content: &str| {
+                let message = ChatMessage {
+                    sender: 21,
+                    index: 0,
+                    signature: None,
+                    content: content.to_owned(),
+                    timestamp: 0,
+                    salt: 0,
+                    last_seen: Vec::new(),
+                    unsigned_content: None,
+                };
+                let bound = play::ChatTypeBound {
+                    chat_type: 0,
+                    name: component_nbt(&Text::literal("chatter").component()),
+                    target: None,
+                };
+                let event = HostEvent::ChatSubmitted {
+                    message: Box::new(message),
+                    bound: Box::new(bound),
+                    name: "chatter".into(),
+                };
+                let host = game.server.lan.take().unwrap();
+                game.server.lan = game.lan_process_events(host, [event], &[], [3.0, 64.0, 5.0]);
+            };
+
+            submit(game, "rewrite me");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![(21, "rewrite me".to_owned(), "rewrite me".to_owned())]
+            );
+            let chats = player_chats(&rx);
+            assert_eq!(chats.len(), 1, "the rewritten line is broadcast once");
+            assert_eq!(chats[0].content, "rewrite me");
+            assert_eq!(
+                chats[0]
+                    .unsigned_content
+                    .as_ref()
+                    .map(|tag| sunrise_game_data::component::name_text(tag).plain()),
+                Some("rewritten".to_owned()),
+                "the engine applies only the plain-text rewrite"
+            );
+
+            submit(game, "cancel me");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![
+                    (21, "rewrite me".to_owned(), "rewrite me".to_owned()),
+                    (21, "cancel me".to_owned(), "cancel me".to_owned()),
+                ]
+            );
+            assert!(
+                player_chats(&rx).is_empty(),
+                "a cancelled chat never reaches the broadcast"
+            );
+        });
+    }
+
+    struct PickupRecorder {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<(u128, u64, String, u8)>>>,
+    }
+
+    impl Plugin for PickupRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<sunrise_plugin_sdk::events::player::PlayerPickupArrowEvent>(
+                EventPriority::Normal,
+                move |event, _server| {
+                    seen.lock().unwrap().push((
+                        event.player.as_u128(),
+                        event.arrow.as_u64(),
+                        event.item.material.to_string(),
+                        event.item.amount,
+                    ));
+                    event.cancelled = true;
+                },
+            );
+            Ok(())
+        }
+    }
+
+    /// The real `guest_arrows` pickup path reaches the listener with the player and the arrow.
+    /// Cancelling does not return the arrow to the world: the take already removed it, and the
+    /// engine skips only the native hook and the client take animation.
+    #[test]
+    fn engine_arrow_pickup_fires_a_plugin_listener_and_cancellation_discards_the_arrow() {
+        use sunrise_core::geometry::Vec3;
+        use sunrise_sim::entities::arrows::Pickup;
+        use sunrise_sim::projectiles::{Projectile, ProjectileKind};
+        with_guests(|game| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(PickupRecorder {
+                    meta: PluginMeta::new("pickup-watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            let at = [3.0, 64.0, 5.0];
+            let mut shot = Projectile::new(
+                ProjectileKind::Arrow {
+                    base_damage: 2.0,
+                    critical: false,
+                    effect: None,
+                },
+                Vec3::new(at[0], at[1], at[2]),
+                None,
+            );
+            shot.core.id = 71;
+            let arrow = shot.arrow.as_mut().expect("an arrow projectile");
+            arrow.in_ground = true;
+            arrow.pickup = Pickup::Allowed;
+            game.common.entities.projectiles.push(shot);
+            let gi = game.guest_index(12).unwrap();
+            game.guest_arrows(gi);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![(12, 71, "minecraft:arrow".to_owned(), 1)]
+            );
+            assert!(
+                game.common.entities.projectiles.is_empty(),
+                "a cancelled pickup still discards the arrow"
+            );
+        });
+    }
+
+    struct DeathRecorder {
+        meta: PluginMeta,
+        seen: Arc<Mutex<Vec<(u64, String, Vec<(String, u8)>, u32)>>>,
+    }
+
+    impl Plugin for DeathRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            ctx.subscribe::<sunrise_plugin_sdk::events::entity::EntityDeathEvent>(
+                EventPriority::Normal,
+                move |event, _server| {
+                    seen.lock().unwrap().push((
+                        event.entity_id.as_u64(),
+                        event.entity_type.to_string(),
+                        event
+                            .drops
+                            .iter()
+                            .map(|stack| (stack.material.to_string(), stack.amount))
+                            .collect(),
+                        event.dropped_exp,
+                    ));
+                },
+            );
+            Ok(())
+        }
+    }
+
+    /// The real `mob_die` tail reaches the listener with the dying mob's id and type. The engine
+    /// still passes an empty drop list and zero experience, so the test records exactly that.
+    #[test]
+    fn engine_mob_death_fires_a_plugin_listener_with_the_mob_id_and_empty_drops() {
+        use sunrise_core::geometry::Vec3;
+        use sunrise_sim::mobs::Mob;
+        with_guests(|game| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(DeathRecorder {
+                    meta: PluginMeta::new("death-watcher", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            game.load_server_loot();
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:pig")
+                .expect("the fixture knows the pig")
+                .clone();
+            let id = game.server.next_entity.max(70) + 1;
+            game.server.next_entity = id;
+            let mut pig = Mob::new(id, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            pig.health = 0.0;
+            game.common.entities.mobs.push(pig.clone());
+            game.mob_die(&pig);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![(u64::from(id), "minecraft:pig".to_owned(), Vec::new(), 0)]
+            );
+        });
+    }
+
     struct PluginMessagePlugin {
         meta: PluginMeta,
     }
