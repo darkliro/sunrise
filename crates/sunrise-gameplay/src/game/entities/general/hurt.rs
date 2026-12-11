@@ -56,6 +56,64 @@ impl ServerGame<'_> {
         if self.native_nonliving_invulnerable(id, kind, source, vanilla) {
             return false;
         }
+        // The hit is announced before the general row takes it; a veto refuses it.
+        let damage_source = sunrise_plugin_sdk::combat::DamageSource::new(
+            sunrise_plugin_sdk::pdc::NamespacedKey::parse(source.damage_type).unwrap_or_else(
+                |_| sunrise_plugin_sdk::pdc::NamespacedKey::minecraft_static("generic"),
+            ),
+            (source.causing != 0).then(|| {
+                sunrise_plugin_sdk::entity::EntityId::new(u64::from(source.causing as u32))
+            }),
+            (source.direct != 0).then(|| {
+                sunrise_plugin_sdk::entity::EntityId::new(u64::from(source.direct as u32))
+            }),
+            source.position.map(|[x, y, z]| {
+                sunrise_plugin_sdk::spatial::Location::new(
+                    self.plugin_world_id(),
+                    x,
+                    y,
+                    z,
+                    0.0,
+                    0.0,
+                )
+            }),
+        );
+        if let Ok(damage_source) = damage_source {
+            let cause = sdk_damage_cause(source.damage_type);
+            if source.causing != 0 {
+                let mut event = sunrise_plugin_sdk::events::entity::EntityDamageByEntityEvent {
+                    entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(id)),
+                    damager_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(
+                        source.causing as u32,
+                    )),
+                    damage: f64::from(amount),
+                    final_damage: f64::from(amount),
+                    cause,
+                    source: damage_source,
+                    cancelled: false,
+                };
+                if self.plugin_dispatch(&mut event) && event.cancelled {
+                    return false;
+                }
+            } else if let Some([x, y, z]) = source.position {
+                let mut event = sunrise_plugin_sdk::events::entity::EntityDamageByBlockEvent {
+                    entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(id)),
+                    damager_block: Some(sunrise_plugin_sdk::spatial::BlockPos::new(
+                        x.floor() as i32,
+                        y.floor() as i32,
+                        z.floor() as i32,
+                    )),
+                    damage: f64::from(amount),
+                    final_damage: f64::from(amount),
+                    cause,
+                    source: damage_source,
+                    cancelled: false,
+                };
+                if self.plugin_dispatch(&mut event) && event.cancelled {
+                    return false;
+                }
+            }
+        }
         if !mod_api::__private::entity_part_hooked(
             mod_api::HookId::GeneralEntityHurt,
             "general_entity_hurt",
@@ -94,5 +152,55 @@ impl ServerGame<'_> {
             }
         }
         answer.accepted
+    }
+}
+
+/// The SDK cause that matches a vanilla damage type id.
+fn sdk_damage_cause(damage_type: &str) -> sunrise_plugin_sdk::combat::DamageCause {
+    use sunrise_plugin_sdk::combat::DamageCause;
+    match damage_type {
+        "minecraft:player_attack" | "minecraft:mob_attack" | "minecraft:mob_attack_no_aggro" => {
+            DamageCause::EntityAttack
+        }
+        "minecraft:player_sweep" => DamageCause::EntitySweepAttack,
+        "minecraft:arrow"
+        | "minecraft:trident"
+        | "minecraft:thrown"
+        | "minecraft:fireball"
+        | "minecraft:wither_skull"
+        | "minecraft:wind_charge"
+        | "minecraft:spit"
+        | "minecraft:llama_spit"
+        | "minecraft:fireworks" => DamageCause::Projectile,
+        "minecraft:explosion" | "minecraft:player_explosion" | "minecraft:bad_respawn_point" => {
+            DamageCause::EntityExplosion
+        }
+        "minecraft:fall" | "minecraft:stalagmite" => DamageCause::Fall,
+        "minecraft:on_fire" => DamageCause::FireTick,
+        "minecraft:in_fire" => DamageCause::Fire,
+        "minecraft:lava" | "minecraft:hot_floor" => DamageCause::Lava,
+        "minecraft:drown" => DamageCause::Drowning,
+        "minecraft:freeze" => DamageCause::Freeze,
+        "minecraft:cactus" | "minecraft:sweet_berry_bush" | "minecraft:campfire" => {
+            DamageCause::Contact
+        }
+        "minecraft:thorns" => DamageCause::Thorns,
+        "minecraft:lightning_bolt" => DamageCause::Lightning,
+        "minecraft:in_wall" => DamageCause::Suffocation,
+        "minecraft:cramming" => DamageCause::Cramming,
+        "minecraft:wither" => DamageCause::Wither,
+        "minecraft:dragon_breath" => DamageCause::DragonBreath,
+        "minecraft:magic" | "minecraft:indirect_magic" => DamageCause::Magic,
+        "minecraft:starve" => DamageCause::Starvation,
+        "minecraft:sonic_boom" => DamageCause::SonicBoom,
+        "minecraft:mace_smash" => DamageCause::MaceSmash,
+        "minecraft:generic_kill" => DamageCause::Kill,
+        "minecraft:out_of_world" | "minecraft:outside_border" => DamageCause::Void,
+        "minecraft:falling_block" | "minecraft:falling_anvil" => DamageCause::FallingBlock,
+        "minecraft:fly_into_wall" => DamageCause::FlyIntoWall,
+        "minecraft:dry_out" => DamageCause::Dryout,
+        "minecraft:falling_stalactite" => DamageCause::Fall,
+        "minecraft:sulfur_cube_hot" => DamageCause::HotFloor,
+        _ => DamageCause::Custom,
     }
 }

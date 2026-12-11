@@ -2,6 +2,27 @@ use super::*;
 use crate::game::{commands::Target, server_travel::SpawnAction};
 
 impl crate::game::ServerGame<'_> {
+    /// The stacks `drop_inventory` would drop, rendered for the SDK death event.
+    fn death_event_drops(&self) -> Vec<sunrise_plugin_sdk::item::ItemStack> {
+        let mut stacks: Vec<&sunrise_items::items::ItemStack> = Vec::new();
+        stacks.extend(self.common.inventory.iter().filter_map(Option::as_ref));
+        stacks.extend(self.common.armor.iter().rev().filter_map(Option::as_ref));
+        stacks.extend(self.common.offhand.iter());
+        stacks.extend(self.common.equipment.iter().filter_map(Option::as_ref));
+        stacks
+            .into_iter()
+            .filter(|s| s.enchantment_level("minecraft:vanishing_curse") == 0)
+            .filter_map(|s| {
+                let material = sunrise_plugin_sdk::item::MaterialId::parse(&s.item).ok()?;
+                sunrise_plugin_sdk::item::ItemStack::new(
+                    material,
+                    u8::try_from(s.count.min(99)).unwrap_or(1),
+                )
+                .ok()
+            })
+            .collect()
+    }
+
     /// `handleClientCommand(PERFORM_RESPAWN)` calls PlayerList, not ServerPlayer.teleport.
     pub(in crate::game) fn commit_player_respawn(&mut self, conn: u32) {
         let Some(host) = self.server.lan.as_mut() else {
@@ -446,7 +467,30 @@ impl crate::game::ServerGame<'_> {
             // awardKillScore and wither rose, then `deaths` and the two timers.
             self.with_dying_guest(conn, |game| {
                 if let Some(eyes) = drops {
-                    game.drop_inventory(eyes, &dropping);
+                    // The death is announced before the inventory leaves; a veto keeps the
+                    // items (the experience still drops, as the engine has no keep-exp path).
+                    let keep_inventory = game
+                        .common
+                        .ui
+                        .rules
+                        .bool_at(sunrise_game_data::gamerules::vanilla::KEEP_INVENTORY);
+                    let drops_event = if keep_inventory {
+                        Vec::new()
+                    } else {
+                        game.death_event_drops()
+                    };
+                    let mut event = sunrise_plugin_sdk::events::player::PlayerDeathEvent {
+                        player: sunrise_plugin_sdk::identity::PlayerId::new(uuid),
+                        drops: drops_event,
+                        keep_inventory,
+                        dropped_exp: reward,
+                        death_message: None,
+                        cancelled: false,
+                    };
+                    let cancelled = game.plugin_dispatch(&mut event) && event.cancelled;
+                    if !cancelled {
+                        game.drop_inventory(eyes, &dropping);
+                    }
                 }
                 game.score_player_died();
                 if let Some(kind) = &killer {

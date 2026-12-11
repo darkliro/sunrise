@@ -570,19 +570,43 @@ impl crate::game::ServerGame<'_> {
         self.award_stat("used", &stack.item, 1);
         self.trigger_item("minecraft:consume_item", stack);
         // FoodProperties.onConsume, the player's one ConsumableListener.
-        if let Some((nutrition, saturation)) = sunrise_sim::item_sync::food(stack, info.food)
-            && let Some(player) = self.common.player.as_mut()
-        {
-            let at = [player.position.x, player.position.y, player.position.z];
-            let eat_pitch = player.random.triangle_float(1.0, 0.4);
-            // FoodData.eat(nutrition, saturation)
-            let food = &mut player.health.food;
-            food.food = (food.food + nutrition as i32).clamp(0, 20);
-            food.saturation = (food.saturation + saturation).clamp(0.0, food.food as f32);
-            // Mth.randomBetween(random, 0.9, 1.0)
-            let pitch = player.random.next_float() * (1.0f32 - 0.9f32) + 0.9;
-            self.server_play_sound(&consumable.sound, at, 1.0, eat_pitch);
-            self.server_play_sound("minecraft:entity.player.burp", at, 0.5, pitch);
+        if let Some((nutrition, saturation)) = sunrise_sim::item_sync::food(stack, info.food) {
+            // The new level is announced before it is written; a veto leaves the
+            // food bar unchanged (the item is still consumed).
+            let mut allowed = true;
+            if let Some(player) = self.common.player.as_ref() {
+                let level = (player.health.food.food + nutrition as i32).clamp(0, 20);
+                let item = sunrise_plugin_sdk::item::MaterialId::parse(&stack.item)
+                    .ok()
+                    .and_then(|material| {
+                        sunrise_plugin_sdk::item::ItemStack::new(
+                            material,
+                            u8::try_from(stack.count.min(99)).unwrap_or(1),
+                        )
+                        .ok()
+                    });
+                let mut event = sunrise_plugin_sdk::events::entity::FoodLevelChangeEvent {
+                    entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(
+                        self.own_entity_id().max(0) as u32,
+                    )),
+                    food_level: level,
+                    item,
+                    cancelled: false,
+                };
+                allowed = !(self.plugin_dispatch(&mut event) && event.cancelled);
+            }
+            if allowed && let Some(player) = self.common.player.as_mut() {
+                let at = [player.position.x, player.position.y, player.position.z];
+                let eat_pitch = player.random.triangle_float(1.0, 0.4);
+                // FoodData.eat(nutrition, saturation)
+                let food = &mut player.health.food;
+                food.food = (food.food + nutrition as i32).clamp(0, 20);
+                food.saturation = (food.saturation + saturation).clamp(0.0, food.food as f32);
+                // Mth.randomBetween(random, 0.9, 1.0)
+                let pitch = player.random.next_float() * (1.0f32 - 0.9f32) + 0.9;
+                self.server_play_sound(&consumable.sound, at, 1.0, eat_pitch);
+                self.server_play_sound("minecraft:entity.player.burp", at, 0.5, pitch);
+            }
         }
         // SuspiciousStewEffects.onConsume, a ConsumableListener: each entry is
         // added as a `MobEffectInstance(effect, duration)` (amplifier 0).

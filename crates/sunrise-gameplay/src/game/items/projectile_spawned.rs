@@ -13,6 +13,7 @@ use sunrise_sim::{mobs::Who, projectiles::Projectile};
 use sunrise_world::worldgen::value_provider::FloatProvider;
 
 use super::projectile_spawned_validation::{requirements_supported, valid_ranges};
+use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
 
 pub(in crate::game) const COMPONENT: &str = "minecraft:projectile_spawned";
 
@@ -83,6 +84,32 @@ impl crate::game::ServerGame<'_> {
     /// item it was made from (the held or dispensed stack, an arrow's ammo).
     /// The projectile's id.
     pub fn spawn_projectile(&mut self, projectile: Projectile, stack: &ItemStack) -> Option<u32> {
+        // The shot is announced before it joins the level, so a veto leaves no
+        // projectile behind and the id it would have taken is untouched.
+        let mut projectile = projectile;
+        if projectile.core.id == 0 {
+            projectile.core.id = crate::game::server_side::lan_entities::commit_next_entity_id(
+                &mut self.server.next_entity,
+            );
+        }
+        let shooter = match projectile.owner {
+            Some(Who::Player) => {
+                let id = self.own_entity_id();
+                (id > 0).then_some(u64::from(id as u32))
+            }
+            Some(Who::Mob(id)) => Some(u64::from(id)),
+            _ => None,
+        };
+        let velocity = projectile.core.velocity;
+        let mut event = sunrise_plugin_sdk::events::entity::ProjectileLaunchEvent {
+            entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(projectile.core.id)),
+            shooter: shooter.map(sunrise_plugin_sdk::entity::EntityId::new),
+            velocity: sunrise_plugin_sdk::spatial::Vec3::new(velocity.x, velocity.y, velocity.z),
+            cancelled: false,
+        };
+        if self.plugin_dispatch(&mut event) && event.cancelled {
+            return None;
+        }
         let id = self.add_fresh_projectile(projectile)?;
         self.apply_on_projectile_spawned(id, stack);
         Some(id)

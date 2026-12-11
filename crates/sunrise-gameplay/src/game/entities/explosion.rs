@@ -2068,6 +2068,37 @@ impl crate::game::ServerGame<'_> {
         let outer_ids = std::mem::take(&mut self.server.combat.0.blast_hit_ids);
         let outer_turn = self.server.combat.0.blast_turn.take();
         self.explosion_detonate(center, radius, &mut targets);
+        // An entity's blast (TNT, a creeper) is announced before any block is
+        // destroyed; a veto keeps every block, though the blast still hurts entities.
+        if let Some((entity_id, _)) = source.direct() {
+            let mut event = sunrise_plugin_sdk::events::entity::EntityExplodeEvent {
+                entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(entity_id)),
+                location: sunrise_plugin_sdk::spatial::Location::new(
+                    self.plugin_world_id(),
+                    center[0],
+                    center[1],
+                    center[2],
+                    0.0,
+                    0.0,
+                ),
+                blocks: targets
+                    .iter()
+                    .map(|pos| sunrise_plugin_sdk::spatial::BlockPos::new(pos[0], pos[1], pos[2]))
+                    .collect(),
+                yield_ratio: 1.0,
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                targets.clear();
+            } else {
+                targets = event
+                    .blocks
+                    .iter()
+                    .map(|pos| [pos.x, pos.y, pos.z])
+                    .collect();
+            }
+        }
         if self
             .plugin_host
             .event_listeners::<sunrise_plugin_sdk::events::block::BlockExplodeEvent>()

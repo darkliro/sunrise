@@ -197,6 +197,24 @@ impl crate::game::ServerGame<'_> {
             }
             return None;
         }
+        // A plugin hears the landing block before it is written and may veto it;
+        // the falling entity is then discarded with no drop, as a cancel-drop landing.
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::entity::EntityChangeBlockEvent>()
+        {
+            let mut event = sunrise_plugin_sdk::events::entity::EntityChangeBlockEvent {
+                entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(block.core.id)),
+                world: self.plugin_world_id(),
+                pos: sunrise_plugin_sdk::spatial::BlockPos::new(pos[0], pos[1], pos[2]),
+                to: self.plugin_block_state(block.state),
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                return None;
+            }
+        }
         let landing = self.with_level(|b, level, ticks| {
             b.falling_block_landed(
                 level,

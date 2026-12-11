@@ -135,6 +135,40 @@ impl crate::game::ServerGame<'_> {
         player: [i32; 4],
         taken: &mut Vec<(u32, u32)>,
     ) {
+        // The pickup is announced before the item is taken; a veto leaves the
+        // item entity where it is.
+        let stack = self
+            .common
+            .entities
+            .dropped
+            .iter()
+            .find(|d| d.core.id == item_id)
+            .map(|d| d.stack.clone());
+        let collector = self
+            .server
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .map(|g| g.entity_id);
+        if let Some(stack) = stack
+            && let Some(collector) = collector
+            && let Ok(material) = sunrise_plugin_sdk::item::MaterialId::parse(&stack.item)
+            && let Ok(item) = sunrise_plugin_sdk::item::ItemStack::new(
+                material,
+                u8::try_from(stack.count.min(99)).unwrap_or(1),
+            )
+        {
+            let mut event = sunrise_plugin_sdk::events::entity::EntityPickupItemEvent {
+                entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(collector as u32)),
+                item_entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(item_id)),
+                item,
+                remaining: 0,
+                cancelled: false,
+            };
+            if self.plugin_dispatch(&mut event) && event.cancelled {
+                return;
+            }
+        }
         self.native_touch_item_entity(
             PickupSlot::Resident {
                 conn,

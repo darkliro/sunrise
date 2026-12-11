@@ -447,6 +447,28 @@ impl crate::game::ServerGame<'_> {
         } else {
             return Err(ActionRefused::InvalidTarget);
         }
+        // A plugin hears the entity use before it runs and may veto it; the
+        // interaction then reports the ordinary refusal.
+        let uuid = self
+            .server
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.get(gi))
+            .map(|g| g.uuid);
+        if let Some(uuid) = uuid {
+            let mut event = sunrise_plugin_sdk::events::player::PlayerInteractEntityEvent {
+                player: sunrise_plugin_sdk::identity::PlayerId::new(uuid),
+                entity: sunrise_plugin_sdk::entity::EntityId::new(u64::from(id.max(0) as u32)),
+                hand: match hand {
+                    Hand::Main => sunrise_plugin_sdk::entity::EquipmentSlot::Hand,
+                    Hand::Off => sunrise_plugin_sdk::entity::EquipmentSlot::OffHand,
+                },
+                cancelled: false,
+            };
+            if self.plugin_dispatch(&mut event) && event.cancelled {
+                return Ok(false);
+            }
+        }
         // LeashFenceKnotEntity.interact: a knot has no entity here, only its fence.
         if let Some(knot) = self.knot_at_id(id) {
             let used = self

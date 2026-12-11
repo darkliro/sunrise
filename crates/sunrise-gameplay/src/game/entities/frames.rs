@@ -11,6 +11,7 @@ use sunrise_core::{
 };
 use sunrise_gameplay_common::game::frames_common::center;
 use sunrise_gameplay_common::game::native_ticks::NativeTicksGameExt1 as _;
+use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
 use sunrise_gameplay_common::game::transactions::entities::EntityRemovalGameExt as _;
 use sunrise_gameplay_common::painting_variants::frame_coexists;
 use sunrise_items::items::ItemStack;
@@ -79,7 +80,30 @@ impl crate::game::ServerGame<'_> {
     /// Asks the mods whether the acting guest may place a hanging entity
     /// of type `kind` at `pos` (`native_hanging_place`): true when one
     /// cancelled it. A game's own player is not asked.
-    pub(in crate::game) fn hanging_place_cancelled(&mut self, kind: &str, pos: [i32; 3]) -> bool {
+    pub(in crate::game) fn hanging_place_cancelled(
+        &mut self,
+        id: u32,
+        kind: &str,
+        pos: [i32; 3],
+    ) -> bool {
+        // A plugin hears the placement before the entity exists in the world.
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::misc::HangingPlaceEvent>()
+        {
+            let mut event = sunrise_plugin_sdk::events::misc::HangingPlaceEvent::new(
+                sunrise_plugin_sdk::entity::EntityId::new(u64::from(id)),
+                self.server
+                    .lan_acting_uuid
+                    .map(sunrise_plugin_sdk::identity::PlayerId::new),
+                sunrise_plugin_sdk::spatial::BlockPos::new(pos[0], pos[1], pos[2]),
+                self.plugin_world_id(),
+            );
+            self.plugin_dispatch(&mut event);
+            if sunrise_plugin_sdk::event::Cancellable::is_cancelled(&event) {
+                return true;
+            }
+        }
         let (Some(uuid), Some(name)) = (
             self.server.lan_acting_uuid,
             self.server.lan_acting_name.clone(),
@@ -96,10 +120,56 @@ impl crate::game::ServerGame<'_> {
     /// a break by anything else is asked with none.
     pub(in crate::game) fn hanging_break_cancelled(
         &mut self,
+        id: u32,
         kind: &str,
         pos: [i32; 3],
         by_player: bool,
     ) -> bool {
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::misc::HangingBreakEvent>()
+        {
+            let remover = if by_player {
+                let own = self.own_entity_id();
+                if own > 0 {
+                    Some(sunrise_plugin_sdk::entity::EntityId::new(u64::from(
+                        own as u32,
+                    )))
+                } else {
+                    self.server
+                        .lan_acting
+                        .and_then(|conn| {
+                            self.server
+                                .lan
+                                .as_ref()
+                                .and_then(|host| host.hub.guest(conn))
+                                .map(|g| g.entity_id)
+                        })
+                        .map(|id| sunrise_plugin_sdk::entity::EntityId::new(u64::from(id as u32)))
+                }
+            } else {
+                None
+            };
+            let mut event = sunrise_plugin_sdk::events::misc::HangingBreakEvent::new(
+                sunrise_plugin_sdk::entity::EntityId::new(u64::from(id)),
+                sunrise_plugin_sdk::spatial::Location::at(
+                    self.plugin_world_id(),
+                    f64::from(pos[0]) + 0.5,
+                    f64::from(pos[1]) + 0.5,
+                    f64::from(pos[2]) + 0.5,
+                ),
+                if by_player {
+                    sunrise_plugin_sdk::events::misc::HangingBreakCause::Entity
+                } else {
+                    sunrise_plugin_sdk::events::misc::HangingBreakCause::Default
+                },
+                remover,
+            );
+            self.plugin_dispatch(&mut event);
+            if sunrise_plugin_sdk::event::Cancellable::is_cancelled(&event) {
+                return true;
+            }
+        }
         let player = if by_player {
             let Some(uuid) = self.server.lan_acting_uuid else {
                 return false;
@@ -174,7 +244,7 @@ impl crate::game::ServerGame<'_> {
             self.award_stat("used", &stack.item, 1);
             return true;
         }
-        if self.hanging_place_cancelled(kind, pos) {
+        if self.hanging_place_cancelled(frame.id, kind, pos) {
             return true;
         }
         advance_entity_id_counter(&mut self.server.next_entity);
@@ -413,7 +483,7 @@ impl crate::game::ServerGame<'_> {
         true
     }
     /// Non-fixed part of `ItemFrame.hurtServer`: filled drops item, empty or fixed breaks.
-    pub(in crate::game::server_side) fn hit_frame_by(
+    pub(in crate::game) fn hit_frame_by(
         &mut self,
         mut i: usize,
         by_player: bool,
@@ -428,7 +498,7 @@ impl crate::game::ServerGame<'_> {
                 self.common.entities.item_frames[i].kind(),
                 self.common.entities.item_frames[i].pos,
             );
-            if self.hanging_break_cancelled(kind, pos, by_player) {
+            if self.hanging_break_cancelled(entity_id, kind, pos, by_player) {
                 return;
             }
             // The listener had the game in its hands: find the frame again by id.
@@ -651,7 +721,7 @@ impl crate::game::ServerGame<'_> {
             self.common.entities.item_frames[index].pos,
             self.common.entities.item_frames[index].item.is_none(),
         );
-        if self.hanging_break_cancelled(kind, pos, false) {
+        if self.hanging_break_cancelled(id, kind, pos, false) {
             return false;
         }
         // Found again by id after the listener: gone, or empty before and
@@ -780,7 +850,8 @@ impl crate::game::ServerGame<'_> {
             if self.common.entities.item_frames[i].check_interval >= 100 {
                 self.common.entities.item_frames[i].check_interval = 0;
                 let f = self.common.entities.item_frames[i].clone();
-                if !self.frame_survives(&f) && !self.hanging_break_cancelled(f.kind(), f.pos, false)
+                if !self.frame_survives(&f)
+                    && !self.hanging_break_cancelled(f.id, f.kind(), f.pos, false)
                 {
                     // Found again by id after the listener: gone, nothing is
                     // removed; empty before and filled now, it stays.

@@ -59,10 +59,36 @@ impl crate::game::ServerGame<'_> {
     /// is `LecternBlock.signalPageChange` (the 2-tick pulse, level event
     /// 1043), a book gone `onBookItemRemove` (`resetBookState`).
     pub(in crate::game) fn lectern_menu_done(&mut self, key: (i32, i32, i32), menu: &Menu) {
-        let Some(BlockEntity::Lectern(l)) = self.common.world.block_entities.get_mut(&key) else {
+        let Some(BlockEntity::Lectern(l)) = self.common.world.block_entities.get(&key) else {
             return;
         };
         let (taken_book, before) = (l.book.clone(), l.page);
+        // Taking the book is announced before anything changes, and a veto leaves the lectern
+        // exactly as it was (page included).
+        if menu.slot(0).is_none()
+            && let Some(book) = taken_book.as_ref()
+            && let Ok(material) = sunrise_plugin_sdk::item::MaterialId::parse(&book.item)
+            && let Ok(item) = sunrise_plugin_sdk::item::ItemStack::new(
+                material,
+                u8::try_from(book.count.min(99)).unwrap_or(1),
+            )
+        {
+            let mut event = sunrise_plugin_sdk::events::player::PlayerTakeLecternBookEvent {
+                player: sunrise_plugin_sdk::identity::PlayerId::new(
+                    self.server.lan_acting_uuid.unwrap_or_default(),
+                ),
+                world: self.plugin_world_id(),
+                pos: sunrise_plugin_sdk::spatial::BlockPos::new(key.0, key.1, key.2),
+                book: item,
+                cancelled: false,
+            };
+            if self.plugin_dispatch(&mut event) && event.cancelled {
+                return;
+            }
+        }
+        let Some(BlockEntity::Lectern(l)) = self.common.world.block_entities.get_mut(&key) else {
+            return;
+        };
         l.book = menu.slot(0).cloned();
         l.page = menu.data[0];
         if let Some(book) = taken_book.filter(|_| l.book.is_none()) {

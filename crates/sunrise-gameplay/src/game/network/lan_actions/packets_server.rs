@@ -1506,6 +1506,19 @@ impl crate::game::ServerGame<'_> {
                         .flatten()
                 });
             }
+            // A payload on a channel the engine does not handle: plugin listeners hear it.
+            S::CustomPayload(p) => {
+                let Some(host) = self.server.lan.as_ref() else {
+                    return;
+                };
+                let uuid = host.hub.guests[gi].uuid;
+                let mut event = sunrise_plugin_sdk::events::player::PluginMessageEvent {
+                    player: sunrise_plugin_sdk::identity::PlayerId::new(uuid),
+                    channel: p.channel.clone(),
+                    data: p.data.clone(),
+                };
+                self.plugin_dispatch(&mut event);
+            }
             _ => {}
         }
     }

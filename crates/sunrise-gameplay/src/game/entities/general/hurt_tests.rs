@@ -142,6 +142,14 @@ fn spawn(game: &mut ServerGame<'_>, type_key: &str, uuid: [i32; 4]) -> u32 {
         .id
 }
 
+/// A game with `mymod:dummy` and one row of it, for the lot 3a damage events.
+pub(in crate::game) fn with_general_fixture(test: impl FnOnce(&mut ServerGame<'_>, u32)) {
+    with_dummy(|game, _lever| {
+        let id = spawn(game, "mymod:dummy", [0, 0, 0, 7]);
+        test(game, id);
+    });
+}
+
 /// `EntityRef::hurt` and `/damage`'s entry, for a hit with no entities behind it.
 fn hurt(game: &mut ServerGame<'_>, id: u32, damage_type: &str, amount: f32) -> bool {
     game.hurt_target(Target::General(id), amount, damage_type, None, None, None)

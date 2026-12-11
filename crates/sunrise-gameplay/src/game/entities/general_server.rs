@@ -667,7 +667,7 @@ mod hurt;
 
 #[cfg(test)]
 #[path = "general/hurt_tests.rs"]
-mod hurt_tests;
+pub(in crate::game) mod hurt_tests;
 
 #[path = "general/tick.rs"]
 mod tick;

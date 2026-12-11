@@ -109,7 +109,7 @@ impl crate::game::ServerGame<'_> {
         if let sunrise_core::nbt::Tag::Compound(map) = &mut raw {
             map.remove(&"UUID".into());
         }
-        if self.hanging_place_cancelled("minecraft:painting", pos) {
+        if self.hanging_place_cancelled(candidate.id, "minecraft:painting", pos) {
             return true;
         }
         self.common.persist.raw.insert(candidate.id, raw);
@@ -222,7 +222,7 @@ impl crate::game::ServerGame<'_> {
             self.common.entities.paintings[index].id,
             self.common.entities.paintings[index].pos,
         );
-        if self.hanging_break_cancelled("minecraft:painting", pos, by_player) {
+        if self.hanging_break_cancelled(id, "minecraft:painting", pos, by_player) {
             return None;
         }
         // Found again by id after the listener: gone, nothing is removed.

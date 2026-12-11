@@ -897,7 +897,7 @@ impl crate::game::ServerGame<'_> {
         if existing.is_empty()
             && existing_boats.is_empty()
             && (!in_hand.is_empty() || !boats_in_hand.is_empty())
-            && self.hanging_place_cancelled("minecraft:leash_knot", knot_pos)
+            && self.hanging_place_cancelled(0, "minecraft:leash_knot", knot_pos)
         {
             return true;
         }

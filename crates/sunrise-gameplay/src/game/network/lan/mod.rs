@@ -1644,6 +1644,13 @@ impl crate::game::ServerGame<'_> {
                     }
                 }
                 HostEvent::Left(mut guest) => {
+                    // Both leave paths below (a playing guest and a fake player) hear the quit
+                    // before any of their state is torn down.
+                    let mut quit = sunrise_plugin_sdk::events::player::PlayerQuitEvent {
+                        player: sunrise_plugin_sdk::identity::PlayerId::new(guest.uuid),
+                        quit_message: None,
+                    };
+                    self.plugin_dispatch(&mut quit);
                     if !guest.participates_online() {
                         let mut host = self.server.lan.take()?;
                         self.cleanup_fake_player(&mut host, &guest);

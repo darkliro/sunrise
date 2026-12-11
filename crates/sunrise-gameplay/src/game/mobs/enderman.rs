@@ -211,6 +211,24 @@ impl ServerGame<'_> {
         let facts = self.common.res.facts();
         let from = facts.get(candidate.target).name.clone();
         let to = facts.get(candidate.state).name.clone();
+        // A plugin hears the carried block going down and may veto it; the
+        // enderman then keeps holding it.
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::entity::EntityChangeBlockEvent>()
+        {
+            let mut event = sunrise_plugin_sdk::events::entity::EntityChangeBlockEvent {
+                entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(mob)),
+                world: self.plugin_world_id(),
+                pos: sunrise_plugin_sdk::spatial::BlockPos::new(pos[0], pos[1], pos[2]),
+                to: self.plugin_block_state(candidate.state),
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                return self.server_process_level_events();
+            }
+        }
         // AIR is a legitimate normalized state. setBlock may report no
         // change for it; the eligible operation still empties the hand.
         let changed = self.with_level(|b, level, ticks| {

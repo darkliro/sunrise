@@ -7650,6 +7650,33 @@ impl crate::game::ServerGame<'_> {
 
     pub(in crate::game) fn insert_spawned_mob(&mut self, mob: Mob) -> Option<u32> {
         let id = mob.core.id;
+        // The spawn is announced before the mob joins; a veto never adds it.
+        if self
+            .plugin_host
+            .event_listeners::<sunrise_plugin_sdk::events::entity::CreatureSpawnEvent>()
+            && let Ok(entity_type) = sunrise_plugin_sdk::pdc::NamespacedKey::parse(&mob.kind.id)
+        {
+            let at = mob.core.position;
+            let mut event = sunrise_plugin_sdk::events::entity::CreatureSpawnEvent {
+                entity_id: sunrise_plugin_sdk::entity::EntityId::new(u64::from(id)),
+                entity_type,
+                location: sunrise_plugin_sdk::spatial::Location::new(
+                    self.plugin_world_id(),
+                    at.x,
+                    at.y,
+                    at.z,
+                    mob.yaw,
+                    mob.head_pitch,
+                ),
+                // The engine's own insert carries no mod-level spawn reason.
+                spawn_reason: sunrise_plugin_sdk::entity::SpawnReason::Custom,
+                cancelled: false,
+            };
+            self.plugin_dispatch(&mut event);
+            if event.cancelled {
+                return None;
+            }
+        }
         self.common.entities.mobs.push(mob);
         self.admit_new_mobs(self.common.entities.mobs.len() - 1);
         if !self.common.entities.mobs.iter().any(|m| m.core.id == id) {
