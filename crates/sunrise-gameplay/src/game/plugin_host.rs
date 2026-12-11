@@ -776,6 +776,12 @@ impl SunrisePluginHost {
         }
     }
 
+    /// Test-only host with no plugins: a test sees only the plugins it registers itself.
+    #[cfg(test)]
+    pub fn new_empty() -> Self {
+        Self::new()
+    }
+
     /// Sets a host permission override ahead of the snapshotted guest op level.
     ///
     /// `set_permission_provider` on the live host stays the full-replacement escape hatch;
@@ -2922,7 +2928,7 @@ mod tests {
 
     #[test]
     fn engine_block_place_fires_a_plugin_listener_with_the_replaced_state() {
-        with_guests(|game| {
+        with_resident_guests(|game| {
             let seen = Arc::new(Mutex::new(Vec::new()));
             game.plugin_host_mut()
                 .plugins_mut()
@@ -2932,11 +2938,12 @@ mod tests {
                 }))
                 .unwrap();
             game.plugin_boot().unwrap();
+            place_stone(game, [5, 63, 5]);
             let stack = sunrise_items::items::ItemStack::new("minecraft:stone", 1);
             let ctx = sunrise_world::level::PlaceContext {
-                clicked_pos: sunrise_core::position::BlockPos::new(3, 63, 5),
+                clicked_pos: sunrise_core::position::BlockPos::new(5, 63, 5),
                 face: sunrise_core::geometry::Direction::Up,
-                hit: sunrise_core::geometry::Vec3::new(3.5, 64.0, 5.5),
+                hit: sunrise_core::geometry::Vec3::new(5.5, 64.0, 5.5),
                 inside: false,
                 source: sunrise_world::level::PlacementSource::Player {
                     yaw: 0.0,
@@ -2954,7 +2961,7 @@ mod tests {
             assert_eq!(
                 *seen.lock().unwrap(),
                 vec![(
-                    3,
+                    5,
                     64,
                     5,
                     12,
@@ -2994,7 +3001,7 @@ mod tests {
 
     #[test]
     fn engine_explosion_fires_a_block_explode_listener_with_the_affected_blocks() {
-        with_guests(|game| {
+        with_resident_guests(|game| {
             let seen = Arc::new(Mutex::new(Vec::new()));
             game.plugin_host_mut()
                 .plugins_mut()

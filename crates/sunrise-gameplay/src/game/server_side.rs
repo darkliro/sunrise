@@ -1955,10 +1955,16 @@ impl<'a> ServerGame<'a> {
     ) -> Self {
         let (wp, server) =
             crate::game::ConstructInit::<true>::wrap_server_prep_and_effects(prep, effects);
-        let mut plugin_host = crate::game::plugin_host::SunrisePluginHost::new();
-        if let Err(error) = plugin_host.register_builtin_plugins() {
-            log::error!("plugin registration failed: {error}");
-        }
+        #[cfg(test)]
+        let plugin_host = crate::game::plugin_host::SunrisePluginHost::new_empty();
+        #[cfg(not(test))]
+        let plugin_host = {
+            let mut host = crate::game::plugin_host::SunrisePluginHost::new();
+            if let Err(error) = host.register_builtin_plugins() {
+                log::error!("plugin registration failed: {error}");
+            }
+            host
+        };
         let mut game = crate::game::ServerGame {
             common: sunrise_gameplay_common::game::ConstructInit::<true>::assemble_common(res, wp),
             server: *server,
