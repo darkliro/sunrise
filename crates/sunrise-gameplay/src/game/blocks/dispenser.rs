@@ -1493,7 +1493,7 @@ impl crate::game::ServerGame<'_> {
         let target = offset(pos, facing);
         let target_pos = Self::pos_of(target);
         let ask = self.bonemeal(target_pos, false, &mut stack);
-        let grown = self.with_level(|b, level, ticks| {
+        let grown = self.bone_meal_event(target_pos, &stack, None, |b, level, ticks| {
             ask.crop
                 .unwrap_or_else(|| b.grow_crop(level, ticks, target_pos, ask.check))
                 || b.grow_water_plant(level, ticks, target_pos, None)

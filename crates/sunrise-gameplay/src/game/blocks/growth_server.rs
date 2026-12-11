@@ -1,12 +1,17 @@
+use std::cell::RefCell;
+
 use crate::game::ServerGame;
 use sunrise_core::{geometry::Direction, position::BlockPos};
 use sunrise_game_data::Result;
 use sunrise_gameplay_common::game::{
+    GameLevel,
     growth_features::install_live_features,
     item_abilities::{ItemAbilitiesGameExt1 as _, ability::SHEARS_TRIM},
 };
 use sunrise_items::items::ItemStack;
 use sunrise_world::level::classes::Class;
+use sunrise_world::level::flags as level_flags;
+use sunrise_world::level::{Behaviours, Ticks};
 
 impl ServerGame<'_> {
     /// Load the configured/placed feature registry used by saplings, fungi
@@ -96,7 +101,8 @@ impl ServerGame<'_> {
             }
             *self.common.held_mut() = (held.count > 0).then(|| held.clone());
         }
-        let used = self.with_level(|b, level, ticks| {
+        let player = self.server.lan_acting_uuid;
+        let used = self.bone_meal_event(pos, stack, player, |b, level, ticks| {
             b.use_bone_meal(level, ticks, pos, face, ask.crop, ask.check)
         });
         // A canceled `BonemealEvent` that succeeded uses none of the meal.
@@ -120,6 +126,70 @@ impl ServerGame<'_> {
             }
         }
         Ok(used)
+    }
+    /// One bone meal application, announcing the blocks it wrote to
+    /// `BlockFertilizeEvent`. The growth writes as vanilla does (it reads its own
+    /// writes); a veto restores every recorded block with no physics, so the
+    /// caller sees nothing grown.
+    pub(in crate::game) fn bone_meal_event(
+        &mut self,
+        pos: BlockPos,
+        stack: &ItemStack,
+        player: Option<u128>,
+        grow: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> bool,
+    ) -> bool {
+        use sunrise_plugin_sdk::events::block::BlockFertilizeEvent;
+        let listens = self.plugin_host.event_listeners::<BlockFertilizeEvent>();
+        let before = listens.then(|| self.common.world.block(pos.x, pos.y, pos.z));
+        let (grew, writes) = self.with_level(|b, level, ticks| {
+            if listens {
+                level.fertilize_writes = Some(RefCell::new(Vec::new()));
+            }
+            let grew = grow(b, level, ticks);
+            let writes = level
+                .fertilize_writes
+                .take()
+                .map(RefCell::into_inner)
+                .unwrap_or_default();
+            (grew, writes)
+        });
+        if !listens || !grew {
+            return grew;
+        }
+        let before = before.expect("a listener read the clicked block");
+        let mut event = BlockFertilizeEvent {
+            pos: sunrise_plugin_sdk::spatial::BlockPos::new(pos.x, pos.y, pos.z),
+            world: self.plugin_world_id(),
+            block: self.plugin_block_state(before),
+            player: player.map(sunrise_plugin_sdk::identity::PlayerId::new),
+            item: sunrise_plugin_sdk::item::MaterialId::parse(&stack.item)
+                .ok()
+                .and_then(|material| {
+                    sunrise_plugin_sdk::item::ItemStack::new(
+                        material,
+                        u8::try_from(stack.count.min(99)).unwrap_or(1),
+                    )
+                    .ok()
+                }),
+            blocks: writes
+                .iter()
+                .map(|&(at, _, new)| {
+                    (
+                        sunrise_plugin_sdk::spatial::BlockPos::new(at.x, at.y, at.z),
+                        self.plugin_block_state(new),
+                    )
+                })
+                .collect(),
+            cancelled: false,
+        };
+        self.plugin_dispatch(&mut event);
+        if !event.cancelled {
+            return true;
+        }
+        for &(at, old, _) in writes.iter().rev() {
+            let _ = self.level_set_with_flags([at.x, at.y, at.z], old, level_flags::UPDATE_CLIENTS);
+        }
+        false
     }
 }
 

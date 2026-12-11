@@ -299,6 +299,23 @@ impl Plugin for Recorder {
         );
 
         let c = Arc::clone(&self.control);
+        ctx.subscribe::<sunrise_plugin_sdk::events::block::BlockFertilizeEvent>(
+            EventPriority::Normal,
+            move |event, _server| {
+                c.push(format!(
+                    "fertilize:{}:{}:{}:{}:{}:{}",
+                    event.world,
+                    event.pos.x,
+                    event.pos.y,
+                    event.pos.z,
+                    event.block.material,
+                    event.blocks.len()
+                ));
+                maybe_cancel(event, &c, "fertilize");
+            },
+        );
+
+        let c = Arc::clone(&self.control);
         ctx.subscribe::<sunrise_plugin_sdk::events::world::PortalCreateEvent>(
             EventPriority::Normal,
             move |event, _server| {
@@ -906,6 +923,57 @@ fn engine_campfire_start_cancellation_keeps_the_slot_empty() {
             some_line(&control.lines(), "campfire:"),
             "campfire:3:64:5:minecraft:beef:Some(12)"
         );
+    });
+}
+
+/// A fertilize is announced with the blocks it wrote; a veto restores them, so the crop
+/// keeps its age and the meal stays in the hand.
+#[test]
+fn engine_fertilize_cancellation_keeps_the_crop() {
+    use sunrise_gameplay_common::hit::Hit;
+    with_resident_guests(|game| {
+        let control = record(game);
+        cancel(&control, "fertilize");
+        let crop = game
+            .common
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:wheat")
+            .unwrap();
+        let farmland = game
+            .common
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:farmland")
+            .unwrap();
+        game.common.world.set(3, 63, 5, farmland).unwrap();
+        game.common.world.set(3, 64, 5, crop).unwrap();
+        let stack = sunrise_items::items::ItemStack::new("minecraft:bone_meal", 1);
+        game.with_player_actor(|g| {
+            g.common.creative = false;
+            *g.common.held_mut() = Some(stack.clone());
+            let hit = Hit {
+                pos: [3, 64, 5],
+                face: [0, 1, 0],
+                point: [3.5, 65.0, 5.5],
+                inside: false,
+            };
+            g.server.forced_hit = Some(hit);
+            g.use_hand(Some(&hit)).unwrap();
+            g.server.forced_hit = None;
+            assert_eq!(g.world.block(3, 64, 5), crop, "the veto restores the crop");
+            assert_eq!(
+                g.common.held().map(|s| &*s.item),
+                Some("minecraft:bone_meal"),
+                "the veto keeps the meal"
+            );
+        });
+        let lines = control.lines();
+        let line = some_line(&lines, "fertilize:");
+        assert!(line.contains("minecraft:wheat"), "{line}");
+        assert!(!line.ends_with(":0"), "the growth wrote blocks: {line}");
     });
 }
 

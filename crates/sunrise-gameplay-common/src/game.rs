@@ -951,6 +951,9 @@ pub struct InteractTarget {
     pub location: [f64; 3],
 }
 
+/// One block a bone meal application wrote, for `BlockFertilizeEvent`: `(pos, old, new)`.
+pub type BlockWrite = (BlockPos, BlockStateId, BlockStateId);
+
 /// The client world as seen by the vanilla block-behaviour library.
 pub struct GameLevel<'w> {
     pub cake_probe: bool,
@@ -1056,6 +1059,9 @@ pub struct GameLevel<'w> {
     pub client_side: bool,
     /// Only the integrated or dedicated server dispatches native observations.
     pub native_authoritative: bool,
+    /// `BlockFertilizeEvent`: the writes one bone meal application makes, when a
+    /// listener records them.
+    pub fertilize_writes: Option<RefCell<Vec<BlockWrite>>>,
     pub native_player: Option<u128>,
     /// The acting player's entity id, beside `native_player`.
     pub native_player_entity: Option<i32>,

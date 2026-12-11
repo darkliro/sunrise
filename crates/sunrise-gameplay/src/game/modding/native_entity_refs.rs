@@ -854,7 +854,7 @@ impl crate::game::ServerGame<'_> {
         let at = sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
         let mut stack = sunrise_items::items::ItemStack::new("minecraft:bone_meal", 1);
         let ask = self.bonemeal(at, false, &mut stack);
-        let grown = self.with_level(|b, level, ticks| {
+        let grown = self.bone_meal_event(at, &stack, None, |b, level, ticks| {
             ask.crop
                 .unwrap_or_else(|| b.grow_crop(level, ticks, at, ask.check))
                 || b.grow_water_plant(level, ticks, at, None)

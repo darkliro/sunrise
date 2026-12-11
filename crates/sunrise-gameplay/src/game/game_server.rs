@@ -2542,6 +2542,7 @@ impl crate::game::ServerGame<'_> {
             cake_probe: false,
             cake_requested: std::cell::Cell::new(false),
             cake_answer: None,
+            fertilize_writes: None,
             api_level: if native_authoritative {
                 self.level(self.common.dim.id())
             } else {

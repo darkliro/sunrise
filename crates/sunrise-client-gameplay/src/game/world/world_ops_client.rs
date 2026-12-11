@@ -207,6 +207,7 @@ impl crate::game::ClientGame<'_> {
             cake_probe: false,
             cake_requested: std::cell::Cell::new(false),
             cake_answer: None,
+            fertilize_writes: None,
             api_level,
             part_state_index: self.common.attachment_indexes.get(&self.common.dim),
             transactions: &mut self.common.transactions,

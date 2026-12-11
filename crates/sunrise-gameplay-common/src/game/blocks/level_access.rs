@@ -112,6 +112,9 @@ impl LevelAccess for GameLevel<'_> {
         new: BlockStateId,
         flags: i32,
     ) {
+        if let Some(writes) = &self.fertilize_writes {
+            writes.borrow_mut().push((pos, old, new));
+        }
         if self.native_authoritative {
             self.native_block_changed(
                 self.dimension,
