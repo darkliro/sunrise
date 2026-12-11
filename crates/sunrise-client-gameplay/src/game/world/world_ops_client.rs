@@ -218,6 +218,7 @@ impl crate::game::ClientGame<'_> {
                 hoppers: &mut scratch_hoppers,
             },
             border: self.common.border.geometry(),
+            sink: None,
             redstone_experiments,
             cart_boxes,
             item_frames: &self.common.entities.item_frames,

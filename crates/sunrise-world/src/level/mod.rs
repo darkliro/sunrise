@@ -107,6 +107,7 @@ use sunrise_core::{
 pub use block_maps::{BlockMapValue, BlockMaps};
 pub mod classes;
 pub mod data;
+pub mod sink;
 pub mod states;
 pub mod ticks;
 
@@ -698,6 +699,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _reason: &'static str,
     ) -> bool {
         true
+    }
+    /// The host's level sink, when this level runs one.
+    fn level_sink(&self) -> Option<&dyn sink::LevelSink> {
+        None
     }
     /// Whether the piston at `piston` may push the blocks `push` one step
     /// `direction` and destroy `destroy` (`PistonBaseBlock.moveBlocks`, once

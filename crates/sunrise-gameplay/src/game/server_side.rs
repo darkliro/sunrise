@@ -1969,7 +1969,15 @@ impl<'a> ServerGame<'a> {
             common: sunrise_gameplay_common::game::ConstructInit::<true>::assemble_common(res, wp),
             server: *server,
             plugin_host,
+            plugin_level_sink: None,
         };
+        if game.native_authoritative() {
+            let bus = game.plugin_host.events().clone();
+            let world = game.plugin_world_id();
+            game.plugin_level_sink = Some(crate::game::plugin_level_sink::PluginLevelSink::new(
+                bus, world,
+            ));
+        }
         game.reset_entity_residency();
         game
     }

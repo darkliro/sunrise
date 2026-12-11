@@ -9,6 +9,7 @@ pub use sunrise_core::{geometry::Direction, nbt::Tag, position::BlockPos};
 use sunrise_level::block_entities::Carried;
 pub use sunrise_mod_runtime::attachments::{ATTACHMENTS_KEY, Attachments, attachment_compound};
 pub use sunrise_sim::save::ChunkExtras;
+use sunrise_world::level::LevelAccess;
 pub use sunrise_world::{level::MovingPiston, registry::BlockStateId};
 
 /// The moving piston's saved key for the block entity it carries, with its
@@ -41,6 +42,10 @@ impl GameLevel<'_> {
                 canceled: &mut canceled,
             });
         }
+        if !canceled && let Some(sink) = self.sink {
+            let step = self.piston_move(piston, direction, extending, push, destroy);
+            canceled = !sink.piston_move(&step);
+        }
         !canceled
     }
     /// The piston at `piston` pushed `push` one step `direction` and destroyed
@@ -56,6 +61,29 @@ impl GameLevel<'_> {
         if self.native_authoritative {
             let step = direction.normal();
             self.native_piston_post(self.dimension, piston, step, extending, push, destroy);
+        }
+        if let Some(sink) = self.sink {
+            let step = self.piston_move(piston, direction, extending, push, destroy);
+            sink.piston_moved(&step);
+        }
+    }
+    fn piston_move<'a>(
+        &'a self,
+        piston: BlockPos,
+        direction: Direction,
+        extending: bool,
+        push: &'a [BlockPos],
+        destroy: &'a [BlockPos],
+    ) -> sunrise_world::level::sink::PistonMove<'a> {
+        let state = self.block_state(piston);
+        sunrise_world::level::sink::PistonMove {
+            read: self,
+            piston,
+            direction,
+            extending,
+            sticky: self.facts.get(state).name.as_ref() == "minecraft:sticky_piston",
+            push,
+            destroy,
         }
     }
     /// `piston_carries_block_entity` for the block `state` at `pos`: what

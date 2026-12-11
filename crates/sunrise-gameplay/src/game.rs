@@ -18,6 +18,8 @@ mod entity_tick_schedule_tests;
 mod lava_cauldron_contact_tests;
 #[path = "game/plugin_host.rs"]
 pub mod plugin_host;
+#[path = "game/plugin/level_sink.rs"]
+pub mod plugin_level_sink;
 #[cfg(test)]
 #[path = "game/plugin/protection_demo.rs"]
 mod protection_demo;
@@ -145,6 +147,7 @@ pub struct ServerGame<'a> {
     pub common: sunrise_gameplay_common::game::CommonGame<'a>,
     pub server: server_side::ServerState,
     pub plugin_host: plugin_host::SunrisePluginHost,
+    pub plugin_level_sink: Option<plugin_level_sink::PluginLevelSink>,
 }
 impl<'a> std::ops::Deref for ServerGame<'a> {
     type Target = sunrise_gameplay_common::game::CommonGame<'a>;

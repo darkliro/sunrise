@@ -2538,6 +2538,10 @@ impl crate::game::ServerGame<'_> {
         let items = server_world_items!(self);
         let tag_items = tags_ready.then_some(items);
         let attachment_decode_context = self.attachment_codec_context();
+        let level_sink = self
+            .plugin_level_sink
+            .as_ref()
+            .map(|sink| sink as &dyn sunrise_world::level::sink::LevelSink);
         let mut level = GameLevel {
             cake_probe: false,
             cake_requested: std::cell::Cell::new(false),
@@ -2557,6 +2561,7 @@ impl crate::game::ServerGame<'_> {
                 hoppers: &mut self.server.hoppers,
             },
             border: self.common.border.geometry(),
+            sink: level_sink,
             redstone_experiments: self
                 .common
                 .level

@@ -299,6 +299,26 @@ impl Plugin for Recorder {
         );
 
         let c = Arc::clone(&self.control);
+        ctx.subscribe_level::<sunrise_plugin_sdk::events::block::BlockPistonExtendEvent>(
+            EventPriority::Normal,
+            move |event, level| {
+                let blocks: Vec<(i32, i32, i32)> = event
+                    .blocks
+                    .iter()
+                    .map(|pos| (pos.x, pos.y, pos.z))
+                    .collect();
+                c.push(format!(
+                    "piston:{}:{}:{}:{:?}:{}:{blocks:?}",
+                    event.pos.x, event.pos.y, event.pos.z, event.direction, event.is_sticky
+                ));
+                c.push(format!("piston_world:{}:{}", event.world, level.world_id()));
+                if c.cancels("piston") {
+                    event.set_cancelled(true);
+                }
+            },
+        );
+
+        let c = Arc::clone(&self.control);
         ctx.subscribe::<sunrise_plugin_sdk::events::block::BlockFertilizeEvent>(
             EventPriority::Normal,
             move |event, _server| {
@@ -535,6 +555,55 @@ fn engine_projectile_launch_cancellation_spawns_nothing() {
         assert!(game.common.entities.projectiles.is_empty());
         assert!(some_line(&control.lines(), "launch:").starts_with("launch:"));
     });
+}
+
+fn piston_run(cancel: bool) -> (bool, Vec<String>) {
+    use sunrise_world::level::flags;
+    let mut outcome = (false, Vec::new());
+    with_resident_guests(|game| {
+        let control = record(game);
+        if cancel {
+            control.cancel("piston");
+        }
+        game.set_test_block_state((6, 100, 6), "minecraft:piston", flags::UPDATE_ALL);
+        game.set_test_block_state((6, 100, 5), "minecraft:dirt", flags::UPDATE_ALL);
+        game.set_test_block_state((6, 100, 7), "minecraft:redstone_block", flags::UPDATE_ALL);
+        for _ in 0..4 {
+            game.tick_world(true).unwrap();
+        }
+        let dirt = game
+            .common
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:dirt")
+            .unwrap();
+        let moved = game.common.world.block(6, 100, 4) == dirt;
+        outcome = (moved, control.lines());
+    });
+    outcome
+}
+
+/// A piston extend is announced with the resolved push list; cancelling it leaves the block in
+/// place, while an uncancelled run moves it.
+#[test]
+fn engine_piston_extend_cancellation_keeps_the_pushed_block() {
+    let (moved, lines) = piston_run(true);
+    assert!(!moved, "the vetoed push leaves the block where it was");
+    let line = some_line(&lines, "piston:");
+    assert!(line.contains("North"), "{line}");
+    assert!(
+        line.contains("(6, 100, 5)"),
+        "the push list is resolved: {line}"
+    );
+    assert_eq!(
+        some_line(&lines, "piston_world:"),
+        "piston_world:minecraft:overworld:minecraft:overworld"
+    );
+
+    let (moved, lines) = piston_run(false);
+    assert!(moved, "the allowed push moves the block one step");
+    assert!(some_line(&lines, "piston:").contains("(6, 100, 5)"));
 }
 
 /// An entity blast is announced with its block list; a veto keeps every block, while the

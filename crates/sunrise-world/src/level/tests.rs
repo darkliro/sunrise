@@ -3,6 +3,7 @@
 //! `prepared_test_root::prepared_root` and fail, never skip, when they are absent (#7208).
 use super::*;
 use crate::chunk::BlockState;
+use crate::level::sink::{BorderRead, GameRuleRead, LevelRead, LevelSink, PistonMove, WeatherRead};
 use std::{
     collections::{HashMap, HashSet},
     sync::OnceLock,
@@ -110,6 +111,8 @@ pub(crate) struct TestLevel {
     /// `Level.getWorldBorder`, for `within_world_border`: centred on the
     /// origin at vanilla's default size unless a test moves it.
     pub border: sunrise_core::geometry::border::BorderGeometry,
+    /// The host's level sink, when a test installs one.
+    pub sink: Option<Box<dyn LevelSink>>,
 }
 impl TestLevel {
     pub(super) fn new(b: &Behaviours) -> Self {
@@ -161,7 +164,52 @@ impl TestLevel {
                 29_999_984,
             )
             .unwrap(),
+            sink: None,
         }
+    }
+}
+impl LevelRead for TestLevel {
+    fn world_id(&self) -> &str {
+        "minecraft:overworld"
+    }
+    fn block_name(&self, _pos: BlockPos) -> Option<&str> {
+        None
+    }
+    fn is_chunk_loaded(&self, _pos: BlockPos) -> bool {
+        true
+    }
+    fn highest_block_y(&self, x: i32, z: i32) -> i32 {
+        self.world_surface(x, z)
+    }
+    fn time(&self) -> i64 {
+        self.day_time
+    }
+    fn full_time(&self) -> i64 {
+        self.time
+    }
+    fn weather(&self) -> WeatherRead {
+        WeatherRead {
+            raining: false,
+            thundering: false,
+            clear_ticks: 0,
+            rain_ticks: 0,
+            thunder_ticks: 0,
+        }
+    }
+    fn difficulty(&self) -> i32 {
+        2
+    }
+    fn game_rule(&self, _rule: &str) -> Option<GameRuleRead> {
+        None
+    }
+    fn world_border(&self) -> Option<BorderRead> {
+        Some(BorderRead {
+            center: self.border.center(),
+            size: self.border.size(),
+        })
+    }
+    fn biome(&self, _pos: BlockPos) -> Option<&str> {
+        None
     }
 }
 impl crate::level::BlockEntityNeighbors for TestLevel {}
@@ -316,19 +364,37 @@ impl LevelAccess for TestLevel {
     ) -> bool {
         !self.closed_passage.contains(&(from, direction))
     }
+    fn level_sink(&self) -> Option<&dyn LevelSink> {
+        self.sink.as_deref()
+    }
     fn allow_piston_move(
         &self,
-        _piston: BlockPos,
+        piston: BlockPos,
         direction: Direction,
-        _extending: bool,
+        extending: bool,
         push: &[BlockPos],
         destroy: &[BlockPos],
     ) -> bool {
-        !push
+        let allowed = !push
             .iter()
             .flat_map(|&p| [p, update::rel(p, direction)])
             .chain(destroy.iter().copied())
-            .any(|p| self.guarded.contains(&p))
+            .any(|p| self.guarded.contains(&p));
+        if !allowed {
+            return false;
+        }
+        match self.sink.as_deref() {
+            Some(sink) => sink.piston_move(&PistonMove {
+                read: self,
+                piston,
+                direction,
+                extending,
+                sticky: false,
+                push,
+                destroy,
+            }),
+            None => true,
+        }
     }
     fn before_fire_odds(
         &self,
@@ -2524,6 +2590,41 @@ fn refused_piston_move_leaves_the_piston_retracted() {
     assert_eq!(w.get(BlockPos::new(1, 1, 0)), dirt);
     assert_eq!(w.get(BlockPos::new(2, 1, 0)), w.b().air());
     assert!(w.ticks.moving_pistons.is_empty());
+}
+
+struct RefusePush(BlockPos);
+
+impl LevelSink for RefusePush {
+    fn piston_move(&self, piston: &PistonMove<'_>) -> bool {
+        !piston.push.contains(&self.0)
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn refused_sink_piston_move_leaves_the_piston_retracted() {
+    let mut w = world!();
+    w.floor(0, 10, "stone");
+    let piston = w.id("piston", &[("facing", "east")]);
+    let block = w.id("redstone_block", &[]);
+    let dirt = w.id("dirt", &[]);
+    w.level.sink = Some(Box::new(RefusePush(BlockPos::new(1, 1, 0))));
+    w.set(BlockPos::new(0, 1, 0), piston);
+    w.set(BlockPos::new(1, 1, 0), dirt);
+    w.set(BlockPos::new(-1, 1, 0), block);
+    w.level.events.clear();
+    for _ in 0..4 {
+        w.full_tick();
+    }
+    assert_eq!(w.prop(BlockPos::new(0, 1, 0), "extended"), "false");
+    assert_eq!(w.get(BlockPos::new(1, 1, 0)), dirt);
+    assert_eq!(w.get(BlockPos::new(2, 1, 0)), w.b().air());
+    assert!(w.ticks.moving_pistons.is_empty());
+    let played = w.level.events.iter().any(|event| {
+        matches!(event, LevelEvent::Sound { pos, sound, .. }
+            if *pos == BlockPos::new(0, 1, 0) && &**sound == "minecraft:block.piston.extend")
+    });
+    assert!(!played, "a refused move plays no extend sound");
 }
 
 #[test]

@@ -427,6 +427,8 @@ pub mod launch_api;
 pub mod launch_options;
 #[path = "game/blocks/level_access.rs"]
 pub mod level_access;
+#[path = "game/blocks/level_read.rs"]
+pub mod level_read;
 #[path = "game/world/light_emission.rs"]
 pub mod light_emission;
 #[path = "game/modding/load_conditions.rs"]
@@ -971,6 +973,8 @@ pub struct GameLevel<'w> {
     pub attachment_decode_context: sunrise_mod_runtime::attachments::SharedCodecContext,
     pub positions: piston_carry_common::PositionState<'w>,
     pub border: &'w sunrise_core::geometry::border::BorderGeometry,
+    /// The host's level sink; None on a client or a game without plugins.
+    pub sink: Option<&'w (dyn sunrise_world::level::sink::LevelSink + 'w)>,
     pub world: &'w mut World,
     pub command_block_transition:
         Option<sunrise_gameplay_common::command_blocks::CommandBlockTransition>,
