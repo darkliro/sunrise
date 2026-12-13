@@ -726,7 +726,11 @@ fn engine_piston_retract_cancellation_keeps_the_piston_extended() {
             let control = record(game);
             piston_cycle(game, sticky, true, &control);
             let lines = control.lines();
-            let pulled = if sticky { "true:[(6, 100, 4)]" } else { "false:[]" };
+            let pulled = if sticky {
+                "true:[(6, 100, 4)]"
+            } else {
+                "false:[]"
+            };
             assert_eq!(
                 some_line(&lines, "piston_retract:"),
                 format!("piston_retract:6:100:6:North:{pulled}")
@@ -738,11 +742,7 @@ fn engine_piston_retract_cancellation_keeps_the_piston_extended() {
             };
             assert_eq!(
                 game.common.world.block(6, 100, 6),
-                piston_state(
-                    game,
-                    piston,
-                    &[("facing", "north"), ("extended", "true")]
-                ),
+                piston_state(game, piston, &[("facing", "north"), ("extended", "true")]),
                 "the vetoed retract keeps the piston extended"
             );
             let head = if sticky { "sticky" } else { "normal" };
