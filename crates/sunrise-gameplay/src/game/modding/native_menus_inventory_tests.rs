@@ -5,8 +5,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use sunrise_gameplay_common::game::lan_actions::MenuOpen;
 use crate::game::server_side::lan_crafting::MenuRemoval;
+use sunrise_gameplay_common::game::lan_actions::MenuOpen;
 use sunrise_level::chunk::Chunk;
 use sunrise_level::containers::BlockEntity;
 use sunrise_plugin_sdk::event::EventPriority;
@@ -105,7 +105,9 @@ fn record(game: &mut ServerGame<'_>) -> Arc<Control> {
         .unwrap()
         .hub
         .guests
-        .update(0, |guest| guest.sender = PlayerSender::new(tx, Arc::default()));
+        .update(0, |guest| {
+            guest.sender = PlayerSender::new(tx, Arc::default())
+        });
     let control = Arc::new(Control::default());
     game.plugin_host_mut()
         .plugins_mut()
@@ -120,9 +122,10 @@ fn record(game: &mut ServerGame<'_>) -> Arc<Control> {
 
 /// A single chest at `pos`, in a loaded chunk.
 fn chest(game: &mut ServerGame<'_>, pos: (i32, i32, i32)) {
-    game.world
-        .chunks
-        .insert((pos.0 >> 4, pos.2 >> 4), Arc::new(Chunk::empty(pos.0 >> 4, pos.2 >> 4)));
+    game.world.chunks.insert(
+        (pos.0 >> 4, pos.2 >> 4),
+        Arc::new(Chunk::empty(pos.0 >> 4, pos.2 >> 4)),
+    );
     let state = game
         .pack
         .assets
@@ -223,17 +226,53 @@ fn inventory_close_fires_once_per_removal() {
 #[test]
 fn menu_ids_map_to_their_inventory_kinds() {
     let at = Slots::Block((0, 64, 0));
-    assert_eq!(inventory_kind("minecraft:generic_9x1", at), InventoryKind::Chest(1));
-    assert_eq!(inventory_kind("minecraft:generic_9x3", at), InventoryKind::Chest(3));
-    assert_eq!(inventory_kind("minecraft:generic_9x6", at), InventoryKind::Chest(6));
-    assert_eq!(inventory_kind("minecraft:generic_3x3", at), InventoryKind::Dispenser);
-    assert_eq!(inventory_kind("minecraft:hopper", at), InventoryKind::Hopper);
-    assert_eq!(inventory_kind("minecraft:barrel", at), InventoryKind::Barrel);
-    assert_eq!(inventory_kind("minecraft:shulker_box", at), InventoryKind::ShulkerBox);
-    assert_eq!(inventory_kind("minecraft:furnace", at), InventoryKind::Furnace);
-    assert_eq!(inventory_kind("minecraft:crafting", at), InventoryKind::Workbench);
-    assert_eq!(inventory_kind("minecraft:merchant", Slots::Native), InventoryKind::Merchant);
-    assert_eq!(inventory_kind("sunrise:mount_inventory", Slots::Native), InventoryKind::Chest(3));
+    assert_eq!(
+        inventory_kind("minecraft:generic_9x1", at),
+        InventoryKind::Chest(1)
+    );
+    assert_eq!(
+        inventory_kind("minecraft:generic_9x3", at),
+        InventoryKind::Chest(3)
+    );
+    assert_eq!(
+        inventory_kind("minecraft:generic_9x6", at),
+        InventoryKind::Chest(6)
+    );
+    assert_eq!(
+        inventory_kind("minecraft:generic_3x3", at),
+        InventoryKind::Dispenser
+    );
+    assert_eq!(
+        inventory_kind("minecraft:hopper", at),
+        InventoryKind::Hopper
+    );
+    assert_eq!(
+        inventory_kind("minecraft:barrel", at),
+        InventoryKind::Barrel
+    );
+    assert_eq!(
+        inventory_kind("minecraft:shulker_box", at),
+        InventoryKind::ShulkerBox
+    );
+    assert_eq!(
+        inventory_kind("minecraft:furnace", at),
+        InventoryKind::Furnace
+    );
+    assert_eq!(
+        inventory_kind("minecraft:crafting", at),
+        InventoryKind::Workbench
+    );
+    assert_eq!(
+        inventory_kind("minecraft:merchant", Slots::Native),
+        InventoryKind::Merchant
+    );
+    assert_eq!(
+        inventory_kind("sunrise:mount_inventory", Slots::Native),
+        InventoryKind::Chest(3)
+    );
     // The ender chest shares `generic_9x3` with chests; its slots decide.
-    assert_eq!(inventory_kind("minecraft:generic_9x3", Slots::Ender), InventoryKind::EnderChest);
+    assert_eq!(
+        inventory_kind("minecraft:generic_9x3", Slots::Ender),
+        InventoryKind::EnderChest
+    );
 }

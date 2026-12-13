@@ -1,0 +1,5 @@
+# #D4: the level sink growth and vine-spread tests read the prepared block tables.
+sunrise-world level::tick::grow_spread_tests::a_vetoed_crop_growth_leaves_the_old_state lib daily resources
+sunrise-world level::tick::grow_spread_tests::an_allowed_crop_growth_writes_the_new_state lib daily resources
+sunrise-world level::tick::grow_spread_tests::a_vetoed_vine_spread_leaves_the_target_empty lib daily resources
+sunrise-world level::tick::grow_spread_tests::an_allowed_vine_spread_writes_the_target lib daily resources

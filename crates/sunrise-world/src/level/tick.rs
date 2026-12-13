@@ -493,18 +493,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         }
                         if height < 3 && self.level.crop_grow_pre(pos, state, true) {
                             let age = b.table.int(state, p.age);
-                            let grown = self.grow(
-                                b.table.name(state),
-                                [above(pos), pos],
-                                |sim| {
-                                    if age == 15 {
-                                        sim.set_block_and_update(above(pos), b.default_of(block));
-                                        sim.set_block(pos, b.table.set_int(state, p.age, 0), 260);
-                                    } else {
-                                        sim.set_block(pos, b.table.set_int(state, p.age, age + 1), 260);
-                                    }
-                                },
-                            );
+                            let grown = self.grow(b.table.name(state), [above(pos), pos], |sim| {
+                                if age == 15 {
+                                    sim.set_block_and_update(above(pos), b.default_of(block));
+                                    sim.set_block(pos, b.table.set_int(state, p.age, 0), 260);
+                                } else {
+                                    sim.set_block(pos, b.table.set_int(state, p.age, age + 1), 260);
+                                }
+                            });
                             if grown && age == 15 {
                                 self.level.crop_grow_post(above(pos), state);
                             }
@@ -597,7 +593,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             if to == from {
                 continue;
             }
-            let (Some(sink), Some(read)) = (self.level.level_sink(), self.level.level_read()) else {
+            let (Some(sink), Some(read)) = (self.level.level_sink(), self.level.level_read())
+            else {
                 return true;
             };
             if !sink.grow(&Grow {
@@ -1468,7 +1465,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         && self.is_empty_block(cw_test)
                         && self.multiface_can_attach_at(rel(pos, cw), opposite)
                     {
-                        let next = b.table
+                        let next = b
+                            .table
                             .set_bool(default, self.direction_prop(opposite), true);
                         if self.vine_spreads_to(pos, cw_test, next) {
                             self.set_block(cw_test, next, 2);
@@ -1477,7 +1475,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         && self.is_empty_block(ccw_test)
                         && self.multiface_can_attach_at(rel(pos, ccw), opposite)
                     {
-                        let next = b.table
+                        let next = b
+                            .table
                             .set_bool(default, self.direction_prop(opposite), true);
                         if self.vine_spreads_to(pos, ccw_test, next) {
                             self.set_block(ccw_test, next, 2);
@@ -2503,10 +2502,7 @@ mod grow_spread_tests {
         assert_ne!(to, POS);
         assert!(is_vine(f, to_state));
         assert_eq!(level.block_state(to), air);
-        assert_eq!(
-            level.blocks.values().filter(|&&s| is_vine(f, s)).count(),
-            1
-        );
+        assert_eq!(level.blocks.values().filter(|&&s| is_vine(f, s)).count(), 1);
     }
 
     #[test]
@@ -2525,9 +2521,6 @@ mod grow_spread_tests {
         assert_eq!(from, POS);
         assert_ne!(to, POS);
         assert_eq!(level.block_state(to), to_state);
-        assert_eq!(
-            level.blocks.values().filter(|&&s| is_vine(f, s)).count(),
-            2
-        );
+        assert_eq!(level.blocks.values().filter(|&&s| is_vine(f, s)).count(), 2);
     }
 }
