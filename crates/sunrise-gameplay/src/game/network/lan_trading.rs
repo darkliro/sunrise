@@ -104,6 +104,17 @@ impl crate::game::ServerGame<'_> {
             self.merchant_closed(&mut state);
             return;
         }
+        // The mods may veto the inventory before it shows; the open menu stays open.
+        if !self.inventory_open(
+            conn,
+            "minecraft:merchant",
+            sunrise_sim::lan::menu::Slots::Native,
+            None,
+            state.mob,
+        ) {
+            self.merchant_closed(&mut state);
+            return;
+        }
         self.guest_replace_menu(conn, false, |game| {
             let Some(window) = game
                 .server

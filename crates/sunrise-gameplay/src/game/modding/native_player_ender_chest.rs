@@ -159,6 +159,10 @@ impl crate::game::ServerGame<'_> {
         {
             return false;
         }
+        // The mods may veto the inventory before it shows; the open ender chest stays open.
+        if !self.inventory_open(conn, MENU, Slots::Ender, None, None) {
+            return false;
+        }
         self.guest_replace_menu(conn, true, |game| {
             let Some(host) = game.server.lan.as_mut() else {
                 return false;

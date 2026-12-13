@@ -31,6 +31,9 @@ pub struct GuestMenus {
     pub(in crate::game) hub: MenuOwner<()>,
     /// The successful open already announced to mods, retained through a loan of `GuestPlay`.
     pub(in crate::game) menu_heard: Option<HeardMenu>,
+    /// The inventory the open announced, recorded only while a plugin hears the close event;
+    /// the close event repeats it once per removal.
+    pub(in crate::game) menu_inventory: Option<super::native_menus::InventoryKey>,
     /// Installed from the start of `removed` until the general Close returns.
     pub(in crate::game) closing: bool,
     /// The storage a mod backed its open menu's slots with (`MenuRef::back_slots`);

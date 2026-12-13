@@ -223,6 +223,11 @@ impl crate::game::ServerGame<'_> {
         if cancel {
             return MenuOpen::Refused;
         }
+        // The mods may veto the inventory before it shows; the menu that was open stays
+        // open and the refusal is the click's.
+        if !self.inventory_open(conn, menu, slots, Some(pos), None) {
+            return MenuOpen::Cancelled;
+        }
         // ServerPlayer.openMenu closes the menu that was open.
         let previous_window = self.server.lan.as_ref().and_then(|host| {
             super::super::native_menus::open_menu_of(host, conn).map(|(window, ..)| window)
@@ -420,6 +425,11 @@ impl crate::game::ServerGame<'_> {
                 None => Some(MenuOpen::Refused),
             }
         };
+        // The mods may veto the inventory before it shows; the menu that was open stays open.
+        let denied = denied.or_else(|| {
+            (!self.inventory_open(conn, menu, slots, Some(pos), Some(pos.2.max(0) as u32)))
+                .then_some(MenuOpen::Cancelled)
+        });
         if let Some(denied) = denied {
             let viewed = self.server.lan.as_ref().is_some_and(|host| {
                 host.hub

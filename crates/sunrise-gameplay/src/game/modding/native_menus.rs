@@ -7,10 +7,17 @@ use mod_api::{MenuRef, MenuReplace, ModMenuOpen};
 use sunrise_core::nbt::Tag;
 use sunrise_game_data::text::Text;
 use sunrise_gameplay_common::game::api_values::TryIntoEngine;
+use sunrise_gameplay_common::game::minecarts::CART_KEY_Y;
 use sunrise_gameplay_common::game::native_menu_data::{ContainerPos, HeardMenu};
 use sunrise_gameplay_common::game::native_menu_ids::MOUNT_MENU;
 use sunrise_items::items::ItemStack;
 use sunrise_level::containers::ModMenuType;
+use sunrise_plugin_sdk::entity::EntityId;
+use sunrise_plugin_sdk::event::Cancellable;
+use sunrise_plugin_sdk::events::inventory::{InventoryCloseEvent, InventoryOpenEvent};
+use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, WorldId};
+use sunrise_plugin_sdk::inventory::{InventoryHolder, InventoryKind};
+use sunrise_plugin_sdk::spatial::BlockPos as SdkBlockPos;
 use sunrise_sim::lan::{
     data::component_nbt,
     menu::{Menu, NativeMenuEvent, Slots},
@@ -30,6 +37,93 @@ pub(in crate::game::server_side) fn native_menu_inventory_slot(
         0..27 => Some(n + 9),
         27..36 => Some(n - 27),
         _ => None,
+    }
+}
+
+/// The inventory a menu shows, recorded when its open is announced so the close event
+/// names the same inventory.
+pub(in crate::game) struct InventoryKey {
+    pub window: i32,
+    pub menu: Box<str>,
+    pub slots: Slots,
+    pub pos: Option<(i32, i32, i32)>,
+    pub entity: Option<u32>,
+}
+
+/// The `InventoryKind` a menu registry id shows. An ender chest shares `generic_9x3` with
+/// chests, so its slots decide; a content mod's id falls back to its declared row count.
+fn inventory_kind(menu: &str, slots: Slots) -> InventoryKind {
+    if slots == Slots::Ender {
+        return InventoryKind::EnderChest;
+    }
+    match menu {
+        "minecraft:generic_9x1" => InventoryKind::Chest(1),
+        "minecraft:generic_9x2" => InventoryKind::Chest(2),
+        "minecraft:generic_9x3" => InventoryKind::Chest(3),
+        "minecraft:generic_9x4" => InventoryKind::Chest(4),
+        "minecraft:generic_9x5" => InventoryKind::Chest(5),
+        "minecraft:generic_9x6" => InventoryKind::Chest(6),
+        "minecraft:generic_3x3" => InventoryKind::Dispenser,
+        "minecraft:anvil" => InventoryKind::Anvil,
+        "minecraft:barrel" => InventoryKind::Barrel,
+        "minecraft:beacon" => InventoryKind::Beacon,
+        "minecraft:blast_furnace" => InventoryKind::BlastFurnace,
+        "minecraft:brewing_stand" => InventoryKind::Brewing,
+        "minecraft:cartography_table" => InventoryKind::Cartography,
+        "minecraft:crafting" => InventoryKind::Workbench,
+        "minecraft:crafter_3x3" => InventoryKind::Crafter,
+        "minecraft:enchantment" => InventoryKind::Enchanting,
+        "minecraft:furnace" => InventoryKind::Furnace,
+        "minecraft:grindstone" => InventoryKind::Grindstone,
+        "minecraft:hopper" => InventoryKind::Hopper,
+        "minecraft:lectern" => InventoryKind::Lectern,
+        "minecraft:loom" => InventoryKind::Loom,
+        "minecraft:merchant" => InventoryKind::Merchant,
+        "minecraft:shulker_box" => InventoryKind::ShulkerBox,
+        "minecraft:smithing" => InventoryKind::Smithing,
+        "minecraft:smoker" => InventoryKind::Smoker,
+        "minecraft:stonecutter" => InventoryKind::Stonecutter,
+        // `HorseInventoryMenu` is a chest to Bukkit, with three columns of storage.
+        MOUNT_MENU => InventoryKind::Chest(3),
+        _ => {
+            let slots =
+                sunrise_level::containers::mod_menu_type(menu).map_or(27, |kind| kind.slots);
+            InventoryKind::Chest(slots.div_ceil(9).clamp(1, 6) as u8)
+        }
+    }
+}
+
+/// The holder an inventory event names: the block, the vehicle or merchant entity the engine
+/// knows, the player's own ender chest, or a custom inventory attributed to the engine.
+fn inventory_holder(
+    world: &WorldId,
+    player: PlayerId,
+    menu: &str,
+    slots: Slots,
+    pos: Option<(i32, i32, i32)>,
+    entity: Option<u32>,
+) -> InventoryHolder {
+    if let Some(entity) = entity {
+        return InventoryHolder::Entity(EntityId::new(u64::from(entity)));
+    }
+    let block = |pos: (i32, i32, i32)| InventoryHolder::Block {
+        world: world.clone(),
+        pos: SdkBlockPos::new(pos.0, pos.1, pos.2),
+    };
+    match slots {
+        Slots::Ender => pos.map_or(InventoryHolder::Player(player), block),
+        Slots::Block(key) if key.1 == CART_KEY_Y => {
+            InventoryHolder::Entity(EntityId::new(u64::from(key.2.max(0) as u32)))
+        }
+        Slots::Block(key) => block(key),
+        Slots::Double(first, _) => block(first),
+        Slots::Native => pos.map_or_else(
+            || InventoryHolder::Custom {
+                plugin: "sunrise".into(),
+                tag: menu.into(),
+            },
+            block,
+        ),
     }
 }
 
@@ -205,6 +299,9 @@ impl crate::game::ServerGame<'_> {
             extra,
             content,
         } = open;
+        if !self.inventory_open(conn, &menu, Slots::Native, pos, None) {
+            return None;
+        }
         self.guest_replace_menu(conn, replace == MenuReplace::CloseFirst, |game| {
             let gi = game.guest_index(conn)?;
             // The first contents show the player's own inventory and cursor, in their turn too.
@@ -554,10 +651,91 @@ pub fn open_menu_of(host: &LanHost, conn: u32) -> Option<(i32, &str, Option<[i32
 
 /// Where the game calls the menu hook points.
 impl crate::game::ServerGame<'_> {
+    /// `InventoryOpenEvent` for the inventory `conn` is about to open, asked before the menu
+    /// that was open closes, so a cancelled open keeps it (no client flicker). False when a
+    /// listener refused the open; a dispatch that never reached the bus lets it open.
+    pub(in crate::game) fn inventory_open(
+        &mut self,
+        conn: u32,
+        menu: &str,
+        slots: Slots,
+        pos: Option<(i32, i32, i32)>,
+        entity: Option<u32>,
+    ) -> bool {
+        if !self.plugin_host().event_listeners::<InventoryOpenEvent>() {
+            return true;
+        }
+        let Some(host) = self.server.lan.as_ref() else {
+            return true;
+        };
+        let Some(guest) = host.hub.guest(conn) else {
+            return true;
+        };
+        // The window the install is about to allocate (`ServerPlayer.nextContainerCounter`).
+        let (uuid, window) = (guest.uuid, guest.next_window % 100 + 1);
+        let world = self.plugin_world_id();
+        let player = PlayerId::new(uuid);
+        let mut event = InventoryOpenEvent {
+            player,
+            inventory_id: InventoryId::new(u64::from(window.max(0) as u32)),
+            inventory_kind: inventory_kind(menu, slots),
+            holder: Some(inventory_holder(&world, player, menu, slots, pos, entity)),
+            cancelled: false,
+        };
+        let dispatched = if self.server.lan_acting == Some(conn) {
+            self.plugin_dispatch(&mut event)
+        } else {
+            self.as_guest(conn, |game| game.plugin_dispatch(&mut event))
+                .unwrap_or(false)
+        };
+        !dispatched || !event.is_cancelled()
+    }
+
+    /// `InventoryCloseEvent` for the menu `inventory` names, once per removal. It cannot be
+    /// refused; a guest with no turn left is told without a body swap.
+    fn inventory_close(&mut self, conn: u32, inventory: &InventoryKey) {
+        if !self.plugin_host().event_listeners::<InventoryCloseEvent>() {
+            return;
+        }
+        let Some(uuid) = self
+            .server
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .map(|guest| guest.uuid)
+        else {
+            return;
+        };
+        let world = self.plugin_world_id();
+        let player = PlayerId::new(uuid);
+        let mut event = InventoryCloseEvent {
+            player,
+            inventory_id: InventoryId::new(u64::from(inventory.window.max(0) as u32)),
+            inventory_kind: inventory_kind(&inventory.menu, inventory.slots),
+            holder: Some(inventory_holder(
+                &world,
+                player,
+                &inventory.menu,
+                inventory.slots,
+                inventory.pos,
+                inventory.entity,
+            )),
+        };
+        if self.server.lan_acting == Some(conn) {
+            self.plugin_dispatch(&mut event);
+        } else if self
+            .as_guest(conn, |game| game.plugin_dispatch(&mut event))
+            .is_none()
+        {
+            self.plugin_dispatch(&mut event);
+        }
+    }
+
     /// `ServerPlayer.openMenu` / `openHorseInventory`: called only after
     /// constructing the menu, queuing its open packet and sending full contents.
     /// Remember it before dispatch so a hook can close it synchronously.
     pub fn player_menu_opening(&mut self, conn: u32) {
+        let close_heard = self.plugin_host().event_listeners::<InventoryCloseEvent>();
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
@@ -567,6 +745,30 @@ impl crate::game::ServerGame<'_> {
         let Some(guest) = host.hub.guest(conn) else {
             return;
         };
+        // The entity a game-run menu belongs to, while its record is still installed.
+        let entity = match menu {
+            "minecraft:merchant" => host
+                .menus
+                .get(&conn)
+                .and_then(|menus| menus.merchant.as_ref())
+                .and_then(|merchant| merchant.merchant.mob),
+            MOUNT_MENU => host
+                .play
+                .get(&conn)
+                .and_then(|play| play.mount_window.as_ref())
+                .map(|mount| mount.mob),
+            _ => None,
+        };
+        let inventory = close_heard.then(|| InventoryKey {
+            window,
+            menu: menu.into(),
+            slots: guest.menu.as_ref().map_or_else(
+                || pos.map_or(Slots::Native, |[x, y, z]| Slots::Block((x, y, z))),
+                |open| open.slots,
+            ),
+            pos: pos.map(|[x, y, z]| (x, y, z)),
+            entity,
+        });
         let menu = HeardMenu {
             window,
             generation: guest.menu_generation,
@@ -577,7 +779,9 @@ impl crate::game::ServerGame<'_> {
                 .as_ref()
                 .and_then(|menu| menu.block_openers.clone()),
         };
-        host.menus.entry(conn).or_default().menu_heard = Some(menu.clone());
+        let menus = host.menus.entry(conn).or_default();
+        menus.menu_heard = Some(menu.clone());
+        menus.menu_inventory = inventory;
         self.player_menu_changed(conn, menu, true);
     }
 
@@ -596,6 +800,19 @@ impl crate::game::ServerGame<'_> {
                     .take_if(|menu| menu.window == window && menu.generation == generation)
             });
         if let Some(old) = heard {
+            let inventory = self
+                .server
+                .lan
+                .as_mut()
+                .and_then(|host| host.menus.get_mut(&conn))
+                .and_then(|menus| {
+                    menus
+                        .menu_inventory
+                        .take_if(|inventory| inventory.window == old.window)
+                });
+            if let Some(inventory) = inventory {
+                self.inventory_close(conn, &inventory);
+            }
             self.player_menu_changed(conn, old, false);
         }
     }
@@ -863,3 +1080,7 @@ use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
 use sunrise_gameplay_common::game::native_menu_refs_common::NativeMenuRefsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_server::NativeServerGameExt1 as _;
+
+#[cfg(test)]
+#[path = "native_menus_inventory_tests.rs"]
+mod inventory_events;

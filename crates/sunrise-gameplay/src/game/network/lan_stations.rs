@@ -53,6 +53,16 @@ impl ServerGame<'_> {
         if self.guest_may_open(conn, menu_type, Some(station.pos)) != Some(true) {
             return true;
         }
+        // The mods may veto the inventory before it shows; the open menu stays open.
+        if !self.inventory_open(
+            conn,
+            menu_type,
+            sunrise_sim::lan::menu::Slots::Block((station.pos[0], station.pos[1], station.pos[2])),
+            Some((station.pos[0], station.pos[1], station.pos[2])),
+            None,
+        ) {
+            return true;
+        }
         self.guest_replace_menu(conn, false, |game| {
             let title = sunrise_protocol::text::translatable(station.kind.title_key(), &[]);
             let Some(window) = game
@@ -317,6 +327,16 @@ impl ServerGame<'_> {
     pub(in crate::game) fn lan_open_lectern(&mut self, conn: u32, key: (i32, i32, i32)) {
         if self.guest_may_open(conn, "minecraft:lectern", Some([key.0, key.1, key.2])) != Some(true)
         {
+            return;
+        }
+        // The mods may veto the inventory before it shows; the open menu stays open.
+        if !self.inventory_open(
+            conn,
+            "minecraft:lectern",
+            sunrise_sim::lan::menu::Slots::Block(key),
+            Some(key),
+            None,
+        ) {
             return;
         }
         self.guest_replace_menu(conn, false, |game| {

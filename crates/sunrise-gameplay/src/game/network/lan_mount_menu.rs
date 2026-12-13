@@ -57,6 +57,16 @@ impl crate::game::ServerGame<'_> {
         if self.guest_may_open(conn, "minecraft:horse_inventory", None) != Some(true) {
             return;
         }
+        // The mods may veto the inventory before it shows; the open menu stays open.
+        if !self.inventory_open(
+            conn,
+            sunrise_gameplay_common::game::native_menu_ids::MOUNT_MENU,
+            sunrise_sim::lan::menu::Slots::Native,
+            None,
+            Some(mob),
+        ) {
+            return;
+        }
         self.guest_replace_menu(conn, false, |game| {
             let Some(host) = game.server.lan.as_mut() else {
                 return;

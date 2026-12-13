@@ -1833,6 +1833,16 @@ impl crate::game::ServerGame<'_> {
         if self.guest_may_open(conn, "minecraft:crafting", Some(pos)) != Some(true) {
             return;
         }
+        // The mods may veto the inventory before it shows; the open menu stays open.
+        if !self.inventory_open(
+            conn,
+            "minecraft:crafting",
+            sunrise_sim::lan::menu::Slots::Block((pos[0], pos[1], pos[2])),
+            Some((pos[0], pos[1], pos[2])),
+            None,
+        ) {
+            return;
+        }
         self.guest_replace_menu(conn, false, |game| {
             let Some(host) = game.server.lan.as_mut() else {
                 return;
