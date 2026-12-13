@@ -13,7 +13,9 @@ use sunrise_plugin_sdk::events::block::{
 };
 use sunrise_plugin_sdk::identity::WorldId;
 use sunrise_plugin_sdk::item::MaterialId;
-use sunrise_plugin_sdk::level::{LevelContext, dispatch_level_event};
+use sunrise_plugin_sdk::level::{
+    LevelContext, LevelServerContext, TestLevelServer, dispatch_level_event,
+};
 use sunrise_plugin_sdk::spatial::BlockPos as SdkBlockPos;
 use sunrise_plugin_sdk::world::BlockState;
 use sunrise_world::level::sink::{
@@ -39,6 +41,7 @@ impl PluginLevelSink {
         let mut level = SinkLevelContext {
             read,
             world: &self.world,
+            server: Some(&self.server),
         };
         let dispatched = catch_unwind(AssertUnwindSafe(|| {
             dispatch_level_event(&self.bus, &mut level, &mut event)
@@ -62,7 +65,12 @@ pub(in crate::game) fn observe_level_event<E: 'static>(
         return false;
     }
     let mut event = event();
-    let mut level = SinkLevelContext { read, world };
+    // This free function has no sink handle, so it cannot lend the world's server state.
+    let mut level = SinkLevelContext {
+        read,
+        world,
+        server: None,
+    };
     // Fail open: a panicking or over-budget listener never blocks the world.
     catch_unwind(AssertUnwindSafe(|| {
         let _ = dispatch_level_event(bus, &mut level, &mut event);
@@ -196,6 +204,8 @@ impl LevelSink for PluginLevelSink {
 struct SinkLevelContext<'a> {
     read: &'a dyn LevelRead,
     world: &'a WorldId,
+    /// The sink's world-scoped server state; `None` for the free observation path.
+    server: Option<&'a TestLevelServer>,
 }
 
 impl LevelContext for SinkLevelContext<'_> {
@@ -262,6 +272,16 @@ impl LevelContext for SinkLevelContext<'_> {
 
     fn biome(&self, pos: SdkBlockPos) -> Option<&str> {
         self.read.biome(engine_pos(pos))
+    }
+
+    fn with_server(&mut self, f: &mut dyn FnMut(&mut dyn LevelServerContext)) -> bool {
+        let Some(server) = self.server else {
+            return false;
+        };
+        // One lock for this call only: `f` runs inside the guard and the guard drops on return,
+        // so no later dispatch (or scheduled task) can meet a state lock this one left held.
+        server.with_capability(f);
+        true
     }
 }
 
@@ -332,7 +352,250 @@ fn block_face_between(from: BlockPos, to: BlockPos) -> BlockFace {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use sunrise_core::position::BlockPos;
+    use sunrise_plugin_sdk::component::Component;
+    use sunrise_plugin_sdk::event::EventPriority;
+    use sunrise_plugin_sdk::events::block::LeavesDecayEvent;
+    use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
+    use sunrise_plugin_sdk::level::LevelServerContext;
     use sunrise_world::level::LevelAccess as _;
+    use sunrise_world::level::sink::{
+        BorderRead, Decay, GameRuleRead, LevelRead, LevelSink, WeatherRead,
+    };
+    use sunrise_world::registry::BlockStateId;
+
+    use super::PluginLevelSink;
+
+    use crate::game::plugin_host::SunrisePluginHost;
+
+    struct FakeRead;
+
+    impl LevelRead for FakeRead {
+        fn world_id(&self) -> &str {
+            "overworld"
+        }
+        fn block_name(&self, _pos: BlockPos) -> Option<&str> {
+            None
+        }
+        fn block_name_of(&self, _state: BlockStateId) -> Option<&str> {
+            None
+        }
+        fn is_chunk_loaded(&self, _pos: BlockPos) -> bool {
+            false
+        }
+        fn highest_block_y(&self, _x: i32, _z: i32) -> i32 {
+            64
+        }
+        fn time(&self) -> i64 {
+            6_000
+        }
+        fn full_time(&self) -> i64 {
+            12_000
+        }
+        fn weather(&self) -> WeatherRead {
+            WeatherRead {
+                raining: false,
+                thundering: false,
+                clear_ticks: 0,
+                rain_ticks: 0,
+                thunder_ticks: 0,
+            }
+        }
+        fn difficulty(&self) -> i32 {
+            2
+        }
+        fn game_rule(&self, _rule: &str) -> Option<GameRuleRead> {
+            None
+        }
+        fn world_border(&self) -> Option<BorderRead> {
+            None
+        }
+        fn biome(&self, _pos: BlockPos) -> Option<&str> {
+            None
+        }
+    }
+
+    fn decay(sink: &PluginLevelSink) {
+        let read = FakeRead;
+        assert!(sink.decay(&Decay {
+            read: &read,
+            pos: BlockPos::new(1, 64, 1),
+        }));
+    }
+
+    fn subscribe_level(
+        host: &mut SunrisePluginHost,
+        handler: impl Fn(&mut LeavesDecayEvent, &mut dyn sunrise_plugin_sdk::level::LevelContext)
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        let mut ctx = host.plugin_context("l5-level-server");
+        ctx.subscribe_level::<LeavesDecayEvent>(EventPriority::Normal, handler);
+    }
+
+    #[test]
+    fn level_handler_broadcasts_sends_and_schedules_through_with_server() {
+        let world = WorldId::new("overworld").unwrap();
+        let alice = PlayerId::new(7);
+        let mut host = SunrisePluginHost::new_empty();
+        let reached = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&reached);
+        let handler_world = world.clone();
+        subscribe_level(&mut host, move |_event, level| {
+            let hit = level.with_server(&mut |server| {
+                assert_eq!(server.world_id(), &handler_world);
+                assert_eq!(
+                    server.players_in_world(),
+                    vec![PlayerRef::new(alice, "Alice")]
+                );
+                server.broadcast(&Component::text("hello"));
+                assert!(
+                    server
+                        .send_component(alice, &Component::text("direct"))
+                        .is_ok()
+                );
+                assert!(
+                    server
+                        .send_plugin_message(alice, "sunrise:test", b"payload")
+                        .is_ok()
+                );
+                assert!(
+                    server
+                        .schedule(
+                            "l5-level-server",
+                            2,
+                            Box::new(|server: &mut dyn LevelServerContext| {
+                                server.broadcast(&Component::text("later"));
+                            }),
+                        )
+                        .is_ok()
+                );
+            });
+            seen.lock().unwrap().push(hit);
+        });
+        let sink = PluginLevelSink::new(host.runtime().event_bus().clone(), world);
+        sink.server
+            .with_state(|state| state.add_player(alice, "Alice"));
+
+        decay(&sink);
+
+        assert_eq!(*reached.lock().unwrap(), vec![true]);
+        assert_eq!(sink.server.with_state(|state| state.broadcasts().len()), 1);
+        assert_eq!(
+            sink.server
+                .with_state(|state| state.sent_components(alice).map(|sent| sent.len())),
+            Some(2)
+        );
+        assert_eq!(
+            sink.server.with_state(|state| state.plugin_messages().len()),
+            1
+        );
+        assert_eq!(
+            sink.server.with_state(|state| state.pending_tasks().len()),
+            1
+        );
+        assert_eq!(sink.server.with_state(|state| state.advance_ticks(2)), 1);
+        assert_eq!(sink.server.with_state(|state| state.broadcasts().len()), 2);
+        assert_eq!(sink.bus.dispatch_depth(), 0);
+    }
+
+    #[test]
+    fn with_server_cannot_reach_a_player_in_another_world() {
+        let overworld = WorldId::new("overworld").unwrap();
+        let nether = WorldId::new("the_nether").unwrap();
+        let alice = PlayerId::new(1);
+        let bob = PlayerId::new(2);
+        let mut host = SunrisePluginHost::new_empty();
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&outcomes);
+        subscribe_level(&mut host, move |_event, level| {
+            level.with_server(&mut |server| {
+                let record = |value| seen.lock().unwrap().push(value);
+                record(server.players_in_world() == vec![PlayerRef::new(alice, "Alice")]);
+                record(
+                    server
+                        .send_component(bob, &Component::text("cross"))
+                        .is_err(),
+                );
+                record(
+                    server
+                        .send_plugin_message(bob, "sunrise:test", b"x")
+                        .is_err(),
+                );
+                server.broadcast(&Component::text("local"));
+            });
+        });
+        let sink = PluginLevelSink::new(host.runtime().event_bus().clone(), overworld);
+        let other = PluginLevelSink::new(sunrise_plugin_sdk::event::EventBus::new(), nether);
+        sink.server
+            .with_state(|state| state.add_player(alice, "Alice"));
+        other
+            .server
+            .with_state(|state| state.add_player(bob, "Bob"));
+
+        decay(&sink);
+
+        assert_eq!(*outcomes.lock().unwrap(), vec![true, true, true]);
+        assert_eq!(sink.server.with_state(|state| state.broadcasts().len()), 1);
+        assert_eq!(
+            sink.server
+                .with_state(|state| state.sent_components(alice).map(|sent| sent.len())),
+            Some(1)
+        );
+        assert_eq!(other.server.with_state(|state| state.broadcasts().len()), 0);
+        assert_eq!(
+            other
+                .server
+                .with_state(|state| state.sent_components(bob).map(|sent| sent.len())),
+            Some(0)
+        );
+        assert!(
+            other
+                .server
+                .with_state(|state| state.plugin_messages().is_empty())
+        );
+    }
+
+    #[test]
+    fn repeated_dispatch_does_not_leave_the_state_lock_held() {
+        let world = WorldId::new("overworld").unwrap();
+        let alice = PlayerId::new(3);
+        let mut host = SunrisePluginHost::new_empty();
+        let dispatches = Arc::new(Mutex::new(0usize));
+        let count = Arc::clone(&dispatches);
+        subscribe_level(&mut host, move |_event, level| {
+            assert!(level.with_server(&mut |server| {
+                server.broadcast(&Component::text("each"));
+                assert!(
+                    server
+                        .schedule(
+                            "l5-level-server",
+                            1,
+                            Box::new(|server: &mut dyn LevelServerContext| {
+                                server.broadcast(&Component::text("tick"));
+                            }),
+                        )
+                        .is_ok()
+                );
+            }));
+            *count.lock().unwrap() += 1;
+        });
+        let sink = PluginLevelSink::new(host.runtime().event_bus().clone(), world);
+        sink.server
+            .with_state(|state| state.add_player(alice, "Alice"));
+
+        for _ in 0..8 {
+            decay(&sink);
+        }
+
+        assert_eq!(*dispatches.lock().unwrap(), 8);
+        assert_eq!(sink.bus.dispatch_depth(), 0);
+        assert_eq!(sink.server.with_state(|state| state.advance_ticks(1)), 8);
+        assert_eq!(sink.server.with_state(|state| state.broadcasts().len()), 16);
+    }
 
     #[test]
     fn game_level_offers_itself_as_the_level_read() {
