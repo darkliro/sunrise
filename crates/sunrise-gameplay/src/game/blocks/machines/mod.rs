@@ -27,6 +27,11 @@ use sunrise_items::items::ItemStack;
 #[cfg(test)]
 use sunrise_level::containers::ModContainer;
 use sunrise_level::containers::{BlockEntity, HOPPER_SLOTS};
+use sunrise_plugin_sdk::entity::EntityId;
+use sunrise_plugin_sdk::events::inventory::InventoryMoveItemEvent;
+use sunrise_plugin_sdk::inventory::{InventoryHolder, InventoryKind};
+use sunrise_plugin_sdk::item::{ItemStack as SdkItemStack, MaterialId};
+use sunrise_plugin_sdk::spatial::BlockPos as SdkBlockPos;
 use sunrise_sim::save;
 use sunrise_world::{level::LevelAccess, registry::BlockStateId};
 
@@ -89,6 +94,13 @@ pub(in crate::game) enum MoveIn {
     /// A fitting slot failed to take the stack; a pull must abort.
     Blocked,
     Moved,
+}
+
+/// One side of a container move, as the SDK `InventoryMoveItemEvent` reports it.
+struct MoveEnd {
+    kind: InventoryKind,
+    holder: Option<InventoryHolder>,
+    slot: Option<usize>,
 }
 
 /// The API snapshots for one take transfer (a hopper's pull, one extract): the source
@@ -958,15 +970,36 @@ impl ServerGame<'_> {
         .unwrap_or(0)
     }
     /// `InventoryMoveItemEvent` for `item` going from `source` to `destination`, where one end
-    /// is a capability part: whether a mod canceled the move.
+    /// is a capability part: whether a mod or a plugin canceled the move.
     pub(in crate::game::server_side) fn part_move_canceled(
         &mut self,
         source: [i32; 3],
         destination: [i32; 3],
         item: &str,
+        count: u32,
     ) -> bool {
+        let native = mod_api::__private::listened(mod_api::HookId::InventoryMoveItem);
+        let sdk = self.plugin_host.event_listeners::<InventoryMoveItemEvent>();
+        if !native && !sdk {
+            return false;
+        }
         let mut cancel = false;
-        self.native_inventory_move_item(source, destination, item, &mut cancel);
+        if native {
+            self.native_inventory_move_item(source, destination, item, &mut cancel);
+        }
+        if sdk && !cancel {
+            let source = MoveEnd {
+                kind: self.inventory_kind_at(source),
+                holder: Some(self.block_holder(source)),
+                slot: None,
+            };
+            let destination = MoveEnd {
+                kind: self.inventory_kind_at(destination),
+                holder: Some(self.block_holder(destination)),
+                slot: None,
+            };
+            cancel = self.plugin_inventory_move_canceled(source, destination, item, count);
+        }
         cancel
     }
     /// Whether the container a dropper faces is full on `side`, by the checks a hopper makes
@@ -978,20 +1011,50 @@ impl ServerGame<'_> {
         }
     }
     /// `InventoryMoveItemEvent` for the item a dropper at `source` is about to move into the
-    /// container at `destination`: whether a mod canceled the move.
+    /// container at `destination`: whether a mod or a plugin canceled the move.
     pub(in crate::game::server_side) fn dropper_move_canceled(
-        &self,
-        source: (i32, i32, i32),
-        destination: (i32, i32, i32),
+        &mut self,
+        source: &View,
+        destination: &ContainerTarget<'_>,
+        target: Pos,
         item: &str,
+        count: u32,
+        slot: usize,
     ) -> bool {
+        let native = mod_api::__private::listened(mod_api::HookId::InventoryMoveItem);
+        let sdk = self.plugin_host.event_listeners::<InventoryMoveItemEvent>();
+        if !native && !sdk {
+            return false;
+        }
         let mut cancel = false;
-        self.native_inventory_move_item(
-            [source.0, source.1, source.2],
-            [destination.0, destination.1, destination.2],
-            item,
-            &mut cancel,
-        );
+        if native {
+            self.native_inventory_move_item(
+                self.container_world_pos(source),
+                [target.0, target.1, target.2],
+                item,
+                &mut cancel,
+            );
+        }
+        if sdk && !cancel {
+            let (destination_kind, destination_holder) = match destination {
+                ContainerTarget::View(view) => (self.inventory_kind(view), self.view_holder(view)),
+                ContainerTarget::Part(_) => (
+                    self.inventory_kind_at([target.0, target.1, target.2]),
+                    Some(self.block_holder([target.0, target.1, target.2])),
+                ),
+            };
+            let source = MoveEnd {
+                kind: self.inventory_kind(source),
+                holder: self.view_holder(source),
+                slot: Some(slot),
+            };
+            let destination = MoveEnd {
+                kind: destination_kind,
+                holder: destination_holder,
+                slot: None,
+            };
+            cancel = self.plugin_inventory_move_canceled(source, destination, item, count);
+        }
         cancel
     }
     /// `HopperBlockEntity.ejectItems`: one root attempt across source slots, restoring each
@@ -1018,7 +1081,7 @@ impl ServerGame<'_> {
                 };
                 let resource = ItemResource::of(&snapshot);
                 let item = mod_api::__private::item_key_id(snapshot.item()).unwrap();
-                if game.part_move_canceled(from, at, item) {
+                if game.part_move_canceled(from, at, item, snapshot.count()) {
                     continue;
                 }
                 let (source, index) = hopper.locate(slot).ok_or(())?;
@@ -1057,7 +1120,9 @@ impl ServerGame<'_> {
             let Ok(one) = resource.as_stack().try_into_engine(self.items()) else {
                 continue;
             };
-            if part.amount(self, slot) == 0 || self.part_move_canceled(at, into, &one.item) {
+            if part.amount(self, slot) == 0
+                || self.part_move_canceled(at, into, &one.item, one.count)
+            {
                 continue;
             }
             let moved = self.storage_transaction(|game, tx| {
@@ -1162,29 +1227,153 @@ impl ServerGame<'_> {
         }
         [x, y, z]
     }
+    fn chest_rows(slots: usize) -> u8 {
+        slots.max(1).div_ceil(9).clamp(1, 6) as u8
+    }
+    /// The SDK kind of a container view; a cart or boat keeps the kind it names.
+    fn inventory_kind(&self, view: &View) -> InventoryKind {
+        let (x, y, z) = view.first.0;
+        if x == i32::MAX - 15 && y == super::minecarts::CART_KEY_Y {
+            let id = z as u32;
+            if let Some(cart) = self.common.entities.carts.iter().find(|c| c.core.id == id) {
+                return match cart.kind {
+                    super::minecarts::CartKind::Hopper => InventoryKind::Hopper,
+                    _ => InventoryKind::Chest(Self::chest_rows(view.len())),
+                };
+            }
+            if self.common.entities.boats.iter().any(|b| b.core.id == id) {
+                return InventoryKind::Chest(Self::chest_rows(view.len()));
+            }
+        }
+        match view.kind {
+            Kind::Hopper => InventoryKind::Hopper,
+            Kind::Furnace => InventoryKind::Furnace,
+            Kind::Brewing => InventoryKind::Brewing,
+            Kind::Crafter => InventoryKind::Crafter,
+            Kind::Shulker => InventoryKind::ShulkerBox,
+            Kind::Generic => self.block_inventory_kind(view),
+            Kind::Composter(_) | Kind::Pot | Kind::Bookshelf | Kind::Jukebox | Kind::Mod => {
+                InventoryKind::Chest(Self::chest_rows(view.len()))
+            }
+        }
+    }
+    /// The SDK kind of a named block container, and a slot-sized fallback for the rest.
+    fn block_inventory_kind(&self, view: &View) -> InventoryKind {
+        let (x, y, z) = view.first.0;
+        let state = self.common.world.block(x, y, z);
+        let name = &*self.common.res.facts().get(state).name;
+        let rows = Self::chest_rows(view.len());
+        if name == "minecraft:barrel" {
+            InventoryKind::Barrel
+        } else if name == "minecraft:dispenser" {
+            InventoryKind::Dispenser
+        } else if name == "minecraft:dropper" {
+            InventoryKind::Dropper
+        } else if sunrise_gameplay_common::chests::is_shulker_box(name) {
+            InventoryKind::ShulkerBox
+        } else {
+            InventoryKind::Chest(rows)
+        }
+    }
+    /// The SDK holder of a container view; a cart or boat is the entity it stands for.
+    fn view_holder(&self, view: &View) -> Option<InventoryHolder> {
+        let (x, y, z) = view.first.0;
+        if x == i32::MAX - 15 && y == super::minecarts::CART_KEY_Y {
+            let id = z as u32;
+            if self.common.entities.carts.iter().any(|c| c.core.id == id)
+                || self.common.entities.boats.iter().any(|b| b.core.id == id)
+            {
+                return Some(InventoryHolder::Entity(EntityId::new(u64::from(id))));
+            }
+        }
+        Some(self.block_holder(self.container_world_pos(view)))
+    }
+    fn block_holder(&self, pos: [i32; 3]) -> InventoryHolder {
+        InventoryHolder::Block {
+            world: self.plugin_world_id(),
+            pos: SdkBlockPos::new(pos[0], pos[1], pos[2]),
+        }
+    }
+    /// The SDK kind of the container a block position holds, for the part routes that only
+    /// carry positions.
+    fn inventory_kind_at(&self, pos: [i32; 3]) -> InventoryKind {
+        if let Some(view) = self.containers().view((pos[0], pos[1], pos[2]), false) {
+            return self.inventory_kind(&view);
+        }
+        InventoryKind::Chest(1)
+    }
+    /// Dispatches the SDK `InventoryMoveItemEvent` when a plugin listens; true when a plugin
+    /// vetoed the move. Nothing is allocated with no listener.
+    fn plugin_inventory_move_canceled(
+        &mut self,
+        source: MoveEnd,
+        destination: MoveEnd,
+        item: &str,
+        count: u32,
+    ) -> bool {
+        if !self.plugin_host.event_listeners::<InventoryMoveItemEvent>() {
+            return false;
+        }
+        let Ok(material) = MaterialId::parse(item) else {
+            return false;
+        };
+        let Ok(stack) = SdkItemStack::new(material, count.min(64) as u8) else {
+            return false;
+        };
+        let mut event = InventoryMoveItemEvent {
+            source_kind: source.kind,
+            destination_kind: destination.kind,
+            item: stack,
+            source_holder: source.holder,
+            destination_holder: destination.holder,
+            source_slot: source.slot.map(|slot| slot as i32),
+            destination_slot: destination.slot.map(|slot| slot as i32),
+            cancelled: false,
+        };
+        self.plugin_dispatch(&mut event);
+        event.cancelled
+    }
     /// `InventoryMoveItemEvent` for the item in `slot` of `holder` going from `source` to
-    /// `destination`: whether a mod canceled the move. Nothing is looked up with no mod loaded.
+    /// `destination`: whether a mod or a plugin canceled the move. Nothing is looked up with
+    /// no listener.
     pub(in crate::game::server_side) fn hopper_move_canceled(
-        &self,
+        &mut self,
         holder: &View,
         slot: usize,
         source: &View,
         destination: &View,
     ) -> bool {
-        if !mod_api::__private::listened(mod_api::HookId::InventoryMoveItem) {
+        let native = mod_api::__private::listened(mod_api::HookId::InventoryMoveItem);
+        let sdk = self.plugin_host.event_listeners::<InventoryMoveItemEvent>();
+        if !native && !sdk {
             return false;
         }
-        let containers = self.containers();
-        let Some(stack) = containers.get(holder, slot) else {
+        let Some(stack) = self.containers().get(holder, slot).cloned() else {
             return false;
         };
         let mut cancel = false;
-        self.native_inventory_move_item(
-            self.container_world_pos(source),
-            self.container_world_pos(destination),
-            &stack.item,
-            &mut cancel,
-        );
+        if native {
+            self.native_inventory_move_item(
+                self.container_world_pos(source),
+                self.container_world_pos(destination),
+                &stack.item,
+                &mut cancel,
+            );
+        }
+        if sdk && !cancel {
+            let source = MoveEnd {
+                kind: self.inventory_kind(source),
+                holder: self.view_holder(source),
+                slot: Some(slot),
+            };
+            let destination = MoveEnd {
+                kind: self.inventory_kind(destination),
+                holder: self.view_holder(destination),
+                slot: None,
+            };
+            cancel =
+                self.plugin_inventory_move_canceled(source, destination, &stack.item, stack.count);
+        }
         cancel
     }
     /// The rest of `HopperBlockEntity.ejectItems`: one item into `target`.
@@ -1785,11 +1974,20 @@ impl ServerGame<'_> {
         let target = offset(key, facing);
         let mut remaining = if dropper {
             let side = facing.opposite();
+            let listens_move = mod_api::__private::listened(mod_api::HookId::InventoryMoveItem)
+                || self.plugin_host.event_listeners::<InventoryMoveItemEvent>();
             let inserted = self.with_container_at(target, side, |game, into| {
                 // Refused moves leave the item in the dropper without dropping it, and full targets are skipped.
-                let canceled = mod_api::__private::listened(mod_api::HookId::InventoryMoveItem)
+                let canceled = listens_move
                     && !game.container_target_is_full(&into, side)
-                    && game.dropper_move_canceled(key, target, &stack.item);
+                    && game.dropper_move_canceled(
+                        &view,
+                        &into,
+                        target,
+                        &stack.item,
+                        stack.count,
+                        slot,
+                    );
                 match into {
                     ContainerTarget::View(_) if canceled => ControlFlow::Continue(false),
                     ContainerTarget::Part(_) if canceled => ControlFlow::Break(()),
@@ -2201,6 +2399,213 @@ pub(in crate::game) mod capacity_tests {
                 "{block}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::game) mod inventory_move_event_tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_resident_guests;
+    use std::sync::{Arc, Mutex};
+    use sunrise_core::geometry::Vec3;
+    use sunrise_gameplay_common::game::minecarts::{CartKind, Minecart};
+    use sunrise_plugin_sdk::event::{Cancellable, EventPriority};
+    use sunrise_plugin_sdk::events::inventory::InventoryMoveItemEvent;
+    use sunrise_plugin_sdk::inventory::{InventoryHolder, InventoryKind};
+    use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
+    use sunrise_plugin_sdk::plugin::PluginMeta;
+    use sunrise_plugin_sdk::prelude::SdkResult;
+
+    const HOPPER: Pos = (8, 64, 8);
+    const FRONT: Pos = (8, 63, 8);
+
+    type Seen = Arc<Mutex<Vec<InventoryMoveItemEvent>>>;
+
+    /// Records every move and vetoes the slots it was told to.
+    struct Vetoer {
+        meta: PluginMeta,
+        seen: Seen,
+        veto: Arc<Mutex<Vec<i32>>>,
+    }
+
+    impl Plugin for Vetoer {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let seen = Arc::clone(&self.seen);
+            let veto = Arc::clone(&self.veto);
+            ctx.subscribe::<InventoryMoveItemEvent>(
+                EventPriority::Normal,
+                move |event, _server| {
+                    seen.lock().unwrap().push(event.clone());
+                    if veto
+                        .lock()
+                        .unwrap()
+                        .contains(&event.source_slot.unwrap_or(-1))
+                    {
+                        event.set_cancelled(true);
+                    }
+                },
+            );
+            Ok(())
+        }
+    }
+
+    fn with_vetoer(veto: Vec<i32>, test: impl FnOnce(&mut ServerGame<'_>, &Seen)) {
+        with_resident_guests(|game| {
+            let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(Vetoer {
+                    meta: PluginMeta::new("l5-hopper", "1.0.0"),
+                    seen: Arc::clone(&seen),
+                    veto: Arc::new(Mutex::new(veto)),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            test(game, &seen);
+        });
+    }
+
+    fn place_hopper(game: &mut ServerGame<'_>, items: Vec<Option<ItemStack>>) {
+        let state = game
+            .common
+            .pack
+            .assets
+            .registry
+            .resolve(&sunrise_world::chunk::BlockState {
+                name: "minecraft:hopper".to_owned(),
+                properties: [("facing".to_owned(), "down".to_owned())]
+                    .into_iter()
+                    .collect(),
+            })
+            .unwrap();
+        game.common
+            .world
+            .set(HOPPER.0, HOPPER.1, HOPPER.2, state)
+            .unwrap();
+        game.common
+            .world
+            .block_entities
+            .insert(HOPPER, BlockEntity::Chest(items));
+    }
+
+    fn place_chest(game: &mut ServerGame<'_>) {
+        let state = game
+            .common
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:chest")
+            .unwrap();
+        game.common
+            .world
+            .set(FRONT.0, FRONT.1, FRONT.2, state)
+            .unwrap();
+        game.common
+            .world
+            .block_entities
+            .insert(FRONT, BlockEntity::Chest(vec![None; 27]));
+    }
+
+    /// A vetoed slot keeps its stack and the hopper tries the next one; the event carries the
+    /// two block holders, both kinds and the source slot.
+    #[test]
+    fn a_vetoed_hopper_slot_is_kept_and_the_next_is_tried() {
+        with_vetoer(vec![0], |game, seen| {
+            let mut items = vec![None; HOPPER_SLOTS];
+            items[0] = Some(ItemStack::new("minecraft:diamond", 3));
+            items[1] = Some(ItemStack::new("minecraft:dirt", 1));
+            place_hopper(game, items);
+            place_chest(game);
+            game.tick_hopper(HOPPER);
+
+            let Some(BlockEntity::Chest(hopper)) = game.common.world.block_entities.get(&HOPPER)
+            else {
+                panic!("the hopper keeps its slots");
+            };
+            assert_eq!(
+                hopper[0].as_ref().map(|s| (&*s.item, s.count)),
+                Some(("minecraft:diamond", 3)),
+                "the vetoed slot is untouched"
+            );
+            assert!(hopper[1].is_none(), "the next slot moved");
+            let Some(BlockEntity::Chest(chest)) = game.common.world.block_entities.get(&FRONT)
+            else {
+                panic!("the chest keeps its slots");
+            };
+            assert_eq!(
+                chest
+                    .iter()
+                    .flatten()
+                    .map(|s| (&*s.item, s.count))
+                    .collect::<Vec<_>>(),
+                vec![("minecraft:dirt", 1)],
+                "only the next slot moved"
+            );
+
+            let events = seen.lock().unwrap();
+            assert_eq!(events.len(), 2, "one event per tried slot");
+            for (event, slot) in events.iter().zip([0, 1]) {
+                assert_eq!(event.source_slot, Some(slot));
+                assert_eq!(event.destination_slot, None);
+                assert_eq!(event.source_kind, InventoryKind::Hopper);
+                assert_eq!(event.destination_kind, InventoryKind::Chest(3));
+                assert_eq!(
+                    event.source_holder,
+                    Some(InventoryHolder::Block {
+                        world: game.plugin_world_id(),
+                        pos: SdkBlockPos::new(HOPPER.0, HOPPER.1, HOPPER.2),
+                    })
+                );
+                assert_eq!(
+                    event.destination_holder,
+                    Some(InventoryHolder::Block {
+                        world: game.plugin_world_id(),
+                        pos: SdkBlockPos::new(FRONT.0, FRONT.1, FRONT.2),
+                    })
+                );
+            }
+            assert_eq!(
+                events[0].item.material,
+                MaterialId::minecraft("diamond").unwrap()
+            );
+            assert_eq!(events[0].item.amount, 3);
+            assert_eq!(events[1].item.amount, 1);
+        });
+    }
+
+    /// A cart in front is an entity holder, not the block it stands in; a chest minecart is a
+    /// chest.
+    #[test]
+    fn a_hopper_into_a_cart_reports_an_entity_holder() {
+        with_vetoer(Vec::new(), |game, seen| {
+            let mut items = vec![None; HOPPER_SLOTS];
+            items[0] = Some(ItemStack::new("minecraft:diamond", 1));
+            place_hopper(game, items);
+            game.common.entities.carts.push(Minecart::new(
+                7,
+                CartKind::Chest,
+                Vec3::new(8.5, 63.0, 8.5),
+            ));
+            game.tick_hopper(HOPPER);
+
+            let cart = game.common.entities.carts.first().unwrap();
+            assert_eq!(
+                cart.items[0].as_ref().map(|s| &*s.item),
+                Some("minecraft:diamond")
+            );
+            let events = seen.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].destination_kind, InventoryKind::Chest(3));
+            assert_eq!(
+                events[0].destination_holder,
+                Some(InventoryHolder::Entity(EntityId::new(7)))
+            );
+            assert_eq!(events[0].destination_slot, None);
+        });
     }
 }
 
