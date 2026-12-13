@@ -2364,6 +2364,11 @@ impl crate::game::ServerGame<'_> {
         placement_preview: bool,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> R {
+        // The one boundary level events fire through: publish the online roster before any
+        // handler can ask the server for it. A steady roster costs one lookup per guest.
+        if let Some(sink) = self.plugin_level_sink.as_ref() {
+            sink.sync_players(self);
+        }
         let darken = self.sky_darken();
         let (rain, thunder) = self.weather_levels(1.0);
         let (

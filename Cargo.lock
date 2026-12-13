@@ -4967,6 +4967,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sunrise-coreprotect"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "sunrise-plugin-sdk",
+ "toml 1.1.6+spec-1.1.0",
+]
+
+[[package]]
 name = "sunrise-deflate"
 version = "0.1.0"
 dependencies = [
@@ -5082,6 +5092,7 @@ dependencies = [
  "sunrise-claims",
  "sunrise-command",
  "sunrise-core",
+ "sunrise-coreprotect",
  "sunrise-game-data",
  "sunrise-game-discovery",
  "sunrise-gameplay-common",

@@ -490,7 +490,8 @@ mod tests {
             Some(2)
         );
         assert_eq!(
-            sink.server.with_state(|state| state.plugin_messages().len()),
+            sink.server
+                .with_state(|state| state.plugin_messages().len()),
             1
         );
         assert_eq!(

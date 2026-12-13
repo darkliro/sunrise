@@ -791,6 +791,14 @@ impl SunrisePluginHost {
         Self::new()
     }
 
+    /// Points plugin data at `dir`.
+    ///
+    /// Production leaves the SDK's default relative folder: the server's game folder is its
+    /// working directory. A test points it at the fixture's own writable folder.
+    pub fn set_data_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
+        self.host.server_mut().set_data_dir(dir);
+    }
+
     /// Sets a host permission override ahead of the snapshotted guest op level.
     ///
     /// `set_permission_provider` on the live host stays the full-replacement escape hatch;
@@ -934,6 +942,21 @@ impl SunrisePluginHost {
                 live.runtime().commands().command_count()
             );
             Ok(enabled)
+        })
+    }
+
+    /// Dev-reloads one plugin through the live host: snapshot, disable, re-enable, restore.
+    pub fn plugin_reload(&mut self, game: &mut ServerGame<'_>, name: &str) -> SdkResult<()> {
+        self.with_live_server(game, |live| {
+            let mut plugins = std::mem::take(live.runtime_mut().plugins_mut());
+            let reloaded = catch_unwind(AssertUnwindSafe(|| plugins.reload_plugin(name, live)));
+            *live.runtime_mut().plugins_mut() = plugins;
+            match contain("reload", reloaded) {
+                Some(result) => result,
+                None => Err(SdkError::PluginError(
+                    "the plugin reload panicked".to_owned(),
+                )),
+            }
         })
     }
 

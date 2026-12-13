@@ -4,6 +4,14 @@
 #[cfg(test)]
 mod_platform::__install_engine_test_platform!();
 
+/// The engine test build counts per-thread allocations, so the hot-path drills can prove a
+/// path allocates nothing. The counting allocator is mimalloc plus one thread-local bump; the
+/// shipped game allocator stays the shell's.
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: sunrise_threads::allocation_count::Allocator =
+    sunrise_threads::allocation_count::ALLOCATOR;
+
 #[macro_use]
 extern crate sunrise_gameplay_common;
 pub mod allays;

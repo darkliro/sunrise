@@ -49,6 +49,8 @@ sunrise-worldedit = { path = "../../../sunrise-worldedit" }
 
 [dev-dependencies]
 sunrise-core = { path = "../sunrise-core", features = ["test-support"] }
+# The L6 milestone hosts the real CoreProtect plugin in the engine fixture.
+sunrise-coreprotect = { path = "../../../sunrise-coreprotect" }
 tempfile = "3"
 sunrise-java-properties = { path = "../sunrise-java-properties" }
 sunrise-gameplay-common = { path = "../sunrise-gameplay-common", features = ["test-support"] }

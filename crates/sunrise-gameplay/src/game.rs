@@ -5,6 +5,9 @@ pub mod server_side;
 #[path = "game/entities/cart_block_hurt_tests.rs"]
 mod cart_block_hurt_tests;
 #[cfg(test)]
+#[path = "game/plugin/coreprotect_milestone_tests.rs"]
+mod coreprotect_milestone_tests;
+#[cfg(test)]
 #[path = "game/plugin/emission_lot3a_tests.rs"]
 mod emission_lot3a_tests;
 #[cfg(test)]

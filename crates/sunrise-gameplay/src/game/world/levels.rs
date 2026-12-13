@@ -1474,6 +1474,13 @@ impl crate::game::ServerGame<'_> {
             h.hub.set_dimension(target.id());
         }
         self.sync_hub_clocks();
+        // The plugin level sink serves the level in place: keep it bound to the level that is
+        // now installed, so a level event names the world it fired in.
+        if let Some(sink) = self.plugin_level_sink.as_mut() {
+            let world = sunrise_plugin_sdk::identity::WorldId::new(target.id())
+                .expect("a dimension id is a world key");
+            sink.rebind(world);
+        }
         Ok(())
     }
 

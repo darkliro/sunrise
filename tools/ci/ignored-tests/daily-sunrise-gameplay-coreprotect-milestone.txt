@@ -1,0 +1,10 @@
+# Daily rows for the L6 live-integration milestone: the real engine hosts CoreProtect.
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-gameplay game::coreprotect_milestone_tests::milestone_boot_enables_the_first_party_plugins_and_tears_down lib daily game-boot
+sunrise-gameplay game::coreprotect_milestone_tests::milestone_crash_mid_batch_recovers_without_corruption lib daily child-process
+sunrise-gameplay game::coreprotect_milestone_tests::milestone_entity_death_is_logged_by_coreprotect lib daily game-boot
+sunrise-gameplay game::coreprotect_milestone_tests::milestone_guest_break_writes_a_row_and_inspect_returns_it lib daily game-boot
+sunrise-gameplay game::coreprotect_milestone_tests::milestone_level_context_reads_its_own_worlds_border_and_roster lib daily game-boot
+sunrise-gameplay game::coreprotect_milestone_tests::milestone_reload_preserves_plugin_state_and_its_listener lib daily game-boot
+sunrise-gameplay game::coreprotect_milestone_tests::milestone_restart_reads_the_row_back_on_the_same_data_dir lib daily game-boot
+sunrise-gameplay game::coreprotect_milestone_tests::milestone_two_guests_break_and_both_rows_land_once lib daily game-boot
