@@ -1990,8 +1990,7 @@ impl crate::game::ServerGame<'_> {
                 .lan
                 .as_ref()
                 .map_or(u128::MAX, |host| host.hub.guests[gi].uuid);
-            let grid: Vec<Option<ItemStack>> =
-                (1..10).map(|k| menu.slot(k).cloned()).collect();
+            let grid: Vec<Option<ItemStack>> = (1..10).map(|k| menu.slot(k).cloned()).collect();
             if takes_craft_result(p) && self.craft_item_event(uuid, &grid, 3, p) {
                 if let Some(play) = self
                     .server
@@ -2000,7 +1999,9 @@ impl crate::game::ServerGame<'_> {
                     .and_then(|host| host.menus.get_mut(&conn))
                     && play.crafting.table.stamp() == owner
                 {
-                    play.crafting.table.restore(Some((window, state, menu, pos)));
+                    play.crafting
+                        .table
+                        .restore(Some((window, state, menu, pos)));
                     self.lan_send_table_content(conn);
                 }
                 return true;
@@ -2708,7 +2709,6 @@ mod furnace_take_tests_server;
 #[path = "lan_crafting/recipe_award_tests_server.rs"]
 mod recipe_award_tests_server;
 
-
 #[cfg(test)]
 mod craft_event_tests {
     use super::*;
@@ -2769,9 +2769,15 @@ mod craft_event_tests {
 
     fn record(game: &mut crate::game::ServerGame<'_>) -> (Arc<Control>, mpsc::Receiver<Out>) {
         let (tx, rx) = mpsc::channel();
-        game.server.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-            guest.sender = PlayerSender::new(tx, Arc::default());
-        });
+        game.server
+            .lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update(0, |guest| {
+                guest.sender = PlayerSender::new(tx, Arc::default());
+            });
         let control = Arc::new(Control::default());
         game.plugin_host_mut()
             .plugins_mut()
@@ -2797,9 +2803,15 @@ mod craft_event_tests {
     }
 
     fn set_log(game: &mut crate::game::ServerGame<'_>) {
-        game.server.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-            guest.craft_grid[0] = Some(ItemStack::new("minecraft:oak_log", 1));
-        });
+        game.server
+            .lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update(0, |guest| {
+                guest.craft_grid[0] = Some(ItemStack::new("minecraft:oak_log", 1));
+            });
     }
 
     fn open_table(game: &mut crate::game::ServerGame<'_>) -> i32 {
@@ -2816,9 +2828,7 @@ mod craft_event_tests {
             .registry
             .default_state("minecraft:crafting_table")
             .unwrap();
-        game.world
-            .set(TABLE[0], TABLE[1], TABLE[2], state)
-            .unwrap();
+        game.world.set(TABLE[0], TABLE[1], TABLE[2], state).unwrap();
         game.lan_open_crafting(GUEST, TABLE);
         game.server.lan.as_ref().unwrap().menus[&GUEST]
             .crafting
@@ -2844,7 +2854,8 @@ mod craft_event_tests {
         game.guest_menu_op(0, &mut menu, |menu, env| {
             menu.set_slot(env, 1, Some(ItemStack::new("minecraft:oak_log", 1)));
         });
-        game.server
+        *game
+            .server
             .lan
             .as_mut()
             .unwrap()
@@ -2925,10 +2936,7 @@ mod craft_event_tests {
             let (control, _rx) = record(game);
             let window = open_table(game);
             fill_table_grid(game);
-            game.lan_guest_packet(
-                GUEST,
-                S::ContainerClick(click(window, 0, 0, input::PICKUP)),
-            );
+            game.lan_guest_packet(GUEST, S::ContainerClick(click(window, 0, 0, input::PICKUP)));
             assert_eq!(
                 seen(&control),
                 vec!["12:minecraft:oak_planks:minecraft:oak_planks:4:Left:PickupAll".to_owned()]
@@ -2948,10 +2956,7 @@ mod craft_event_tests {
             control.veto.store(true, Ordering::Relaxed);
             let window = open_table(game);
             fill_table_grid(game);
-            game.lan_guest_packet(
-                GUEST,
-                S::ContainerClick(click(window, 0, 0, input::PICKUP)),
-            );
+            game.lan_guest_packet(GUEST, S::ContainerClick(click(window, 0, 0, input::PICKUP)));
             assert_eq!(seen(&control).len(), 1, "the craft was heard and vetoed");
             let host = game.server.lan.as_ref().unwrap();
             let (kept, _, menu, _) = host.menus[&GUEST].crafting.table.as_ref().unwrap();
