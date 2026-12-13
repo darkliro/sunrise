@@ -15,7 +15,9 @@ use sunrise_plugin_sdk::component_json::to_mc_json;
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::entity::EquipmentSlot;
 use sunrise_plugin_sdk::error::SdkError;
-use sunrise_plugin_sdk::event::{Cancellable, EventBus, dispatch_event};
+use sunrise_plugin_sdk::event::{
+    Cancellable, EventBus, dispatch_event, dispatch_event_deny_on_panic,
+};
 use sunrise_plugin_sdk::events::block::BlockBreakEvent;
 use sunrise_plugin_sdk::events::player::{
     EventResult, InteractAction, PlayerInteractEvent, PlayerJoinEvent,
@@ -426,6 +428,13 @@ impl<'a, 'g> SunriseLiveServer<'a, 'g> {
 
     pub fn dispatch_event<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
         dispatch_event(self, event)
+    }
+
+    pub fn dispatch_event_cancellable<E: Cancellable + 'static>(
+        &mut self,
+        event: &mut E,
+    ) -> SdkResult<()> {
+        dispatch_event_deny_on_panic(self, event)
     }
 
     pub fn tick_folia(&mut self) {
@@ -989,7 +998,9 @@ impl SunrisePluginHost {
         event: &mut BlockBreakEvent,
     ) -> SdkResult<()> {
         let dispatched = self.with_live_server(game, |live| {
-            let dispatched = catch_unwind(AssertUnwindSafe(|| live.dispatch_event(&mut *event)));
+            let dispatched = catch_unwind(AssertUnwindSafe(|| {
+                live.dispatch_event_cancellable(&mut *event)
+            }));
             contain("block break", dispatched).unwrap_or_else(|| {
                 Err(SdkError::PluginError(
                     "the block break listener panicked".to_owned(),
@@ -1009,7 +1020,9 @@ impl SunrisePluginHost {
         event: &mut PlayerInteractEvent,
     ) -> SdkResult<()> {
         let dispatched = self.with_live_server(game, |live| {
-            let dispatched = catch_unwind(AssertUnwindSafe(|| live.dispatch_event(&mut *event)));
+            let dispatched = catch_unwind(AssertUnwindSafe(|| {
+                live.dispatch_event_cancellable(&mut *event)
+            }));
             contain("player interact", dispatched).unwrap_or_else(|| {
                 Err(SdkError::PluginError(
                     "the player interact listener panicked".to_owned(),
@@ -1224,9 +1237,34 @@ impl<'g> ServerGame<'g> {
         )
     }
 
-    /// Dispatches an engine event only when a plugin subscribed to it. Returns true when the
-    /// event reached the plugin bus; false when nobody listens or the dispatch panicked.
-    pub fn plugin_dispatch<E: 'static>(&mut self, event: &mut E) -> bool {
+    /// Dispatches a cancellable engine event only when a plugin subscribed to it.
+    ///
+    /// Returns true when a plugin listened; the caller must then honour the event's
+    /// cancelled flag. A listener fault or a broken dispatch pipeline cancels the event
+    /// and returns true, so every `if plugin_dispatch(..) && event.cancelled` caller
+    /// fails closed. Returns false when nobody listens.
+    pub fn plugin_dispatch<E: Cancellable + 'static>(&mut self, event: &mut E) -> bool {
+        if !self.plugin_host.event_listeners::<E>() {
+            return false;
+        }
+        let dispatched = self.with_plugin_host(
+            || {
+                Err(SdkError::PluginError(
+                    "the event listener panicked".to_owned(),
+                ))
+            },
+            "event",
+            |host, game| host.with_live_server(game, |live| live.dispatch_event_cancellable(event)),
+        );
+        if dispatched.is_err() {
+            event.set_cancelled(true);
+        }
+        true
+    }
+
+    /// Dispatches a notification-only engine event. A panicking listener is reported and
+    /// skipped; the remaining siblings still run and the event is never cancelled.
+    pub fn plugin_dispatch_notification<E: 'static>(&mut self, event: &mut E) -> bool {
         if !self.plugin_host.event_listeners::<E>() {
             return false;
         }
@@ -2050,6 +2088,88 @@ mod tests {
                 game.plugin_host().is_booted(),
                 "the host survives the panic"
             );
+        });
+    }
+
+    #[test]
+    fn a_panicking_block_break_listener_leaves_the_block_in_place() {
+        with_resident_guests(|game| {
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(BreakBombPlugin {
+                    meta: PluginMeta::new("break-bomb", "1.0.0"),
+                    armed: Arc::new(AtomicBool::new(true)),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+            set_creative(game, 12);
+            let stone = place_stone(game, [3, 64, 5]);
+
+            let broke = game
+                .as_guest(12, |game| game.player_break_block([3, 64, 5], None))
+                .unwrap()
+                .unwrap();
+
+            assert!(!broke, "a panicking listener blocks the break");
+            assert_eq!(
+                game.common.world.block(3, 64, 5),
+                stone,
+                "the mutation never reaches the world"
+            );
+            assert!(game.plugin_host().is_booted());
+        });
+    }
+
+    struct JoinPanicPlugin {
+        meta: PluginMeta,
+        sibling_runs: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for JoinPanicPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            ctx.subscribe::<PlayerJoinEvent>(EventPriority::Lowest, |_event, _server| {
+                panic!("the join listener panicked");
+            });
+            let sibling_runs = Arc::clone(&self.sibling_runs);
+            ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |_event, _server| {
+                sibling_runs.fetch_add(1, Ordering::SeqCst);
+            });
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_panicking_notification_listener_does_not_cancel() {
+        with_guests(|game| {
+            let sibling_runs = Arc::new(AtomicUsize::new(0));
+            game.plugin_host_mut()
+                .plugins_mut()
+                .register(Box::new(JoinPanicPlugin {
+                    meta: PluginMeta::new("join-panic", "1.0.0"),
+                    sibling_runs: Arc::clone(&sibling_runs),
+                }))
+                .unwrap();
+            game.plugin_boot().unwrap();
+
+            let mut event = PlayerJoinEvent {
+                player: PlayerId::new(12),
+                join_message: None,
+            };
+
+            assert!(
+                game.plugin_player_join(&mut event).is_ok(),
+                "a notification fault is reported without failing the hook"
+            );
+            assert_eq!(
+                sibling_runs.load(Ordering::SeqCst),
+                1,
+                "the remaining notification listeners still run"
+            );
+            assert!(game.plugin_host().is_booted());
         });
     }
 

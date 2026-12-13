@@ -969,6 +969,11 @@ jobs:
         id: gameplay_crates_follow_layer_rules
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: python3 tools/ci/check_gameplay_layers.py
+      # A panicking mutation listener must cancel the event, not let the mutation through.
+      - name: Cancellable plugin events fail closed
+        id: cancellable_plugin_events_fail_closed
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: python3 tools/ci/cancellable_dispatch_audit.py
       # One file per topic in tools/ci/ignored-tests/: well-formed rows, each test in one file, nothing else in the
       # folder, no file at the retired single-list path.
       - name: Ignored-test policy files read cleanly

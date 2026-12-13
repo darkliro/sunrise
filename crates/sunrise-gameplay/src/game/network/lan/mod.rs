@@ -1650,7 +1650,7 @@ impl crate::game::ServerGame<'_> {
                         player: sunrise_plugin_sdk::identity::PlayerId::new(guest.uuid),
                         quit_message: None,
                     };
-                    self.plugin_dispatch(&mut quit);
+                    self.plugin_dispatch_notification(&mut quit);
                     if !guest.participates_online() {
                         let mut host = self.server.lan.take()?;
                         self.cleanup_fake_player(&mut host, &guest);

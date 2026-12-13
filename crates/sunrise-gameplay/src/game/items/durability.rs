@@ -70,7 +70,7 @@ impl DurabilityWorld for World<'_, '_> {
                 ),
                 item,
             };
-            self.game.plugin_dispatch(&mut event);
+            self.game.plugin_dispatch_notification(&mut event);
         }
         self.broken = Some(stack);
         Ok(())

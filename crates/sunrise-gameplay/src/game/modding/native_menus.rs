@@ -724,10 +724,10 @@ impl crate::game::ServerGame<'_> {
         let acting = self.server.lan_acting == Some(conn);
         if acting
             || self
-                .as_guest(conn, |game| game.plugin_dispatch(&mut event))
+                .as_guest(conn, |game| game.plugin_dispatch_notification(&mut event))
                 .is_none()
         {
-            self.plugin_dispatch(&mut event);
+            self.plugin_dispatch_notification(&mut event);
         }
     }
 

@@ -10,6 +10,7 @@ Full local equivalents of CI's `format`, `verify-static`, and `verify` checks, p
 # Source and manifest checks (no Cargo)
 python3 tools/ci/check_repository_hygiene.py                 # format / lint
 python3 tools/ci/check_gameplay_layers.py                    # verify-static
+python3 tools/ci/cancellable_dispatch_audit.py               # verify-static
 python3 tools/ci/check_api_boundary.py --source-only         # format / lint (ENGINE set is hardcoded, separate from layers.json)
 python3 tools/check_public_tree.py                           # verify-static (CI adds --range BASE..HEAD or --history)
 python3 tools/ci/surface_extension_tags.py --check           # verify-static

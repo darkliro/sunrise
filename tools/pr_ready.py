@@ -661,6 +661,8 @@ def plan(args, base, changed, crates_of, libraries, dependencies, merge_base=Non
         Step("Test stand-ins", "python3 tools/hotspots/check_stand_ins.py", where="here"),
         # tools/ci/check_gameplay_layers.py: manifest dependency boundary across the three gameplay crates.
         Step("Gameplay layers", "python3 tools/ci/check_gameplay_layers.py", where="here"),
+        # tools/ci/cancellable_dispatch_audit.py: mutation events keep the deny-on-panic dispatcher.
+        Step("Cancellable dispatch audit", "python3 tools/ci/cancellable_dispatch_audit.py", where="here"),
         # Always, as in CI: some read the crates, the roadmap or the workflows. One file per worker here, with
         # unittest's own summary (#5043); CI and --serial-python run them in one process.
         Step("Python tests", "python3 -m unittest discover -s tests" if getattr(args, "serial_python", False)

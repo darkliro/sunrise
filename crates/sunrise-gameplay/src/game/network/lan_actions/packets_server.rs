@@ -1517,7 +1517,7 @@ impl crate::game::ServerGame<'_> {
                     channel: p.channel.clone(),
                     data: p.data.clone(),
                 };
-                self.plugin_dispatch(&mut event);
+                self.plugin_dispatch_notification(&mut event);
             }
             _ => {}
         }
