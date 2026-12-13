@@ -3,7 +3,10 @@
 //! `prepared_test_root::prepared_root` and fail, never skip, when they are absent (#7208).
 use super::*;
 use crate::chunk::BlockState;
-use crate::level::sink::{BorderRead, GameRuleRead, LevelRead, LevelSink, PistonMove, WeatherRead};
+use crate::level::sink::{
+    BorderRead, Form, GameRuleRead, Ignite, LevelRead, LevelSink, PistonMove, WeatherRead,
+    ignite_cause,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::OnceLock,
@@ -370,6 +373,40 @@ impl LevelAccess for TestLevel {
     }
     fn level_sink(&self) -> Option<&dyn LevelSink> {
         self.sink.as_deref()
+    }
+    fn allow_block_ignite(
+        &self,
+        pos: BlockPos,
+        cause: &'static str,
+        source: Option<BlockPos>,
+    ) -> bool {
+        match self.sink.as_deref() {
+            Some(sink) => sink.ignite(&Ignite {
+                read: self,
+                pos,
+                cause: ignite_cause(cause),
+                source,
+            }),
+            None => true,
+        }
+    }
+    fn fluid_place_block(
+        &self,
+        pos: BlockPos,
+        _liquid_pos: BlockPos,
+        state: BlockStateId,
+    ) -> Option<BlockStateId> {
+        match self.sink.as_deref() {
+            Some(sink) => sink
+                .form(&Form {
+                    read: self,
+                    pos,
+                    from: self.block_state(pos),
+                    to: state,
+                })
+                .then_some(state),
+            None => Some(state),
+        }
     }
     fn allow_piston_move(
         &self,

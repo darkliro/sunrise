@@ -2705,7 +2705,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     fn native_block_ignite_allowed(&mut self, pos: BlockPos, cause: &'static str) -> bool {
-        self.with_level(|_, level, _| level.allow_block_ignite(pos, cause))
+        self.with_level(|_, level, _| level.allow_block_ignite(pos, cause, None))
     }
     fn native_cauldron_level_change_allowed(
         &mut self,

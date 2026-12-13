@@ -827,21 +827,26 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !self.level.allow_spread(Spread::Fluid, from, pos) {
             return;
         }
-        if self.level.level_sink().is_some()
-            && !self.fluid_flow_allowed(from, pos, b.legacy_block(target), kind)
-        {
-            return;
-        }
         let lava = kind.same_family(FluidKind::Lava);
         if lava && direction == Direction::Down && b.is_water_fluid(self.fluid_at(pos).kind()) {
+            let stone = b.default_of(b.named.stone);
+            // The block that forms is the one the flow reports, not the water it replaces.
+            if self.level.level_sink().is_some()
+                && !self.fluid_flow_allowed(from, pos, stone, kind)
+            {
+                return;
+            }
             if b.instance_of(state, Class::Liquid)
-                && let Some(state) =
-                    self.level
-                        .fluid_place_block(pos, from, b.default_of(b.named.stone))
+                && let Some(state) = self.level.fluid_place_block(pos, from, stone)
             {
                 self.set_block_and_update(pos, state);
             }
             self.level_event(1501, pos, 0);
+            return;
+        }
+        if self.level.level_sink().is_some()
+            && !self.fluid_flow_allowed(from, pos, b.legacy_block(target), kind)
+        {
             return;
         }
         if container {
@@ -1118,16 +1123,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         .into_iter()
                         .any(|d| self.lava_flammable(rel(test, d), d.opposite()))
                     {
-                        if !self.level.allow_block_ignite(test, "lava") {
-                            return;
-                        }
-                        if !self.lava_ignite_allowed(test, pos) {
+                        if !self.level.allow_block_ignite(test, "lava", Some(pos)) {
                             return;
                         }
                         let fire = self.fire_state_for(test);
-                        if let Some(state) = self.level.fluid_place_block(test, pos, fire) {
-                            self.set_block_and_update(test, state);
-                        }
+                        self.set_block_and_update(test, fire);
                         return;
                     }
                 } else if self
@@ -1147,34 +1147,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     return;
                 }
                 if self.is_empty_block(above(test)) && self.lava_flammable(test, Direction::Up) {
-                    if !self.level.allow_block_ignite(above(test), "lava") {
-                        continue;
-                    }
-                    if !self.lava_ignite_allowed(above(test), pos) {
+                    if !self.level.allow_block_ignite(above(test), "lava", Some(pos)) {
                         continue;
                     }
                     let fire = self.fire_state_for(test);
-                    if let Some(state) = self.level.fluid_place_block(above(test), pos, fire) {
-                        self.set_block_and_update(above(test), state);
-                    }
+                    self.set_block_and_update(above(test), fire);
                 }
             }
         }
-    }
-    /// The host's veto on lava at `source` lighting fire at `pos`.
-    fn lava_ignite_allowed(&self, pos: BlockPos, source: BlockPos) -> bool {
-        let Some(host) = self.level.level_sink() else {
-            return true;
-        };
-        let Some(read) = self.level.level_read() else {
-            return true;
-        };
-        host.ignite(&sink::Ignite {
-            read,
-            pos,
-            cause: sink::IgniteCause::Lava,
-            source: Some(source),
-        })
     }
     /// `LavaFluid.isFlammable` of the block at `pos`, asked from its side
     /// `face`: the level's answer, else the state's `ignitedByLava` flag.
@@ -1730,6 +1710,19 @@ pub(in crate::level) mod tests {
         fn level_sink(&self) -> Option<&dyn LevelSink> {
             Some(&self.sink)
         }
+        fn allow_block_ignite(
+            &self,
+            pos: BlockPos,
+            cause: &'static str,
+            source: Option<BlockPos>,
+        ) -> bool {
+            self.sink.ignite(&sink::Ignite {
+                read: self,
+                pos,
+                cause: sink::ignite_cause(cause),
+                source,
+            })
+        }
         fn level_read(&self) -> Option<&dyn LevelRead> {
             Some(self)
         }
@@ -1842,7 +1835,7 @@ pub(in crate::level) mod tests {
         assert_eq!(asked, 1, "the sink hears the one ignite");
         assert_eq!(allowed, fire, "an allowed ignite writes fire");
         let (vetoed, asked) = tick(true);
-        assert!(asked >= 1, "the sink hears the ignite it refuses");
+        assert_eq!(asked, 1, "the sink hears the ignite it refuses, once");
         assert_eq!(vetoed, air, "a vetoed ignite writes no fire");
     }
 }

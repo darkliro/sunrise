@@ -9,6 +9,7 @@ sunrise-world level::fire_tests::a_level_can_answer_how_a_block_burns lib daily 
 sunrise-world level::fire_tests::a_level_can_answer_what_keeps_a_fire_burning lib daily resources
 sunrise-world level::fire_tests::a_level_can_answer_what_lava_sets_alight lib daily resources
 sunrise-world level::fire_tests::a_level_hears_each_block_fire_burns lib daily resources
+sunrise-world level::fire_tests::lava_lights_one_fire_with_one_ignite_and_no_form lib daily resources
 sunrise-world level::fire_tests::lava_queries_exact_positions_and_faces_in_both_random_tick_branches lib daily resources
 sunrise-world level::growth_tests::a_non_strict_template_updates_its_shapes_and_neighbours lib daily resources
 sunrise-world level::growth_tests::a_settled_grow_crop_answer_skips_the_growth lib daily resources

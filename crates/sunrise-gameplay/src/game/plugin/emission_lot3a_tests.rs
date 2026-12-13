@@ -718,46 +718,55 @@ fn engine_piston_events_fire_once_per_move() {
     }
 }
 
-/// An ordinary retract is vetoed before the head leaves, so the piston stays extended.
+/// A retract is vetoed before any write, so the piston stays extended with its head in place.
 #[test]
 fn engine_piston_retract_cancellation_keeps_the_piston_extended() {
-    with_resident_guests(|game| {
-        let control = record(game);
-        piston_cycle(game, false, true, &control);
-        let lines = control.lines();
-        assert_eq!(
-            some_line(&lines, "piston_retract:"),
-            "piston_retract:6:100:6:North:false:[]"
-        );
-        assert_eq!(
-            game.common.world.block(6, 100, 6),
-            piston_state(
-                game,
-                "minecraft:piston",
-                &[("facing", "north"), ("extended", "true")]
-            ),
-            "the vetoed retract keeps the piston extended"
-        );
-        assert_eq!(
-            game.common.world.block(6, 100, 5),
-            piston_state(
-                game,
-                "minecraft:piston_head",
-                &[("facing", "north"), ("type", "normal")]
-            ),
-            "the vetoed retract leaves the head"
-        );
-        assert_eq!(
-            game.common.world.block(6, 100, 4),
-            game.common
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:dirt")
-                .unwrap(),
-            "the pushed block stays where the extend left it"
-        );
-    });
+    for sticky in [false, true] {
+        with_resident_guests(|game| {
+            let control = record(game);
+            piston_cycle(game, sticky, true, &control);
+            let lines = control.lines();
+            let pulled = if sticky { "true:[(6, 100, 4)]" } else { "false:[]" };
+            assert_eq!(
+                some_line(&lines, "piston_retract:"),
+                format!("piston_retract:6:100:6:North:{pulled}")
+            );
+            let piston = if sticky {
+                "minecraft:sticky_piston"
+            } else {
+                "minecraft:piston"
+            };
+            assert_eq!(
+                game.common.world.block(6, 100, 6),
+                piston_state(
+                    game,
+                    piston,
+                    &[("facing", "north"), ("extended", "true")]
+                ),
+                "the vetoed retract keeps the piston extended"
+            );
+            let head = if sticky { "sticky" } else { "normal" };
+            assert_eq!(
+                game.common.world.block(6, 100, 5),
+                piston_state(
+                    game,
+                    "minecraft:piston_head",
+                    &[("facing", "north"), ("type", head)]
+                ),
+                "the vetoed retract leaves the head"
+            );
+            assert_eq!(
+                game.common.world.block(6, 100, 4),
+                game.common
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:dirt")
+                    .unwrap(),
+                "the pushed block stays where the extend left it"
+            );
+        });
+    }
 }
 
 /// An entity blast is announced with its block list; a veto keeps every block, while the

@@ -181,6 +181,19 @@ pub trait LevelSink {
     }
 }
 
+/// The sink's cause for the engine's `block_ignite` string.
+pub fn ignite_cause(cause: &str) -> IgniteCause {
+    match cause {
+        "lava" => IgniteCause::Lava,
+        "flint_and_steel" => IgniteCause::FlintAndSteel,
+        "spread" => IgniteCause::Spread,
+        "lightning" => IgniteCause::Lightning,
+        "fireball" | "fire_charge" => IgniteCause::Fireball,
+        "explosion" => IgniteCause::Explosion,
+        _ => IgniteCause::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

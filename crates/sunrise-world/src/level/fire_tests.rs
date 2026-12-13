@@ -285,3 +285,56 @@ fn lava_queries_exact_positions_and_faces_in_both_random_tick_branches() {
         ]
     );
 }
+
+/// `LavaFluid.randomTick` asks the level's one `block_ignite` once per fire, and a fire is
+/// not a fluid's formation: no `Form` row follows.
+#[test]
+#[ignore = "daily"]
+fn lava_lights_one_fire_with_one_ignite_and_no_form() {
+    use crate::level::sink::{Form, Ignite, IgniteCause, LevelSink};
+
+    struct IgniteLog {
+        ignites: std::cell::RefCell<Vec<(BlockPos, IgniteCause, Option<BlockPos>)>>,
+        forms: std::cell::Cell<u32>,
+    }
+
+    impl LevelSink for std::rc::Rc<IgniteLog> {
+        fn ignite(&self, ignite: &Ignite<'_>) -> bool {
+            self.ignites
+                .borrow_mut()
+                .push((ignite.pos, ignite.cause, ignite.source));
+            true
+        }
+        fn form(&self, _form: &Form<'_>) -> bool {
+            self.forms.set(self.forms.get() + 1);
+            true
+        }
+    }
+
+    let mut w = world();
+    let lava = w.id("lava", &[]);
+    let planks = w.id("oak_planks", &[]);
+    let stone = w.id("stone", &[]);
+    let source = BlockPos::new(4, 8, 4);
+    let fuel = BlockPos::new(5, 8, 5);
+    let above_fuel = above(fuel);
+    w.set(source, lava);
+    w.set(fuel, planks);
+    w.set(below(fuel), stone);
+    w.level.lava_ignites.insert(planks, true);
+    // Seed 0's second draw lands on the planks and is the fire's only ask.
+    *w.level.random() = LegacyRandom::new(0);
+    let log = std::rc::Rc::new(IgniteLog {
+        ignites: std::cell::RefCell::new(Vec::new()),
+        forms: std::cell::Cell::new(0),
+    });
+    w.level.sink = Some(Box::new(std::rc::Rc::clone(&log)));
+    w.b().sim(&mut w.level, &mut w.ticks).lava_random_tick(source);
+    assert_eq!(
+        log.ignites.borrow().as_slice(),
+        &[(above_fuel, IgniteCause::Lava, Some(source))],
+        "one ignite per fire, from the lava that lit it"
+    );
+    assert_eq!(log.forms.get(), 0, "a fire is not a fluid formation");
+    assert_eq!(w.get(above_fuel), w.id("fire", &[]), "the fire is lit");
+}

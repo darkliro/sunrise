@@ -1,7 +1,7 @@
 //! The world behaviour adapter, kept beside the block operations it serves.
 use super::*;
 use sunrise_level::sculk::SculkKind;
-use sunrise_world::level::sink::{Burn, Decay, Fade, Form, Ignite, IgniteCause};
+use sunrise_world::level::sink::{Burn, Decay, Fade, Form, Ignite, ignite_cause};
 
 /// `SculkSensorBlock.getAnalogOutputSignal`: the last vibration's frequency
 /// while the sensor is active.
@@ -22,19 +22,6 @@ pub(in crate::game) fn sensor_signal(
             })
         }
         _ => None,
-    }
-}
-
-/// The sink's cause for the engine's `block_ignite` string.
-fn ignite_cause(cause: &str) -> IgniteCause {
-    match cause {
-        "lava" => IgniteCause::Lava,
-        "flint_and_steel" => IgniteCause::FlintAndSteel,
-        "spread" => IgniteCause::Spread,
-        "lightning" => IgniteCause::Lightning,
-        "fireball" | "fire_charge" => IgniteCause::Fireball,
-        "explosion" => IgniteCause::Explosion,
-        _ => IgniteCause::Unknown,
     }
 }
 
@@ -449,7 +436,12 @@ impl LevelAccess for GameLevel<'_> {
         passes
     }
     #[inline]
-    fn allow_block_ignite(&self, pos: BlockPos, cause: &'static str) -> bool {
+    fn allow_block_ignite(
+        &self,
+        pos: BlockPos,
+        cause: &'static str,
+        source: Option<BlockPos>,
+    ) -> bool {
         if !self.block_ignite_allowed(pos, cause) {
             return false;
         }
@@ -460,7 +452,7 @@ impl LevelAccess for GameLevel<'_> {
             read: self,
             pos,
             cause: ignite_cause(cause),
-            source: None,
+            source,
         })
     }
     #[inline]

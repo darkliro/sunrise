@@ -115,8 +115,40 @@ struct Resolver {
     start: BlockPos,
     push_direction: Direction,
     piston_direction: Direction,
+    /// The head cell this retracting move vacates, which the resolver sees as air.
+    vacated: Option<BlockPos>,
     to_push: Vec<BlockPos>,
     to_destroy: Vec<BlockPos>,
+}
+
+/// A resolved move after the level's `allow_piston_move` answer.
+enum VettedMove {
+    /// The level refused the move; nothing is written.
+    Refused,
+    /// The structure cannot move; the callers keep their own behaviour.
+    Stuck,
+    /// The move may proceed, with the replay marks a changed part answer needs.
+    Move {
+        resolved: Resolver,
+        replay: Option<Resolver>,
+        correct_replay: bool,
+    },
+}
+
+/// What a sticky retract does with the block behind its head.
+enum StickyRetract {
+    /// Finish a still-moving extend piece in place.
+    Piece,
+    /// Remove the block behind; nothing is pulled.
+    Remove,
+    /// The structure cannot move; the block stays behind.
+    Stuck,
+    /// Pull the resolved line.
+    Pull {
+        resolved: Resolver,
+        replay: Option<Resolver>,
+        correct_replay: bool,
+    },
 }
 
 fn rel_n(pos: BlockPos, direction: Direction, n: i32) -> BlockPos {
@@ -422,6 +454,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn can_stick(&self, r: &Resolver, first: BlockStateId, second: BlockStateId) -> bool {
         self.sticks_to(r, first, second) && self.sticks_to(r, second, first)
     }
+    /// The state a resolver sees at `pos`: a retracting move's head cell is already gone.
+    fn resolver_state(&self, r: &Resolver, pos: BlockPos) -> BlockStateId {
+        if r.vacated == Some(pos) {
+            self.b.air()
+        } else {
+            self.state(pos)
+        }
+    }
     /// `PistonStructureResolver.resolve`; None when the structure cannot move.
     fn piston_resolve(
         &self,
@@ -468,10 +508,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 direction.opposite()
             },
             piston_direction: direction,
+            vacated: (!extending).then(|| rel(piston_pos, direction)),
             to_push: Vec::new(),
             to_destroy: Vec::new(),
         };
-        let next = self.state(r.start);
+        let next = self.resolver_state(&r, r.start);
         if !self.is_pushable(next, r.start, r.push_direction, false, r.piston_direction) {
             if r.extending
                 && self.b.piston_reaction(next) == PushReaction::Popped
@@ -498,7 +539,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         Ok(r)
     }
     fn add_block_line(&self, r: &mut Resolver, start: BlockPos, direction: Direction) -> bool {
-        let mut next = self.state(start);
+        let mut next = self.resolver_state(r, start);
         if self.b.is_air(next) {
             return true;
         }
@@ -515,7 +556,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         while self.is_sticky(r, next) {
             let pos = rel_n(start, r.push_direction.opposite(), count as i32);
             let previous = next;
-            next = self.state(pos);
+            next = self.resolver_state(r, pos);
             if self.b.is_air(next)
                 || !self.can_stick(r, previous, next)
                 || !self.is_pushable(
@@ -547,7 +588,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 self.reorder_at_collision(r, added, collision);
                 for j in 0..=collision + added {
                     let block_pos = r.to_push[j];
-                    if self.is_sticky(r, self.state(block_pos))
+                    if self.is_sticky(r, self.resolver_state(r, block_pos))
                         && !self.add_branching_blocks(r, block_pos)
                     {
                         return false;
@@ -555,7 +596,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 return true;
             }
-            next = self.state(pos);
+            next = self.resolver_state(r, pos);
             if self.b.is_air(next) {
                 return true;
             }
@@ -587,11 +628,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         r.to_push.extend(middle);
     }
     fn add_branching_blocks(&self, r: &mut Resolver, from: BlockPos) -> bool {
-        let from_state = self.state(from);
+        let from_state = self.resolver_state(r, from);
         for direction in Direction::ALL {
             if super::query::axis_of(direction) != super::query::axis_of(r.push_direction) {
                 let neighbour = rel(from, direction);
-                let neighbour_state = self.state(neighbour);
+                let neighbour_state = self.resolver_state(r, neighbour);
                 if self.can_stick(r, neighbour_state, from_state)
                     && !self.add_block_line(r, neighbour, direction)
                 {
@@ -623,11 +664,35 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         extending: bool,
         sticky: bool,
     ) -> Option<bool> {
-        let b = self.b;
-        let arm = rel(piston_pos, direction);
-        if !extending && b.is_block(self.state(arm), b.named.piston_head) {
-            self.set_block(arm, b.air(), 276);
+        match self.piston_vet_move(piston_pos, direction, extending) {
+            VettedMove::Refused => None,
+            VettedMove::Stuck => Some(false),
+            VettedMove::Move {
+                resolved,
+                replay,
+                correct_replay,
+            } => {
+                self.piston_apply_move(
+                    piston_pos,
+                    direction,
+                    extending,
+                    sticky,
+                    resolved,
+                    replay,
+                    correct_replay,
+                );
+                Some(true)
+            }
         }
+    }
+    /// Resolve a move and ask the level. A refused move must not touch the world, so a
+    /// retracting base asks before its own writes.
+    fn piston_vet_move(
+        &mut self,
+        piston_pos: BlockPos,
+        direction: Direction,
+        extending: bool,
+    ) -> VettedMove {
         let resolved = match self.piston_resolve_stick(piston_pos, direction, extending, false) {
             Ok(resolved) => resolved,
             Err(part_changed) => {
@@ -641,7 +706,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         replay.push_direction,
                     );
                 }
-                return Some(false);
+                return VettedMove::Stuck;
             }
         };
         // Only a changed sticky, slime, or adhesion answer pays for a second resolution. Include entire
@@ -654,21 +719,43 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         } else {
             None
         };
+        if !self.level.allow_piston_move(
+            piston_pos,
+            resolved.push_direction,
+            extending,
+            &resolved.to_push,
+            &resolved.to_destroy,
+        ) {
+            return VettedMove::Refused;
+        }
+        VettedMove::Move {
+            resolved,
+            replay,
+            correct_replay,
+        }
+    }
+    /// The writes of an allowed move, from the head's removal on.
+    fn piston_apply_move(
+        &mut self,
+        piston_pos: BlockPos,
+        direction: Direction,
+        extending: bool,
+        sticky: bool,
+        resolved: Resolver,
+        replay: Option<Resolver>,
+        correct_replay: bool,
+    ) {
+        let b = self.b;
+        let arm = rel(piston_pos, direction);
+        if !extending {
+            self.piston_remove_head(arm);
+        }
         let Resolver {
             to_push,
             to_destroy,
             push_direction,
             ..
         } = resolved;
-        if !self.level.allow_piston_move(
-            piston_pos,
-            push_direction,
-            extending,
-            &to_push,
-            &to_destroy,
-        ) {
-            return None;
-        }
         if correct_replay {
             self.correct_piston_replay(
                 to_push
@@ -813,7 +900,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             &to_push,
             &to_destroy,
         );
-        Some(true)
+    }
+    /// `moveBlocks`'s first step: a retracting head leaves before the structure resolves.
+    fn piston_remove_head(&mut self, arm: BlockPos) {
+        let b = self.b;
+        if b.is_block(self.state(arm), b.named.piston_head) {
+            self.set_block(arm, b.air(), 276);
+        }
     }
     /// `PistonBaseBlock.triggerEvent`.
     fn piston_trigger_event(
@@ -828,9 +921,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let direction = b.facing(state);
         let extended_state = b.table.set_bool(state, p.extended, true);
         let sticky = self.is_sticky_piston(state);
-        // A pull the level refused isn't sent: clients, who aren't asked,
-        // would replay it, so they get the blocks' changes instead.
-        let mut refused = false;
         // The signal re-check is server-only (`!level.isClientSide`): a
         // client trusts the event as sent.
         if !self.level.is_client_side() {
@@ -858,7 +948,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             });
             self.game_event(pos, "minecraft:block_activate");
         } else if a == 1 || a == 2 {
-            // An ordinary retract skips piston_move_blocks: ask before any write so a veto holds.
+            // An ordinary retract pulls nothing; ask before any write so a veto holds.
             if !sticky
                 && !self
                     .level
@@ -866,6 +956,51 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             {
                 return false;
             }
+            // A sticky pull resolves and asks here too, so a veto leaves the base and head
+            // in place; the head's cell counts as vacated, since this retract removes it.
+            let two = rel_n(pos, direction, 2);
+            let plan = if sticky {
+                let moving_state = self.state(two);
+                let piece = b.is_block(moving_state, b.named.moving_piston)
+                    && self
+                        .moving_piston(two)
+                        .is_some_and(|entity| entity.direction == direction && entity.extending);
+                if piece {
+                    StickyRetract::Piece
+                } else {
+                    let is_piston = b.is_block(moving_state, b.named.piston)
+                        || b.is_block(moving_state, b.named.sticky_piston);
+                    if a != 1
+                        || b.is_air(moving_state)
+                        || !self.is_pushable(
+                            moving_state,
+                            two,
+                            direction.opposite(),
+                            false,
+                            direction,
+                        )
+                        || (b.piston_reaction(moving_state) != PushReaction::PushPull && !is_piston)
+                    {
+                        StickyRetract::Remove
+                    } else {
+                        match self.piston_vet_move(pos, direction, false) {
+                            VettedMove::Refused => return false,
+                            VettedMove::Stuck => StickyRetract::Stuck,
+                            VettedMove::Move {
+                                resolved,
+                                replay,
+                                correct_replay,
+                            } => StickyRetract::Pull {
+                                resolved,
+                                replay,
+                                correct_replay,
+                            },
+                        }
+                    }
+                }
+            } else {
+                StickyRetract::Remove
+            };
             self.moving_piston_final_tick(rel(pos, direction));
             let moving = self.moving_piston_state(direction, sticky);
             self.set_block(pos, moving, 276);
@@ -890,41 +1025,27 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             );
             self.update_neighbors_at(pos, b.named.moving_piston);
             self.update_neighbour_shapes(moving, pos, 2, super::flags::UPDATE_LIMIT);
-            if sticky {
-                let two = rel_n(pos, direction, 2);
-                let moving_state = self.state(two);
-                let mut piston_piece = false;
-                if b.is_block(moving_state, b.named.moving_piston)
-                    && let Some(entity) = self.moving_piston(two)
-                    && entity.direction == direction
-                    && entity.extending
-                {
-                    self.moving_piston_final_tick(two);
-                    piston_piece = true;
+            match plan {
+                StickyRetract::Piece => self.moving_piston_final_tick(two),
+                StickyRetract::Remove => {
+                    self.remove_block(rel(pos, direction), false);
                 }
-                if !piston_piece {
-                    let is_piston = b.is_block(moving_state, b.named.piston)
-                        || b.is_block(moving_state, b.named.sticky_piston);
-                    if a != 1
-                        || b.is_air(moving_state)
-                        || !self.is_pushable(
-                            moving_state,
-                            two,
-                            direction.opposite(),
-                            false,
-                            direction,
-                        )
-                        || (b.piston_reaction(moving_state) != PushReaction::PushPull && !is_piston)
-                    {
-                        self.remove_block(rel(pos, direction), false);
-                    } else {
-                        refused = self
-                            .piston_move_blocks(pos, direction, false, sticky)
-                            .is_none();
-                    }
+                StickyRetract::Stuck => self.piston_remove_head(rel(pos, direction)),
+                StickyRetract::Pull {
+                    resolved,
+                    replay,
+                    correct_replay,
+                } => {
+                    self.piston_apply_move(
+                        pos,
+                        direction,
+                        false,
+                        sticky,
+                        resolved,
+                        replay,
+                        correct_replay,
+                    );
                 }
-            } else {
-                self.remove_block(rel(pos, direction), false);
             }
             let pitch = self.random().next_float() * 0.15 + 0.6;
             self.emit(LevelEvent::Sound {
@@ -936,7 +1057,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             });
             self.game_event(pos, "minecraft:block_deactivate");
         }
-        !refused
+        true
     }
 
     // ---- PistonHeadBlock ----

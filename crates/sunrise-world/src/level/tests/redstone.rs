@@ -1327,6 +1327,16 @@ fn lava_spreads_three_blocks_on_a_floor_in_the_overworld() {
 #[test]
 #[ignore = "daily"]
 fn lava_flowing_down_onto_water_makes_stone_and_stays_lava() {
+    use crate::level::sink::{Flow, LevelSink};
+
+    struct FlowLog(std::cell::RefCell<Vec<(BlockPos, BlockStateId)>>);
+    impl LevelSink for std::rc::Rc<FlowLog> {
+        fn flow(&self, flow: &Flow<'_>) -> bool {
+            self.0.borrow_mut().push((flow.to, flow.to_state));
+            true
+        }
+    }
+
     let mut w = world!();
     w.floor(0, 4, "stone");
     let (water_at, lava_at) = (BlockPos::new(0, 1, 0), BlockPos::new(0, 2, 0));
@@ -1337,9 +1347,21 @@ fn lava_flowing_down_onto_water_makes_stone_and_stays_lava() {
         w.id("lava", &[]),
         "water below does not turn the lava source to obsidian"
     );
+    let flows = std::rc::Rc::new(FlowLog(std::cell::RefCell::new(Vec::new())));
+    w.level.sink = Some(Box::new(std::rc::Rc::clone(&flows)));
     for _ in 0..80 {
         w.tick();
     }
+    assert_eq!(
+        flows
+            .0
+            .borrow()
+            .iter()
+            .find(|(to, _)| *to == water_at)
+            .map(|(_, state)| *state),
+        Some(w.id("stone", &[])),
+        "the flow reports the stone it forms, not the water it replaces"
+    );
     assert_eq!(
         w.get(water_at),
         w.id("stone", &[]),

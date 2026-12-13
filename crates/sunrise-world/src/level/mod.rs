@@ -604,7 +604,12 @@ pub trait LevelAccess: BlockEntityNeighbors {
     ) -> bool {
         true
     }
-    fn allow_block_ignite(&self, _pos: BlockPos, _cause: &'static str) -> bool {
+    fn allow_block_ignite(
+        &self,
+        _pos: BlockPos,
+        _cause: &'static str,
+        _source: Option<BlockPos>,
+    ) -> bool {
         true
     }
     fn allow_block_burn(&self, _pos: BlockPos) -> bool {

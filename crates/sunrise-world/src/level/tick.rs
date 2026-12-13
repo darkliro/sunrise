@@ -823,7 +823,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         {
                             let spread_age = 15.min(age + self.rand_int(5) / 4);
                             if self.level.allow_spread(Spread::Fire, pos, test)
-                                && self.level.allow_block_ignite(test, "spread")
+                                && self.level.allow_block_ignite(test, "spread", None)
                             {
                                 let next = self.fire_state_with_age(test, spread_age);
                                 self.set_block_and_update(test, next);
@@ -869,7 +869,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 let new_age = (age + self.rand_int(5) / 4).min(15);
                 if allowed
                     && self.level.allow_block_burn(pos)
-                    && self.level.allow_block_ignite(pos, "spread")
+                    && self.level.allow_block_ignite(pos, "spread", None)
                 {
                     let next = self.fire_state_with_age(pos, new_age);
                     self.level.on_caught_fire(self.ticks, old, pos, face);
