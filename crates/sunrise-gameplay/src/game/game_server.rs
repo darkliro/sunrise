@@ -3001,53 +3001,73 @@ mod level_sink_gates_tests {
 
         fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
             let g = Arc::clone(&self.gates);
-            ctx.subscribe::<BlockIgniteEvent>(EventPriority::Normal, move |event, _server| {
-                g.push(format!(
-                    "ignite:{},{},{}",
-                    event.pos.x, event.pos.y, event.pos.z
-                ));
-                g.veto("ignite", event);
-            });
+            ctx.subscribe_level_cancellable::<BlockIgniteEvent>(
+                EventPriority::Normal,
+                false,
+                move |event, _level| {
+                    g.push(format!(
+                        "ignite:{},{},{}",
+                        event.pos.x, event.pos.y, event.pos.z
+                    ));
+                    g.veto("ignite", event);
+                },
+            );
             let g = Arc::clone(&self.gates);
-            ctx.subscribe::<BlockBurnEvent>(EventPriority::Normal, move |event, _server| {
-                g.push(format!(
-                    "burn:{},{},{}",
-                    event.pos.x, event.pos.y, event.pos.z
-                ));
-                g.veto("burn", event);
-            });
+            ctx.subscribe_level_cancellable::<BlockBurnEvent>(
+                EventPriority::Normal,
+                false,
+                move |event, _level| {
+                    g.push(format!(
+                        "burn:{},{},{}",
+                        event.pos.x, event.pos.y, event.pos.z
+                    ));
+                    g.veto("burn", event);
+                },
+            );
             let g = Arc::clone(&self.gates);
-            ctx.subscribe::<BlockFadeEvent>(EventPriority::Normal, move |event, _server| {
-                g.push(format!(
-                    "fade:{},{},{}:{}>{}",
-                    event.pos.x,
-                    event.pos.y,
-                    event.pos.z,
-                    event.old_state.material,
-                    event.new_state.material
-                ));
-                g.veto("fade", event);
-            });
+            ctx.subscribe_level_cancellable::<BlockFadeEvent>(
+                EventPriority::Normal,
+                false,
+                move |event, _level| {
+                    g.push(format!(
+                        "fade:{},{},{}:{}>{}",
+                        event.pos.x,
+                        event.pos.y,
+                        event.pos.z,
+                        event.old_state.material,
+                        event.new_state.material
+                    ));
+                    g.veto("fade", event);
+                },
+            );
             let g = Arc::clone(&self.gates);
-            ctx.subscribe::<BlockFormEvent>(EventPriority::Normal, move |event, _server| {
-                g.push(format!(
-                    "form:{},{},{}:{}>{}",
-                    event.pos.x,
-                    event.pos.y,
-                    event.pos.z,
-                    event.old_state.material,
-                    event.new_state.material
-                ));
-                g.veto("form", event);
-            });
+            ctx.subscribe_level_cancellable::<BlockFormEvent>(
+                EventPriority::Normal,
+                false,
+                move |event, _level| {
+                    g.push(format!(
+                        "form:{},{},{}:{}>{}",
+                        event.pos.x,
+                        event.pos.y,
+                        event.pos.z,
+                        event.old_state.material,
+                        event.new_state.material
+                    ));
+                    g.veto("form", event);
+                },
+            );
             let g = Arc::clone(&self.gates);
-            ctx.subscribe::<LeavesDecayEvent>(EventPriority::Normal, move |event, _server| {
-                g.push(format!(
-                    "decay:{},{},{}",
-                    event.pos.x, event.pos.y, event.pos.z
-                ));
-                g.veto("decay", event);
-            });
+            ctx.subscribe_level_cancellable::<LeavesDecayEvent>(
+                EventPriority::Normal,
+                false,
+                move |event, _level| {
+                    g.push(format!(
+                        "decay:{},{},{}",
+                        event.pos.x, event.pos.y, event.pos.z
+                    ));
+                    g.veto("decay", event);
+                },
+            );
             Ok(())
         }
     }
