@@ -374,6 +374,9 @@ impl LevelAccess for TestLevel {
     fn level_sink(&self) -> Option<&dyn LevelSink> {
         self.sink.as_deref()
     }
+    fn level_read(&self) -> Option<&dyn LevelRead> {
+        Some(self)
+    }
     fn allow_block_ignite(
         &self,
         pos: BlockPos,

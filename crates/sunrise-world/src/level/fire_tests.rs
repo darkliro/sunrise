@@ -2,8 +2,8 @@
 //! answer `fire_odds`, `is_fire_source`, `ignited_by_lava` and `on_caught_fire`. Needs the
 //! prepared client resources (skipped when absent), as `tests` does.
 use super::tests::{World, fixture};
-use super::*;
 use super::update::{above, below};
+use super::*;
 
 fn world() -> World<'static> {
     World::new(fixture())
@@ -330,7 +330,9 @@ fn lava_lights_one_fire_with_one_ignite_and_no_form() {
         forms: std::cell::Cell::new(0),
     });
     w.level.sink = Some(Box::new(std::rc::Rc::clone(&log)));
-    w.b().sim(&mut w.level, &mut w.ticks).lava_random_tick(source);
+    w.b()
+        .sim(&mut w.level, &mut w.ticks)
+        .lava_random_tick(source);
     assert_eq!(
         log.ignites.borrow().as_slice(),
         &[(above_fuel, IgniteCause::Lava, Some(source))],

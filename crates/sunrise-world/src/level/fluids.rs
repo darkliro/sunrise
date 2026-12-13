@@ -831,15 +831,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if lava && direction == Direction::Down && b.is_water_fluid(self.fluid_at(pos).kind()) {
             let stone = b.default_of(b.named.stone);
             // The block that forms is the one the flow reports, not the water it replaces.
-            if self.level.level_sink().is_some()
-                && !self.fluid_flow_allowed(from, pos, stone, kind)
+            if self.level.level_sink().is_some() && !self.fluid_flow_allowed(from, pos, stone, kind)
             {
                 return;
             }
-            if b.instance_of(state, Class::Liquid)
-                && let Some(state) = self.level.fluid_place_block(pos, from, stone)
-            {
-                self.set_block_and_update(pos, state);
+            if b.instance_of(state, Class::Liquid) {
+                self.set_block_and_update(pos, stone);
             }
             self.level_event(1501, pos, 0);
             return;
@@ -1139,6 +1136,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
             }
         } else {
+            let mut asked = [None; 3];
+            let mut asked_len = 0;
             for _ in 0..3 {
                 let dx = self.random().next_int_bound(3).unwrap_or(0) - 1;
                 let dz = self.random().next_int_bound(3).unwrap_or(0) - 1;
@@ -1147,11 +1146,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     return;
                 }
                 if self.is_empty_block(above(test)) && self.lava_flammable(test, Direction::Up) {
-                    if !self.level.allow_block_ignite(above(test), "lava", Some(pos)) {
+                    let fire_at = above(test);
+                    if asked[..asked_len].contains(&Some(fire_at)) {
+                        continue;
+                    }
+                    asked[asked_len] = Some(fire_at);
+                    asked_len += 1;
+                    if !self.level.allow_block_ignite(fire_at, "lava", Some(pos)) {
                         continue;
                     }
                     let fire = self.fire_state_for(test);
-                    self.set_block_and_update(above(test), fire);
+                    self.set_block_and_update(fire_at, fire);
                 }
             }
         }
