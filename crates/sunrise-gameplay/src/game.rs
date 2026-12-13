@@ -20,6 +20,8 @@ mod lava_cauldron_contact_tests;
 pub mod plugin_host;
 #[path = "game/plugin/level_sink.rs"]
 pub mod plugin_level_sink;
+#[path = "game/plugin/level_sink_levels.rs"]
+mod plugin_level_sink_levels;
 #[cfg(test)]
 #[path = "game/plugin/protection_demo.rs"]
 mod protection_demo;
@@ -148,6 +150,8 @@ pub struct ServerGame<'a> {
     pub server: server_side::ServerState,
     pub plugin_host: plugin_host::SunrisePluginHost,
     pub plugin_level_sink: Option<plugin_level_sink::PluginLevelSink>,
+    /// The chunks whose generation populated; level events skip the writes before that.
+    pub populated_chunks: std::collections::BTreeSet<sunrise_core::position::ChunkPos>,
 }
 impl<'a> std::ops::Deref for ServerGame<'a> {
     type Target = sunrise_gameplay_common::game::CommonGame<'a>;

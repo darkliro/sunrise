@@ -1970,6 +1970,7 @@ impl<'a> ServerGame<'a> {
             server: *server,
             plugin_host,
             plugin_level_sink: None,
+            populated_chunks: std::collections::BTreeSet::new(),
         };
         if game.native_authoritative() {
             let bus = game.plugin_host.events().clone();

@@ -15,6 +15,10 @@ impl LevelRead for GameLevel<'_> {
         Some(&self.facts.get(self.block_state(pos)).name)
     }
 
+    fn block_name_of(&self, state: sunrise_world::registry::BlockStateId) -> Option<&str> {
+        Some(&self.facts.get(state).name)
+    }
+
     fn is_chunk_loaded(&self, pos: BlockPos) -> bool {
         self.world.loaded(pos.x, pos.z)
     }

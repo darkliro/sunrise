@@ -175,12 +175,16 @@ impl LevelRead for TestLevel {
     fn block_name(&self, _pos: BlockPos) -> Option<&str> {
         None
     }
+    fn block_name_of(&self, _state: BlockStateId) -> Option<&str> {
+        None
+    }
     fn is_chunk_loaded(&self, _pos: BlockPos) -> bool {
         true
     }
     fn highest_block_y(&self, x: i32, z: i32) -> i32 {
         self.world_surface(x, z)
     }
+    #[allow(clippy::misnamed_getters)] // `time` is the day clock; `full_time` is the game time.
     fn time(&self) -> i64 {
         self.day_time
     }

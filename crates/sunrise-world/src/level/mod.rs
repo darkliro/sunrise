@@ -704,6 +704,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn level_sink(&self) -> Option<&dyn sink::LevelSink> {
         None
     }
+    /// The read-only view a sink payload hands its host; the default has none.
+    fn level_read(&self) -> Option<&dyn sink::LevelRead> {
+        None
+    }
     /// Whether the piston at `piston` may push the blocks `push` one step
     /// `direction` and destroy `destroy` (`PistonBaseBlock.moveBlocks`, once
     /// the structure resolved; `extending` is the piston's move type).

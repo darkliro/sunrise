@@ -98,7 +98,7 @@ impl SectionPos {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkPos {
     pub x: i32,
     pub z: i32,

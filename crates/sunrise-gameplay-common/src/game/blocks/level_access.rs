@@ -619,6 +619,10 @@ impl LevelAccess for GameLevel<'_> {
         self.sink
     }
     #[inline]
+    fn level_read(&self) -> Option<&dyn sunrise_world::level::sink::LevelRead> {
+        Some(self)
+    }
+    #[inline]
     fn allow_piston_move(
         &self,
         piston: BlockPos,
