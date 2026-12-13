@@ -3,6 +3,7 @@
 //! prepared client resources (skipped when absent), as `tests` does.
 use super::tests::{World, fixture};
 use super::*;
+use super::update::{above, below};
 
 fn world() -> World<'static> {
     World::new(fixture())
