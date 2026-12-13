@@ -12,6 +12,11 @@ use sunrise_gameplay_common::game::{
 };
 use sunrise_items::items::{ItemStack, Items};
 use sunrise_level::containers::{BlockEntity, ModMenuType};
+use sunrise_plugin_sdk::event::Cancellable;
+use sunrise_plugin_sdk::events::inventory::CraftItemEvent;
+use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::inventory::{ClickType, InventoryAction};
+use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::lan::recipes;
 use sunrise_sim::{
@@ -170,6 +175,47 @@ pub(in crate::game) fn store_player(menu: &mut Menu, g: &mut Guest) {
     }
     g.offhand = menu.player_item(OFFHAND).cloned();
     g.carried = menu.carried.take();
+}
+
+/// The click and action a result-slot take names for `CraftItemEvent`: the pickup, shift-click
+/// and swap inputs, mapped as `hub_click_server`'s click mapping does.
+fn craft_click(p: &play::ContainerClick) -> (ClickType, InventoryAction) {
+    use sunrise_sim::lan::menu::input as click_input;
+    match p.input {
+        click_input::PICKUP if p.button == 1 => (ClickType::Right, InventoryAction::PickupHalf),
+        click_input::PICKUP => (ClickType::Left, InventoryAction::PickupAll),
+        click_input::QUICK_MOVE if p.button == 1 => {
+            (ClickType::ShiftRight, InventoryAction::MoveToOtherInventory)
+        }
+        click_input::QUICK_MOVE => (ClickType::ShiftLeft, InventoryAction::MoveToOtherInventory),
+        click_input::SWAP if p.button == 40 => {
+            (ClickType::SwapOffhand, InventoryAction::SwapWithCursor)
+        }
+        click_input::SWAP => (ClickType::NumberKey, InventoryAction::HotbarSwap),
+        _ => (ClickType::Left, InventoryAction::Nothing),
+    }
+}
+
+/// Whether a packet click asks for the craft result in slot 0 with an input that takes it. A
+/// recipe book placement or a transfer writes the grid and takes nothing.
+fn takes_craft_result(p: &play::ContainerClick) -> bool {
+    p.slot == 0
+        && matches!(
+            p.input,
+            sunrise_sim::lan::menu::input::PICKUP
+                | sunrise_sim::lan::menu::input::QUICK_MOVE
+                | sunrise_sim::lan::menu::input::SWAP
+        )
+}
+
+/// The SDK view of an engine stack, as the hub click event reads one.
+fn sdk_stack(stack: &ItemStack) -> Option<sunrise_plugin_sdk::item::ItemStack> {
+    if stack.count == 0 || &*stack.item == "minecraft:air" {
+        return None;
+    }
+    let material = sunrise_plugin_sdk::item::MaterialId::parse(&stack.item).ok()?;
+    let amount = u8::try_from(stack.count.min(99)).ok().filter(|a| *a > 0)?;
+    sunrise_plugin_sdk::item::ItemStack::new(material, amount).ok()
 }
 
 /// Inventory.placeItemBackInInventory for each stack: what doesn't fit is
@@ -468,6 +514,45 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
+    /// Ask plugins' `CraftItemEvent` before a click takes `grid`'s result; true when a listener
+    /// vetoed the take, so the caller writes nothing. The recipe and result are the ones
+    /// `RecipeManager.getRecipeFor` matches for the grid the click finds (2x2 `size` 2, table
+    /// `size` 3).
+    fn craft_item_event(
+        &mut self,
+        player: u128,
+        grid: &[Option<ItemStack>],
+        size: usize,
+        p: &play::ContainerClick,
+    ) -> bool {
+        if !self.plugin_host().event_listeners::<CraftItemEvent>() {
+            return false;
+        }
+        let found = {
+            let recipes = self.recipes();
+            recipes
+                .find(&self.common.loop_context, grid, size)
+                .map(|(id, stack)| (sunrise_sim::crafting::qualified(id), stack))
+        };
+        let Some((recipe, result)) = found else {
+            return false;
+        };
+        let Ok(recipe_key) = NamespacedKey::parse(&recipe) else {
+            return false;
+        };
+        let (click, action) = craft_click(p);
+        let mut event = CraftItemEvent {
+            player: PlayerId::new(player),
+            recipe_key,
+            result: sdk_stack(&result),
+            click,
+            action,
+            cancelled: false,
+        };
+        self.plugin_dispatch(&mut event);
+        event.is_cancelled()
+    }
+
     /// A click on the guest's inventory menu (window 0): `InventoryMenu`,
     /// crafting grid included. False for other windows.
     pub(in crate::game::server_side) fn lan_inventory_click(
@@ -494,6 +579,15 @@ impl crate::game::ServerGame<'_> {
             .take()
             .unwrap_or_else(|| Box::new(Menu::new(Kind::Inventory)));
         let grid = host.hub.guests[gi].craft_grid.clone();
+        let uuid = host.hub.guests[gi].uuid;
+        if takes_craft_result(p) && self.craft_item_event(uuid, &grid, 2, p) {
+            let Some(host) = self.server.lan.as_mut() else {
+                return true;
+            };
+            *host.menus.entry(conn).or_default().crafting.inventory = Some(menu);
+            host.hub.send_inventory(gi);
+            return true;
+        }
         let Some(changed) = self.guest_menu_click(gi, &mut menu, p, move |menu, env| {
             for (k, s) in grid.iter().enumerate() {
                 menu.set_slot(env, 1 + k, s.clone());
@@ -1891,6 +1985,26 @@ impl crate::game::ServerGame<'_> {
             && !host.hub.guests[gi].spectator()
             && self.lan_table_valid(&host.hub.guests[gi], pos)
         {
+            let uuid = self
+                .server
+                .lan
+                .as_ref()
+                .map_or(u128::MAX, |host| host.hub.guests[gi].uuid);
+            let grid: Vec<Option<ItemStack>> =
+                (1..10).map(|k| menu.slot(k).cloned()).collect();
+            if takes_craft_result(p) && self.craft_item_event(uuid, &grid, 3, p) {
+                if let Some(play) = self
+                    .server
+                    .lan
+                    .as_mut()
+                    .and_then(|host| host.menus.get_mut(&conn))
+                    && play.crafting.table.stamp() == owner
+                {
+                    play.crafting.table.restore(Some((window, state, menu, pos)));
+                    self.lan_send_table_content(conn);
+                }
+                return true;
+            }
             let click = super::lan_pickup::click_of(p);
             let Some(mut changed) =
                 self.guest_menu_op_decided(gi, &mut menu, Some(click), None, |menu, env| {
@@ -2593,3 +2707,290 @@ mod furnace_take_tests_server;
 #[cfg(test)]
 #[path = "lan_crafting/recipe_award_tests_server.rs"]
 mod recipe_award_tests_server;
+
+
+#[cfg(test)]
+mod craft_event_tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_guests;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use sunrise_plugin_sdk::event::EventPriority;
+    use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
+    use sunrise_plugin_sdk::plugin::PluginMeta;
+    use sunrise_plugin_sdk::prelude::SdkResult;
+    use sunrise_protocol::packets::play::Serverbound as S;
+    use sunrise_sim::lan::menu::input;
+    use sunrise_sim::lan::{Out, PlayerSender};
+
+    const GUEST: u32 = 12;
+    const TABLE: [i32; 3] = [2, 64, 5];
+
+    #[derive(Default)]
+    struct Control {
+        seen: Mutex<Vec<String>>,
+        veto: AtomicBool,
+    }
+
+    struct Recorder {
+        meta: PluginMeta,
+        control: Arc<Control>,
+    }
+
+    impl Plugin for Recorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let control = Arc::clone(&self.control);
+            ctx.subscribe::<CraftItemEvent>(EventPriority::Normal, move |event, _server| {
+                let stack = |item: &Option<sunrise_plugin_sdk::item::ItemStack>| {
+                    item.as_ref().map_or_else(
+                        || "-".to_owned(),
+                        |s| format!("{}:{}", s.material, s.amount),
+                    )
+                };
+                control.seen.lock().unwrap().push(format!(
+                    "{}:{}:{}:{:?}:{:?}",
+                    event.player.as_u128(),
+                    event.recipe_key,
+                    stack(&event.result),
+                    event.click,
+                    event.action,
+                ));
+                if control.veto.load(Ordering::Relaxed) {
+                    event.set_cancelled(true);
+                }
+            });
+            Ok(())
+        }
+    }
+
+    fn record(game: &mut crate::game::ServerGame<'_>) -> (Arc<Control>, mpsc::Receiver<Out>) {
+        let (tx, rx) = mpsc::channel();
+        game.server.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+            guest.sender = PlayerSender::new(tx, Arc::default());
+        });
+        let control = Arc::new(Control::default());
+        game.plugin_host_mut()
+            .plugins_mut()
+            .register(Box::new(Recorder {
+                meta: PluginMeta::new("craft-recorder", "1.0.0"),
+                control: Arc::clone(&control),
+            }))
+            .unwrap();
+        game.plugin_boot().unwrap();
+        (control, rx)
+    }
+
+    fn click(container: i32, slot: i16, button: i8, input: i32) -> play::ContainerClick {
+        play::ContainerClick {
+            container,
+            state: 0,
+            slot,
+            button,
+            input,
+            changed: Vec::new(),
+            carried: None,
+        }
+    }
+
+    fn set_log(game: &mut crate::game::ServerGame<'_>) {
+        game.server.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+            guest.craft_grid[0] = Some(ItemStack::new("minecraft:oak_log", 1));
+        });
+    }
+
+    fn open_table(game: &mut crate::game::ServerGame<'_>) -> i32 {
+        game.world.chunks.insert(
+            (TABLE[0] >> 4, TABLE[2] >> 4),
+            Arc::new(sunrise_level::chunk::Chunk::empty(
+                TABLE[0] >> 4,
+                TABLE[2] >> 4,
+            )),
+        );
+        let state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:crafting_table")
+            .unwrap();
+        game.world
+            .set(TABLE[0], TABLE[1], TABLE[2], state)
+            .unwrap();
+        game.lan_open_crafting(GUEST, TABLE);
+        game.server.lan.as_ref().unwrap().menus[&GUEST]
+            .crafting
+            .table
+            .as_ref()
+            .unwrap()
+            .0
+    }
+
+    fn fill_table_grid(game: &mut crate::game::ServerGame<'_>) {
+        let (window, state, mut menu, pos) = game
+            .server
+            .lan
+            .as_mut()
+            .unwrap()
+            .menus
+            .get_mut(&GUEST)
+            .unwrap()
+            .crafting
+            .table
+            .take()
+            .unwrap();
+        game.guest_menu_op(0, &mut menu, |menu, env| {
+            menu.set_slot(env, 1, Some(ItemStack::new("minecraft:oak_log", 1)));
+        });
+        game.server
+            .lan
+            .as_mut()
+            .unwrap()
+            .menus
+            .get_mut(&GUEST)
+            .unwrap()
+            .crafting
+            .table = Some((window, state, menu, pos));
+    }
+
+    fn seen(control: &Control) -> Vec<String> {
+        control.seen.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn an_inventory_craft_click_reaches_the_listener_with_recipe_and_result() {
+        with_guests(|game| {
+            let (control, _rx) = record(game);
+            set_log(game);
+            game.lan_guest_packet(GUEST, S::ContainerClick(click(0, 0, 0, input::PICKUP)));
+            assert_eq!(
+                seen(&control),
+                vec!["12:minecraft:oak_planks:minecraft:oak_planks:4:Left:PickupAll".to_owned()]
+            );
+        });
+    }
+
+    #[test]
+    fn a_vetoed_inventory_craft_writes_nothing_and_keeps_the_menu() {
+        with_guests(|game| {
+            let (control, _rx) = record(game);
+            control.veto.store(true, Ordering::Relaxed);
+            set_log(game);
+            game.lan_guest_packet(GUEST, S::ContainerClick(click(0, 0, 0, input::PICKUP)));
+            assert_eq!(seen(&control).len(), 1, "the craft was heard and vetoed");
+            let host = game.server.lan.as_ref().unwrap();
+            assert_eq!(
+                host.hub.guests[0].craft_grid[0],
+                Some(ItemStack::new("minecraft:oak_log", 1)),
+                "the grid kept the log"
+            );
+            assert_eq!(host.hub.guests[0].carried, None, "nothing was taken");
+            assert!(
+                host.menus[&GUEST].crafting.inventory.is_some(),
+                "the inventory menu stayed"
+            );
+            assert!(
+                !host.hub.guests[0]
+                    .inventory
+                    .iter()
+                    .flatten()
+                    .any(|stack| &*stack.item == "minecraft:oak_planks"),
+                "no planks reached the inventory"
+            );
+        });
+    }
+
+    #[test]
+    fn an_allowed_inventory_craft_takes_the_result() {
+        with_guests(|game| {
+            let (control, _rx) = record(game);
+            set_log(game);
+            game.lan_guest_packet(GUEST, S::ContainerClick(click(0, 0, 0, input::PICKUP)));
+            assert_eq!(seen(&control).len(), 1, "the craft was heard");
+            let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
+            assert_eq!(
+                guest.carried,
+                Some(ItemStack::new("minecraft:oak_planks", 4)),
+                "the cursor took the result"
+            );
+            assert_eq!(guest.craft_grid[0], None, "the log was used up");
+        });
+    }
+
+    #[test]
+    fn a_crafting_table_click_reaches_the_listener_and_takes_the_result() {
+        with_guests(|game| {
+            let (control, _rx) = record(game);
+            let window = open_table(game);
+            fill_table_grid(game);
+            game.lan_guest_packet(
+                GUEST,
+                S::ContainerClick(click(window, 0, 0, input::PICKUP)),
+            );
+            assert_eq!(
+                seen(&control),
+                vec!["12:minecraft:oak_planks:minecraft:oak_planks:4:Left:PickupAll".to_owned()]
+            );
+            let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
+            assert_eq!(
+                guest.carried,
+                Some(ItemStack::new("minecraft:oak_planks", 4))
+            );
+        });
+    }
+
+    #[test]
+    fn a_vetoed_crafting_table_click_keeps_the_grid_and_menu() {
+        with_guests(|game| {
+            let (control, _rx) = record(game);
+            control.veto.store(true, Ordering::Relaxed);
+            let window = open_table(game);
+            fill_table_grid(game);
+            game.lan_guest_packet(
+                GUEST,
+                S::ContainerClick(click(window, 0, 0, input::PICKUP)),
+            );
+            assert_eq!(seen(&control).len(), 1, "the craft was heard and vetoed");
+            let host = game.server.lan.as_ref().unwrap();
+            let (kept, _, menu, _) = host.menus[&GUEST].crafting.table.as_ref().unwrap();
+            assert_eq!(*kept, window, "the table stayed open");
+            assert_eq!(
+                menu.slot(1),
+                Some(&ItemStack::new("minecraft:oak_log", 1)),
+                "the grid kept the log"
+            );
+            assert_eq!(
+                menu.slot(0),
+                Some(&ItemStack::new("minecraft:oak_planks", 4)),
+                "the result stayed"
+            );
+            assert_eq!(host.hub.guests[0].carried, None, "nothing was taken");
+        });
+    }
+
+    #[test]
+    fn a_crafting_table_shift_click_reaches_the_listener_and_moves_the_result() {
+        with_guests(|game| {
+            let (control, _rx) = record(game);
+            let window = open_table(game);
+            fill_table_grid(game);
+            game.lan_guest_packet(
+                GUEST,
+                S::ContainerClick(click(window, 0, 0, input::QUICK_MOVE)),
+            );
+            assert_eq!(seen(&control).len(), 1, "the craft was heard");
+            let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
+            assert!(
+                guest
+                    .inventory
+                    .iter()
+                    .flatten()
+                    .any(|stack| &*stack.item == "minecraft:oak_planks"),
+                "the planks landed in the inventory"
+            );
+            assert_eq!(guest.carried, None, "nothing stayed on the cursor");
+        });
+    }
+}
