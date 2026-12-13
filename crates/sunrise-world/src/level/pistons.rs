@@ -858,6 +858,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             });
             self.game_event(pos, "minecraft:block_activate");
         } else if a == 1 || a == 2 {
+            // An ordinary retract skips piston_move_blocks: ask before any write so a veto holds.
+            if !sticky
+                && !self
+                    .level
+                    .allow_piston_move(pos, direction.opposite(), false, &[], &[])
+            {
+                return false;
+            }
             self.moving_piston_final_tick(rel(pos, direction));
             let moving = self.moving_piston_state(direction, sticky);
             self.set_block(pos, moving, 276);

@@ -76,12 +76,21 @@ impl GameLevel<'_> {
         destroy: &'a [BlockPos],
     ) -> sunrise_world::level::sink::PistonMove<'a> {
         let state = self.block_state(piston);
+        let name = self.facts.get(state).name.as_ref();
+        // A retracting sticky piston is already a moving piston; its `type` keeps the kind.
+        let sticky = name == "minecraft:sticky_piston"
+            || (name == "minecraft:moving_piston"
+                && self
+                    .registry
+                    .state(state)
+                    .and_then(|state| state.properties.get("type"))
+                    .is_some_and(|kind| kind == "sticky"));
         sunrise_world::level::sink::PistonMove {
             read: self,
             piston,
             direction,
             extending,
-            sticky: self.facts.get(state).name.as_ref() == "minecraft:sticky_piston",
+            sticky,
             push,
             destroy,
         }

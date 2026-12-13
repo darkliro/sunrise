@@ -8,7 +8,8 @@ use sunrise_plugin_sdk::environment::{Difficulty, GameRuleValue, WeatherState, W
 use sunrise_plugin_sdk::event::Cancellable;
 use sunrise_plugin_sdk::events::block::{
     BlockBurnEvent, BlockFadeEvent, BlockFormEvent, BlockFromToEvent, BlockGrowEvent,
-    BlockIgniteEvent, BlockPistonExtendEvent, BlockSpreadEvent, LeavesDecayEvent,
+    BlockIgniteEvent, BlockPistonExtendEvent, BlockPistonRetractEvent, BlockSpreadEvent,
+    LeavesDecayEvent,
 };
 use sunrise_plugin_sdk::identity::WorldId;
 use sunrise_plugin_sdk::item::MaterialId;
@@ -52,15 +53,30 @@ impl PluginLevelSink {
 
 impl LevelSink for PluginLevelSink {
     fn piston_move(&self, piston: &PistonMove<'_>) -> bool {
-        // Retraction is not part of this slice; only the extend event exists.
-        if !piston.extending {
-            return true;
+        // The SDK event reports the piston's facing, which a retract reverses from the step.
+        let face = block_face(if piston.extending {
+            piston.direction
+        } else {
+            piston.direction.opposite()
+        });
+        let blocks = || piston.push.iter().copied().map(sdk_pos).collect();
+        if piston.extending {
+            return self
+                .level_event::<BlockPistonExtendEvent>(piston.read, || BlockPistonExtendEvent {
+                    pos: sdk_pos(piston.piston),
+                    world: self.world.clone(),
+                    direction: face,
+                    blocks: blocks(),
+                    is_sticky: piston.sticky,
+                    cancelled: false,
+                })
+                .unwrap_or(true);
         }
-        self.level_event::<BlockPistonExtendEvent>(piston.read, || BlockPistonExtendEvent {
+        self.level_event::<BlockPistonRetractEvent>(piston.read, || BlockPistonRetractEvent {
             pos: sdk_pos(piston.piston),
             world: self.world.clone(),
-            direction: block_face(piston.direction),
-            blocks: piston.push.iter().copied().map(sdk_pos).collect(),
+            direction: face,
+            blocks: blocks(),
             is_sticky: piston.sticky,
             cancelled: false,
         })

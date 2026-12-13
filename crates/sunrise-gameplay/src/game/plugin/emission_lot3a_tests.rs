@@ -319,6 +319,30 @@ impl Plugin for Recorder {
         );
 
         let c = Arc::clone(&self.control);
+        ctx.subscribe_level::<sunrise_plugin_sdk::events::block::BlockPistonRetractEvent>(
+            EventPriority::Normal,
+            move |event, level| {
+                let blocks: Vec<(i32, i32, i32)> = event
+                    .blocks
+                    .iter()
+                    .map(|pos| (pos.x, pos.y, pos.z))
+                    .collect();
+                c.push(format!(
+                    "piston_retract:{}:{}:{}:{:?}:{}:{blocks:?}",
+                    event.pos.x, event.pos.y, event.pos.z, event.direction, event.is_sticky
+                ));
+                c.push(format!(
+                    "piston_retract_world:{}:{}",
+                    event.world,
+                    level.world_id()
+                ));
+                if c.cancels("piston_retract") {
+                    event.set_cancelled(true);
+                }
+            },
+        );
+
+        let c = Arc::clone(&self.control);
         ctx.subscribe::<sunrise_plugin_sdk::events::block::BlockFertilizeEvent>(
             EventPriority::Normal,
             move |event, _server| {
@@ -604,6 +628,136 @@ fn engine_piston_extend_cancellation_keeps_the_pushed_block() {
     let (moved, lines) = piston_run(false);
     assert!(moved, "the allowed push moves the block one step");
     assert!(some_line(&lines, "piston:").contains("(6, 100, 5)"));
+}
+
+fn piston_state(
+    game: &ServerGame<'_>,
+    name: &str,
+    properties: &[(&str, &str)],
+) -> sunrise_world::registry::BlockStateId {
+    game.common
+        .pack
+        .assets
+        .registry
+        .resolve(&sunrise_world::chunk::BlockState {
+            name: name.to_owned(),
+            properties: properties
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        })
+        .unwrap()
+}
+
+/// Extend a piston, then remove its power, ticking each move through to its end.
+fn piston_cycle(game: &mut ServerGame<'_>, sticky: bool, cancel_retract: bool, control: &Control) {
+    use sunrise_world::level::flags;
+    if cancel_retract {
+        control.cancel("piston_retract");
+    }
+    let piston = if sticky {
+        "minecraft:sticky_piston"
+    } else {
+        "minecraft:piston"
+    };
+    game.set_test_block_state((6, 100, 6), piston, flags::UPDATE_ALL);
+    game.set_test_block_state((6, 100, 5), "minecraft:dirt", flags::UPDATE_ALL);
+    game.set_test_block_state((6, 100, 7), "minecraft:redstone_block", flags::UPDATE_ALL);
+    for _ in 0..4 {
+        game.tick_world(true).unwrap();
+    }
+    game.set_test_block_state((6, 100, 7), "minecraft:air", flags::UPDATE_ALL);
+    for _ in 0..4 {
+        game.tick_world(true).unwrap();
+    }
+}
+
+fn piston_lines(sticky: bool, cancel_retract: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    with_resident_guests(|game| {
+        let control = record(game);
+        piston_cycle(game, sticky, cancel_retract, &control);
+        lines = control.lines();
+    });
+    lines
+}
+
+/// Each move is announced exactly once: the retract reports the piston's facing, the pulled block
+/// for a sticky piston and an empty list for an ordinary one.
+#[test]
+fn engine_piston_events_fire_once_per_move() {
+    for sticky in [false, true] {
+        let lines = piston_lines(sticky, false);
+        let extends = lines
+            .iter()
+            .filter(|line| line.starts_with("piston:"))
+            .count();
+        let retracts = lines
+            .iter()
+            .filter(|line| line.starts_with("piston_retract:"))
+            .count();
+        assert_eq!(extends, 1, "one extend event: {lines:?}");
+        assert_eq!(retracts, 1, "one retract event: {lines:?}");
+        assert_eq!(
+            some_line(&lines, "piston:"),
+            format!("piston:6:100:6:North:{sticky}:[(6, 100, 5)]")
+        );
+        let pulled = if sticky {
+            "true:[(6, 100, 4)]"
+        } else {
+            "false:[]"
+        };
+        assert_eq!(
+            some_line(&lines, "piston_retract:"),
+            format!("piston_retract:6:100:6:North:{pulled}")
+        );
+        assert_eq!(
+            some_line(&lines, "piston_retract_world:"),
+            "piston_retract_world:minecraft:overworld:minecraft:overworld"
+        );
+    }
+}
+
+/// An ordinary retract is vetoed before the head leaves, so the piston stays extended.
+#[test]
+fn engine_piston_retract_cancellation_keeps_the_piston_extended() {
+    with_resident_guests(|game| {
+        let control = record(game);
+        piston_cycle(game, false, true, &control);
+        let lines = control.lines();
+        assert_eq!(
+            some_line(&lines, "piston_retract:"),
+            "piston_retract:6:100:6:North:false:[]"
+        );
+        assert_eq!(
+            game.common.world.block(6, 100, 6),
+            piston_state(
+                game,
+                "minecraft:piston",
+                &[("facing", "north"), ("extended", "true")]
+            ),
+            "the vetoed retract keeps the piston extended"
+        );
+        assert_eq!(
+            game.common.world.block(6, 100, 5),
+            piston_state(
+                game,
+                "minecraft:piston_head",
+                &[("facing", "north"), ("type", "normal")]
+            ),
+            "the vetoed retract leaves the head"
+        );
+        assert_eq!(
+            game.common.world.block(6, 100, 4),
+            game.common
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:dirt")
+                .unwrap(),
+            "the pushed block stays where the extend left it"
+        );
+    });
 }
 
 /// An entity blast is announced with its block list; a veto keeps every block, while the
