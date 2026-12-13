@@ -4,6 +4,7 @@ use super::{
     Behaviours, LevelAccess, LevelEvent, Sim, Spread, Ticks,
     classes::Class,
     data::state_flags,
+    sink::{Grow, Spread as SpreadEvent},
     update::{HORIZONTAL, above, below, rel},
 };
 use crate::{fluid::FluidKind, registry::BlockStateId};
@@ -333,8 +334,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         {
                             let height = self.bamboo_height_below(pos) + 1;
                             if height < 16 && self.level.crop_grow_pre(pos, state, roll) {
-                                self.bamboo_grow(state, pos, height);
-                                self.level.crop_grow_post(pos, state);
+                                let grown = self.grow(
+                                    b.table.name(state),
+                                    [above(pos), below(pos), pos.offset(0, -2, 0)],
+                                    |sim| sim.bamboo_grow(state, pos, height),
+                                );
+                                if grown {
+                                    self.level.crop_grow_post(pos, state);
+                                }
                             }
                         }
                     }
@@ -352,8 +359,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     let roll = self.rand_int(5) == 0;
                     let age = b.table.int(state, p.age);
                     if age < 2 && self.level.crop_grow_pre(pos, state, roll) {
-                        self.set_block(pos, b.table.set_int(state, p.age, age + 1), 2);
-                        self.level.crop_grow_post(pos, state);
+                        let next = b.table.set_int(state, p.age, age + 1);
+                        let grown = self.grow(b.table.name(state), [pos], |sim| {
+                            sim.set_block(pos, next, 2);
+                        });
+                        if grown {
+                            self.level.crop_grow_post(pos, state);
+                        }
                     }
                 }
                 Class::Farmland => self.farmland_random_tick(state, pos),
@@ -383,8 +395,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                             && self.growing_plant_can_grow_into(state, self.state(growth))
                         {
                             let next = self.growing_plant_grow_into_state(state);
-                            self.set_block_and_update(growth, next);
-                            self.level.crop_grow_post(growth, state);
+                            let grown = self.grow(b.table.name(state), [growth], |sim| {
+                                sim.set_block_and_update(growth, next);
+                            });
+                            if grown {
+                                self.level.crop_grow_post(growth, state);
+                            }
                         }
                     }
                 }
@@ -430,8 +446,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     if age < 3 {
                         let roll = self.rand_int(10) == 0;
                         if self.level.crop_grow_pre(pos, state, roll) {
-                            self.set_block(pos, b.table.set_int(state, p.age, age + 1), 2);
-                            self.level.crop_grow_post(pos, state);
+                            let next = b.table.set_int(state, p.age, age + 1);
+                            let grown = self.grow(b.table.name(state), [pos], |sim| {
+                                sim.set_block(pos, next, 2);
+                            });
+                            if grown {
+                                self.level.crop_grow_post(pos, state);
+                            }
                         }
                     }
                 }
@@ -472,12 +493,20 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         }
                         if height < 3 && self.level.crop_grow_pre(pos, state, true) {
                             let age = b.table.int(state, p.age);
-                            if age == 15 {
-                                self.set_block_and_update(above(pos), b.default_of(block));
+                            let grown = self.grow(
+                                b.table.name(state),
+                                [above(pos), pos],
+                                |sim| {
+                                    if age == 15 {
+                                        sim.set_block_and_update(above(pos), b.default_of(block));
+                                        sim.set_block(pos, b.table.set_int(state, p.age, 0), 260);
+                                    } else {
+                                        sim.set_block(pos, b.table.set_int(state, p.age, age + 1), 260);
+                                    }
+                                },
+                            );
+                            if grown && age == 15 {
                                 self.level.crop_grow_post(above(pos), state);
-                                self.set_block(pos, b.table.set_int(state, p.age, 0), 260);
-                            } else {
-                                self.set_block(pos, b.table.set_int(state, p.age, age + 1), 260);
                             }
                         }
                     }
@@ -491,9 +520,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                             && self.level.crop_grow_pre(pos, state, roll)
                         {
                             let next = b.table.set_int(state, p.age, age + 1);
-                            self.set_block(pos, next, 2);
-                            self.game_event(pos, "minecraft:block_change");
-                            self.level.crop_grow_post(pos, state);
+                            let grown = self.grow(b.table.name(state), [pos], |sim| {
+                                sim.set_block(pos, next, 2);
+                            });
+                            if grown {
+                                self.game_event(pos, "minecraft:block_change");
+                                self.level.crop_grow_post(pos, state);
+                            }
                         }
                     }
                 }
@@ -542,6 +575,62 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 .is_some_and(|tag| b.in_set(state, tag))
             || b.liquid(state)
             || b.is_replaceable(state)
+    }
+    /// Runs one growth and announces each block it wrote as a `Grow` event,
+    /// after the writes; a veto restores every written block with a client
+    /// update and no physics. A level with no sink writes directly.
+    fn grow<const N: usize>(
+        &mut self,
+        feature: &str,
+        cells: [BlockPos; N],
+        write: impl FnOnce(&mut Self),
+    ) -> bool {
+        if self.level.level_sink().is_none() {
+            write(self);
+            return true;
+        }
+        let before = cells.map(|pos| self.state(pos));
+        write(self);
+        let mut vetoed = false;
+        for (&pos, &from) in cells.iter().zip(&before) {
+            let to = self.state(pos);
+            if to == from {
+                continue;
+            }
+            let (Some(sink), Some(read)) = (self.level.level_sink(), self.level.level_read()) else {
+                return true;
+            };
+            if !sink.grow(&Grow {
+                read,
+                pos,
+                from,
+                to,
+                feature,
+            }) {
+                vetoed = true;
+                break;
+            }
+        }
+        if vetoed {
+            for (&pos, &from) in cells.iter().zip(&before).rev() {
+                if self.state(pos) != from {
+                    self.set_block(pos, from, super::flags::UPDATE_CLIENTS);
+                }
+            }
+        }
+        !vetoed
+    }
+    /// Whether the vine at `from` may spread into `to` as `state`.
+    fn vine_spreads_to(&self, from: BlockPos, to: BlockPos, state: BlockStateId) -> bool {
+        match (self.level.level_sink(), self.level.level_read()) {
+            (Some(sink), Some(read)) => sink.spread(&SpreadEvent {
+                read,
+                from,
+                to,
+                to_state: state,
+            }),
+            _ => true,
+        }
     }
     fn leaves_update_distance(&self, state: BlockStateId, pos: BlockPos) -> BlockStateId {
         let mut distance = 7;
@@ -1364,43 +1453,42 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 let cw_test = rel(test, cw);
                 let ccw_test = rel(test, ccw);
                 if cw_face && self.multiface_can_attach_at(cw_test, cw) {
-                    self.set_block(
-                        test,
-                        b.table.set_bool(default, self.direction_prop(cw), true),
-                        2,
-                    );
+                    let next = b.table.set_bool(default, self.direction_prop(cw), true);
+                    if self.vine_spreads_to(pos, test, next) {
+                        self.set_block(test, next, 2);
+                    }
                 } else if ccw_face && self.multiface_can_attach_at(ccw_test, ccw) {
-                    self.set_block(
-                        test,
-                        b.table.set_bool(default, self.direction_prop(ccw), true),
-                        2,
-                    );
+                    let next = b.table.set_bool(default, self.direction_prop(ccw), true);
+                    if self.vine_spreads_to(pos, test, next) {
+                        self.set_block(test, next, 2);
+                    }
                 } else {
                     let opposite = direction.opposite();
                     if cw_face
                         && self.is_empty_block(cw_test)
                         && self.multiface_can_attach_at(rel(pos, cw), opposite)
                     {
-                        self.set_block(
-                            cw_test,
-                            b.table
-                                .set_bool(default, self.direction_prop(opposite), true),
-                            2,
-                        );
+                        let next = b.table
+                            .set_bool(default, self.direction_prop(opposite), true);
+                        if self.vine_spreads_to(pos, cw_test, next) {
+                            self.set_block(cw_test, next, 2);
+                        }
                     } else if ccw_face
                         && self.is_empty_block(ccw_test)
                         && self.multiface_can_attach_at(rel(pos, ccw), opposite)
                     {
-                        self.set_block(
-                            ccw_test,
-                            b.table
-                                .set_bool(default, self.direction_prop(opposite), true),
-                            2,
-                        );
+                        let next = b.table
+                            .set_bool(default, self.direction_prop(opposite), true);
+                        if self.vine_spreads_to(pos, ccw_test, next) {
+                            self.set_block(ccw_test, next, 2);
+                        }
                     } else if self.random().next_float() < 0.05
                         && self.multiface_can_attach_at(above(test), Direction::Up)
                     {
-                        self.set_block(test, b.table.set_bool(default, p.up, true), 2);
+                        let next = b.table.set_bool(default, p.up, true);
+                        if self.vine_spreads_to(pos, test, next) {
+                            self.set_block(test, next, 2);
+                        }
                     }
                 }
             } else if self.multiface_can_attach_at(test, direction) {
@@ -1433,6 +1521,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 if HORIZONTAL
                     .into_iter()
                     .any(|d| b.table.bool(above_state, self.direction_prop(d)))
+                    && self.vine_spreads_to(pos, above_pos, above_state)
                 {
                     self.set_block(above_pos, above_state, 2);
                 }
@@ -1458,6 +1547,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     && HORIZONTAL
                         .into_iter()
                         .any(|d| b.table.bool(after, self.direction_prop(d)))
+                    && self.vine_spreads_to(pos, below_pos, after)
                 {
                     self.set_block(below_pos, after, 2);
                 }
@@ -2165,5 +2255,279 @@ mod first_stage_tests {
         assert_eq!(first_stage("a", chain(&looped)).as_deref(), Some("d"));
         // A block that is its own previous stage stays as it is.
         assert_eq!(first_stage("x", chain(&[("x", "x")])).as_deref(), Some("x"));
+    }
+}
+
+/// LevelSink grow and spread over an in-memory level: the prepared block tables
+/// are a daily resource, so these tests are daily.
+#[cfg(test)]
+mod grow_spread_tests {
+    use super::*;
+    use crate::chunk::BlockState;
+    use crate::level::sink::{BorderRead, GameRuleRead, LevelRead, LevelSink, WeatherRead};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use sunrise_core::random::LegacyRandom;
+
+    const POS: BlockPos = BlockPos::new(0, 64, 0);
+
+    #[derive(Default)]
+    struct Recording {
+        veto_grow: Cell<bool>,
+        veto_spread: Cell<bool>,
+        grows: RefCell<Vec<(BlockPos, BlockStateId, BlockStateId, String)>>,
+        spreads: RefCell<Vec<(BlockPos, BlockPos, BlockStateId)>>,
+    }
+
+    impl LevelSink for Recording {
+        fn grow(&self, grow: &Grow) -> bool {
+            self.grows
+                .borrow_mut()
+                .push((grow.pos, grow.from, grow.to, grow.feature.to_owned()));
+            !self.veto_grow.get()
+        }
+
+        fn spread(&self, spread: &SpreadEvent) -> bool {
+            self.spreads
+                .borrow_mut()
+                .push((spread.from, spread.to, spread.to_state));
+            !self.veto_spread.get()
+        }
+    }
+
+    struct Level {
+        blocks: HashMap<BlockPos, BlockStateId>,
+        air: BlockStateId,
+        random: LegacyRandom,
+        sink: Option<Rc<Recording>>,
+    }
+
+    impl crate::level::BlockEntityNeighbors for Level {}
+
+    impl LevelRead for Level {
+        fn world_id(&self) -> &str {
+            "minecraft:overworld"
+        }
+        fn block_name(&self, _pos: BlockPos) -> Option<&str> {
+            None
+        }
+        fn block_name_of(&self, _state: BlockStateId) -> Option<&str> {
+            None
+        }
+        fn is_chunk_loaded(&self, _pos: BlockPos) -> bool {
+            true
+        }
+        fn highest_block_y(&self, _x: i32, _z: i32) -> i32 {
+            0
+        }
+        fn time(&self) -> i64 {
+            0
+        }
+        fn full_time(&self) -> i64 {
+            0
+        }
+        fn weather(&self) -> WeatherRead {
+            WeatherRead {
+                raining: false,
+                thundering: false,
+                clear_ticks: 0,
+                rain_ticks: 0,
+                thunder_ticks: 0,
+            }
+        }
+        fn difficulty(&self) -> i32 {
+            2
+        }
+        fn game_rule(&self, _rule: &str) -> Option<GameRuleRead> {
+            None
+        }
+        fn world_border(&self) -> Option<BorderRead> {
+            None
+        }
+        fn biome(&self, _pos: BlockPos) -> Option<&str> {
+            None
+        }
+    }
+
+    impl LevelAccess for Level {
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.blocks.get(&pos).copied().unwrap_or(self.air)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            Some(self.blocks.insert(pos, state).unwrap_or(self.air))
+        }
+        fn is_loaded(&self, _pos: BlockPos) -> bool {
+            true
+        }
+        fn random(&mut self) -> &mut LegacyRandom {
+            &mut self.random
+        }
+        fn game_time(&self) -> i64 {
+            0
+        }
+        fn level_sink(&self) -> Option<&dyn LevelSink> {
+            self.sink.as_deref().map(|sink| sink as &dyn LevelSink)
+        }
+        fn level_read(&self) -> Option<&dyn LevelRead> {
+            Some(self)
+        }
+    }
+
+    fn state(f: &super::super::tests::Fixture, name: &str) -> BlockStateId {
+        f.registry
+            .resolve(&BlockState {
+                name: name.to_owned(),
+                properties: Default::default(),
+            })
+            .unwrap_or_else(|_| panic!("unknown state {name}"))
+    }
+
+    fn world(f: &'static super::super::tests::Fixture, seed: i64) -> (Level, Ticks) {
+        let mut ticks = Ticks::new(0);
+        for x in -2..=2 {
+            for z in -2..=2 {
+                ticks.add_empty_chunk(ChunkPos::new(x, z)).unwrap();
+            }
+        }
+        let level = Level {
+            blocks: HashMap::new(),
+            air: f.behaviours.air(),
+            random: LegacyRandom::new(seed),
+            sink: None,
+        };
+        (level, ticks)
+    }
+
+    fn is_vine(f: &super::super::tests::Fixture, state: BlockStateId) -> bool {
+        f.registry
+            .state(state)
+            .is_some_and(|state| state.name == "minecraft:vine")
+    }
+
+    /// The first seed whose sweet berry random tick grows the bush.
+    fn crop_seed(f: &'static super::super::tests::Fixture) -> i64 {
+        let bush = state(f, "minecraft:sweet_berry_bush");
+        (0..10_000)
+            .find(|&seed| {
+                let (mut level, mut ticks) = world(f, seed);
+                level.blocks.insert(POS, bush);
+                f.behaviours.random_tick(&mut level, &mut ticks, POS);
+                level.block_state(POS) != bush
+            })
+            .expect("a seed that grows the bush")
+    }
+
+    /// The first seed whose vine random tick spreads onto an empty neighbour.
+    fn vine_seed(f: &'static super::super::tests::Fixture) -> i64 {
+        let vine = state(f, "minecraft:vine");
+        let stone = state(f, "minecraft:stone");
+        (0..100_000)
+            .find(|&seed| {
+                let (mut level, mut ticks) = world(f, seed);
+                level.blocks.insert(POS, vine);
+                for direction in HORIZONTAL {
+                    level.blocks.insert(above(rel(POS, direction)), stone);
+                }
+                f.behaviours.random_tick(&mut level, &mut ticks, POS);
+                level.blocks.values().filter(|&&s| is_vine(f, s)).count() > 1
+            })
+            .expect("a seed that spreads the vine")
+    }
+
+    fn plant_vine(f: &super::super::tests::Fixture, level: &mut Level) {
+        level.blocks.insert(POS, state(f, "minecraft:vine"));
+        let stone = state(f, "minecraft:stone");
+        for direction in HORIZONTAL {
+            level.blocks.insert(above(rel(POS, direction)), stone);
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_vetoed_crop_growth_leaves_the_old_state() {
+        let f = super::super::tests::fixture();
+        let seed = crop_seed(f);
+        let (mut level, mut ticks) = world(f, seed);
+        let bush = state(f, "minecraft:sweet_berry_bush");
+        level.blocks.insert(POS, bush);
+        let record = Rc::new(Recording::default());
+        record.veto_grow.set(true);
+        level.sink = Some(record.clone());
+        f.behaviours.random_tick(&mut level, &mut ticks, POS);
+        assert_eq!(level.block_state(POS), bush);
+        let grows = record.grows.borrow();
+        assert_eq!(grows.len(), 1);
+        let (at, from, to, feature) = &grows[0];
+        assert_eq!(*at, POS);
+        assert_eq!(*from, bush);
+        assert_ne!(*to, bush);
+        assert_eq!(feature, "minecraft:sweet_berry_bush");
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_allowed_crop_growth_writes_the_new_state() {
+        let f = super::super::tests::fixture();
+        let seed = crop_seed(f);
+        let (mut level, mut ticks) = world(f, seed);
+        let bush = state(f, "minecraft:sweet_berry_bush");
+        level.blocks.insert(POS, bush);
+        let record = Rc::new(Recording::default());
+        level.sink = Some(record.clone());
+        f.behaviours.random_tick(&mut level, &mut ticks, POS);
+        let grows = record.grows.borrow();
+        assert_eq!(grows.len(), 1);
+        assert_eq!(grows[0].0, POS);
+        assert_eq!(grows[0].1, bush);
+        assert_eq!(level.block_state(POS), grows[0].2);
+        assert_ne!(level.block_state(POS), bush);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_vetoed_vine_spread_leaves_the_target_empty() {
+        let f = super::super::tests::fixture();
+        let seed = vine_seed(f);
+        let (mut level, mut ticks) = world(f, seed);
+        plant_vine(f, &mut level);
+        let air = level.air;
+        let record = Rc::new(Recording::default());
+        record.veto_spread.set(true);
+        level.sink = Some(record.clone());
+        f.behaviours.random_tick(&mut level, &mut ticks, POS);
+        let spreads = record.spreads.borrow();
+        assert_eq!(spreads.len(), 1);
+        let (from, to, to_state) = spreads[0];
+        assert_eq!(from, POS);
+        assert_ne!(to, POS);
+        assert!(is_vine(f, to_state));
+        assert_eq!(level.block_state(to), air);
+        assert_eq!(
+            level.blocks.values().filter(|&&s| is_vine(f, s)).count(),
+            1
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_allowed_vine_spread_writes_the_target() {
+        let f = super::super::tests::fixture();
+        let seed = vine_seed(f);
+        let (mut level, mut ticks) = world(f, seed);
+        plant_vine(f, &mut level);
+        let record = Rc::new(Recording::default());
+        level.sink = Some(record.clone());
+        f.behaviours.random_tick(&mut level, &mut ticks, POS);
+        let spreads = record.spreads.borrow();
+        assert_eq!(spreads.len(), 1);
+        let (from, to, to_state) = spreads[0];
+        assert_eq!(from, POS);
+        assert_ne!(to, POS);
+        assert_eq!(level.block_state(to), to_state);
+        assert_eq!(
+            level.blocks.values().filter(|&&s| is_vine(f, s)).count(),
+            2
+        );
     }
 }
