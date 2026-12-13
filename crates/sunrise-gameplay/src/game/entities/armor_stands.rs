@@ -16,6 +16,7 @@ use sunrise_gameplay_common::game::transactions::entities::EntityRemovalGameExt 
 use sunrise_items::items::ItemStack;
 use sunrise_sim::{
     entities::ArmorStand,
+    first_person_sim::Hand,
     join_seq::JoinSeq,
     mobs::{Species, Who},
 };
@@ -100,6 +101,136 @@ pub(in crate::game) mod death_loot_tests {
                 assert!(stacks.is_empty());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod manipulate_event_tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_guests;
+    use std::sync::{Arc, Mutex};
+    use sunrise_plugin_sdk::event::{Cancellable, EventPriority};
+    use sunrise_plugin_sdk::events::player::PlayerArmorStandManipulateEvent;
+    use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
+    use sunrise_plugin_sdk::plugin::PluginMeta;
+    use sunrise_plugin_sdk::prelude::SdkResult;
+
+    #[derive(Default)]
+    struct Recorded {
+        lines: Mutex<Vec<String>>,
+        cancel: Mutex<bool>,
+    }
+
+    struct Recorder {
+        meta: PluginMeta,
+        recorded: Arc<Recorded>,
+    }
+
+    impl Plugin for Recorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let recorded = Arc::clone(&self.recorded);
+            ctx.subscribe::<PlayerArmorStandManipulateEvent>(
+                EventPriority::Normal,
+                move |event, _server| {
+                    let stack = |item: &Option<sunrise_plugin_sdk::item::ItemStack>| {
+                        item.as_ref().map_or_else(
+                            || "-".to_owned(),
+                            |s| format!("{}:{}", s.material, s.amount),
+                        )
+                    };
+                    recorded.lines.lock().unwrap().push(format!(
+                        "{}:{}:{:?}:{:?}:{}:{}",
+                        event.player.as_u128(),
+                        event.armor_stand.as_u64(),
+                        event.slot,
+                        event.hand,
+                        stack(&event.player_item),
+                        stack(&event.armor_stand_item),
+                    ));
+                    if *recorded.cancel.lock().unwrap() {
+                        event.set_cancelled(true);
+                    }
+                },
+            );
+            Ok(())
+        }
+    }
+
+    fn record(game: &mut crate::game::ServerGame<'_>) -> Arc<Recorded> {
+        let recorded = Arc::new(Recorded::default());
+        game.plugin_host_mut()
+            .plugins_mut()
+            .register(Box::new(Recorder {
+                meta: PluginMeta::new("armor-stand-recorder", "1.0.0"),
+                recorded: Arc::clone(&recorded),
+            }))
+            .unwrap();
+        game.plugin_boot().unwrap();
+        recorded
+    }
+
+    const STAND: i32 = 21;
+
+    fn set_up(game: &mut crate::game::ServerGame<'_>, current: &str, held: &str) {
+        let mut stand = ArmorStand::new(STAND as u32, Vec3::new(3.5, 64.0, 4.5), 0.0);
+        stand.show_arms = true;
+        stand.equipment[5] = Some(ItemStack::new(current, 1));
+        game.common.entities.armor_stands.push(stand);
+        game.server.lan_acting_uuid = Some(12);
+        game.server.lan_acting_name = Some("guest12".into());
+        *game.common.held_mut() = Some(ItemStack::new(held, 1));
+    }
+
+    fn click() -> Option<InteractTarget> {
+        Some(InteractTarget {
+            id: STAND,
+            location: [0.0, 1.7, 0.0],
+        })
+    }
+
+    fn head(game: &crate::game::ServerGame<'_>) -> Option<String> {
+        game.common.entities.armor_stands[0].equipment[5]
+            .as_ref()
+            .map(|stack| stack.item.to_string())
+    }
+
+    fn held(game: &crate::game::ServerGame<'_>) -> Option<String> {
+        game.common.held().map(|stack| stack.item.to_string())
+    }
+
+    #[test]
+    fn manipulate_event_carries_the_slot_and_both_stacks() {
+        with_guests(|game| {
+            let recorded = record(game);
+            set_up(game, "minecraft:golden_helmet", "minecraft:diamond_helmet");
+            assert!(game.interact_armor_stand(click()));
+            assert_eq!(
+                recorded.lines.lock().unwrap().clone(),
+                vec![
+                    "12:21:Head:Hand:minecraft:diamond_helmet:1:minecraft:golden_helmet:1"
+                        .to_owned()
+                ]
+            );
+            assert_eq!(head(game).as_deref(), Some("minecraft:diamond_helmet"));
+            assert_eq!(held(game).as_deref(), Some("minecraft:golden_helmet"));
+        });
+    }
+
+    #[test]
+    fn a_veto_leaves_the_stand_alone_and_spends_the_click() {
+        with_guests(|game| {
+            let recorded = record(game);
+            *recorded.cancel.lock().unwrap() = true;
+            set_up(game, "minecraft:golden_helmet", "minecraft:diamond_helmet");
+            assert!(game.interact_armor_stand(click()), "the click is spent");
+            assert_eq!(recorded.lines.lock().unwrap().len(), 1);
+            assert_eq!(head(game).as_deref(), Some("minecraft:golden_helmet"));
+            assert_eq!(held(game).as_deref(), Some("minecraft:diamond_helmet"));
+        });
     }
 }
 
@@ -248,6 +379,45 @@ impl crate::game::ServerGame<'_> {
             _ => 0,
         }
     }
+    /// `PlayerArmorStandManipulateEvent`: a plugin hears the swap before it happens; true when it vetoes.
+    fn armor_stand_manipulate_event(
+        &mut self,
+        player: u128,
+        stand: i32,
+        slot: usize,
+        held: Option<&ItemStack>,
+        current: Option<&ItemStack>,
+    ) -> bool {
+        use sunrise_plugin_sdk::entity::EquipmentSlot;
+        use sunrise_plugin_sdk::events::player::PlayerArmorStandManipulateEvent;
+        if !self
+            .plugin_host
+            .event_listeners::<PlayerArmorStandManipulateEvent>()
+        {
+            return false;
+        }
+        let mut event = PlayerArmorStandManipulateEvent {
+            player: sunrise_plugin_sdk::identity::PlayerId::new(player),
+            armor_stand: sunrise_plugin_sdk::entity::EntityId::new(u64::from(stand as u32)),
+            player_item: held.and_then(sdk_stack),
+            armor_stand_item: current.and_then(sdk_stack),
+            slot: match slot {
+                0 => EquipmentSlot::Hand,
+                1 => EquipmentSlot::OffHand,
+                2 => EquipmentSlot::Feet,
+                3 => EquipmentSlot::Legs,
+                4 => EquipmentSlot::Chest,
+                _ => EquipmentSlot::Head,
+            },
+            hand: match self.common.hand {
+                Hand::Main => EquipmentSlot::Hand,
+                Hand::Off => EquipmentSlot::OffHand,
+            },
+            cancelled: false,
+        };
+        self.plugin_dispatch(&mut event);
+        event.cancelled
+    }
     /// `ArmorStand.interactAt` for the stand under the crosshair, or for the
     /// stand a guest's interact packet named (its client's click point).
     pub fn interact_armor_stand(&mut self, target: Option<InteractTarget>) -> bool {
@@ -376,6 +546,15 @@ impl crate::game::ServerGame<'_> {
         {
             let stand = self.common.entities.armor_stands[i].core.id as i32;
             let slot_name = ["mainhand", "offhand", "feet", "legs", "chest", "head"][slot];
+            if self.armor_stand_manipulate_event(
+                player,
+                stand,
+                slot,
+                held.as_ref(),
+                current.as_ref(),
+            ) {
+                return true;
+            }
             let mut cancel = false;
             self.native_armor_stand_manipulate(player, &name, stand, slot_name, &mut cancel);
             if cancel {
@@ -1981,3 +2160,10 @@ use sunrise_gameplay_common::game::pick_ray::PickRayGameExt1 as _;
 use sunrise_gameplay_common::game::player_equip::PlayerEquipGameExt2 as _;
 
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
+
+/// The SDK view of an engine stack.
+fn sdk_stack(stack: &ItemStack) -> Option<sunrise_plugin_sdk::item::ItemStack> {
+    let material = sunrise_plugin_sdk::item::MaterialId::parse(&stack.item).ok()?;
+    let amount = u8::try_from(stack.count.min(99)).ok().filter(|a| *a > 0)?;
+    sunrise_plugin_sdk::item::ItemStack::new(material, amount).ok()
+}
