@@ -2963,7 +2963,7 @@ mod level_sink_gates_tests {
         }
 
         fn veto<E: Cancellable>(&self, key: &str, event: &mut E) {
-            if self.cancels.lock().unwrap().iter().any(|k| *k == key) {
+            if self.cancels.lock().unwrap().contains(&key) {
                 event.set_cancelled(true);
             }
         }

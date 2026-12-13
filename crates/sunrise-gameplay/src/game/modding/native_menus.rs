@@ -721,11 +721,11 @@ impl crate::game::ServerGame<'_> {
                 inventory.entity,
             )),
         };
-        if self.server.lan_acting == Some(conn) {
-            self.plugin_dispatch(&mut event);
-        } else if self
-            .as_guest(conn, |game| game.plugin_dispatch(&mut event))
-            .is_none()
+        let acting = self.server.lan_acting == Some(conn);
+        if acting
+            || self
+                .as_guest(conn, |game| game.plugin_dispatch(&mut event))
+                .is_none()
         {
             self.plugin_dispatch(&mut event);
         }

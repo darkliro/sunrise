@@ -2419,24 +2419,30 @@ mod grow_spread_tests {
 
     /// The first seed whose vine random tick spreads onto an empty neighbour.
     fn vine_seed(f: &'static super::super::tests::Fixture) -> i64 {
-        let vine = state(f, "minecraft:vine");
-        let stone = state(f, "minecraft:stone");
         (0..100_000)
             .find(|&seed| {
                 let (mut level, mut ticks) = world(f, seed);
-                level.blocks.insert(POS, vine);
-                for direction in HORIZONTAL {
-                    level.blocks.insert(above(rel(POS, direction)), stone);
-                }
+                plant_vine(f, &mut level);
                 f.behaviours.random_tick(&mut level, &mut ticks, POS);
                 level.blocks.values().filter(|&&s| is_vine(f, s)).count() > 1
             })
             .expect("a seed that spreads the vine")
     }
 
+    /// A vine attached under the block above; a face-less vine drops on the first shape update.
+    fn hanging_vine(f: &super::super::tests::Fixture) -> BlockStateId {
+        f.registry
+            .resolve(&BlockState {
+                name: "minecraft:vine".to_owned(),
+                properties: [("up".to_owned(), "true".to_owned())].into_iter().collect(),
+            })
+            .expect("a supported vine state")
+    }
+
     fn plant_vine(f: &super::super::tests::Fixture, level: &mut Level) {
-        level.blocks.insert(POS, state(f, "minecraft:vine"));
+        level.blocks.insert(POS, hanging_vine(f));
         let stone = state(f, "minecraft:stone");
+        level.blocks.insert(above(POS), stone);
         for direction in HORIZONTAL {
             level.blocks.insert(above(rel(POS, direction)), stone);
         }

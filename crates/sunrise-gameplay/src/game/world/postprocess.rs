@@ -8,6 +8,7 @@ use crate::game::plugin_level_sink_levels::observe_level_event;
 use std::sync::Arc;
 use sunrise_core::position::{BlockPos, ChunkPos};
 use sunrise_game_data::Result;
+use sunrise_gameplay_common::game::GameGameExt1 as _;
 use sunrise_items::blocks::Fluid;
 use sunrise_plugin_sdk::events::world::ChunkPopulateEvent;
 use sunrise_plugin_sdk::spatial::ChunkPos as SdkChunkPos;
@@ -155,5 +156,3 @@ mod tests {
         });
     }
 }
-
-use sunrise_gameplay_common::game::GameGameExt1 as _;
