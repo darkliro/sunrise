@@ -195,3 +195,6 @@ sunrise-world level::tick::fire_tick_tests::age_fifteen_rechecks_below_at_its_to
 sunrise-world level::tick::fire_tick_tests::each_burn_roll_asks_its_target_and_notifies_before_replacement lib daily resources
 sunrise-world level::tick::fire_tick_tests::odds_boundaries_and_maximum_spread_speed_do_not_overflow lib daily resources
 sunrise-world level::tick::fire_tick_tests::survival_shape_and_spread_ask_the_neighbours_position_and_inward_face lib daily resources
+sunrise-world level::fluids::tests::a_vetoed_fluid_flow_leaves_the_target_empty lib daily resources
+sunrise-world level::fluids::tests::a_vetoed_lava_ignite_writes_no_fire lib daily resources
+sunrise-world level::sculk::tests::a_vetoed_sculk_spread_leaves_the_target_untouched lib daily resources

@@ -4,6 +4,7 @@
 use super::{
     Behaviours, LevelAccess, LevelEvent, Sim, Ticks,
     classes::Class,
+    sink,
     update::{above, below, rel},
 };
 use crate::{
@@ -97,6 +98,75 @@ pub fn unpack_faces(data: i32) -> Vec<Direction> {
         .into_iter()
         .filter(|d| data & (1 << *d as i32) != 0)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::BlockState;
+    use crate::level::fluids::tests::SinkLevel;
+    use crate::registry::BlockRegistry;
+
+    fn id(registry: &BlockRegistry, name: &str, props: &[(&str, &str)]) -> BlockStateId {
+        let state = BlockState {
+            name: format!("minecraft:{name}"),
+            properties: props
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        registry.resolve(&state).unwrap()
+    }
+
+    /// `MultifaceSpreader.spreadAll` asks the sink before writing: a refused spread leaves the target.
+    #[test]
+    #[ignore = "daily"]
+    fn a_vetoed_sculk_spread_leaves_the_target_untouched() {
+        let f = crate::level::tests::fixture();
+        let stone = f.registry.default_state("minecraft:stone").unwrap();
+        let sculk_state = f.registry.default_state("minecraft:sculk").unwrap();
+        let lichen = id(&f.registry, "glow_lichen", &[("waterlogged", "true")]);
+        let vein = f.registry.default_state("minecraft:sculk_vein").unwrap();
+        let air = f.behaviours.air();
+        let pos = BlockPos::new(0, 1, 0);
+        let target = BlockPos::new(0, 1, -1);
+        let run = |refuse: bool| {
+            let mut level = SinkLevel::new(air);
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    level.put(BlockPos::new(x, 0, z), stone);
+                }
+            }
+            level.put(pos, sculk_state);
+            level.put(target, lichen);
+            level.put(BlockPos::new(0, 2, -1), stone);
+            level.sink.refuse_spread.set(refuse);
+            let mut spreader = SculkSpreader::default();
+            spreader.add_cursor(ChargeCursor {
+                pos,
+                charge: 100,
+                update_delay: 0,
+                decay_delay: 1,
+                facings: Some(Vec::new()),
+            });
+            let mut ticks = Ticks::new(0);
+            f.behaviours
+                .sculk_update_cursors(&mut level, &mut ticks, &mut spreader, pos, true);
+            (level.get(target), level.sink.spreads.get())
+        };
+        let (vetoed, asked) = run(true);
+        assert!(asked >= 1, "the sink hears the spread into the lichen");
+        assert_eq!(
+            vetoed, lichen,
+            "a vetoed spread leaves the target as it was"
+        );
+        let (allowed, _) = run(false);
+        assert_eq!(
+            f.registry.state(allowed).map(|state| state.name.as_str()),
+            f.registry.state(vein).map(|state| state.name.as_str()),
+            "an allowed spread fills the target with a vein"
+        );
+    }
 }
 
 /// `FluidState.is(Fluids.WATER)`: the source water fluid, which every
@@ -461,12 +531,31 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 let Some(new) = self.sculk_state_for_placement(old, target, face_to) else {
                     continue;
                 };
+                // SamePosition only adds a face to the source block, not a spread into another.
+                if target != pos && !self.sculk_spread_allowed(pos, target, new) {
+                    continue;
+                }
                 if self.set_block(target, new, 2) {
                     count += 1;
                 }
             }
         }
         count
+    }
+    /// The host's spread veto for `from` into `to`, which becomes `to_state`.
+    fn sculk_spread_allowed(&self, from: BlockPos, to: BlockPos, to_state: BlockStateId) -> bool {
+        let Some(host) = self.level.level_sink() else {
+            return true;
+        };
+        let Some(read) = self.level.level_read() else {
+            return true;
+        };
+        host.spread(&sink::Spread {
+            read,
+            from,
+            to,
+            to_state,
+        })
     }
     fn sculk_valid_for_placement(&self, old: BlockStateId, pos: BlockPos, face: Direction) -> bool {
         if self.vein_has_face(old, face) {

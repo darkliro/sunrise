@@ -5,6 +5,7 @@ use super::{
     buckets::{Douse, Drain, PlacedLiquid},
     classes::{Class, Interface},
     fluid_interactions::{Cell, Matched, first_match},
+    sink,
     update::{HORIZONTAL, above, below, rel},
 };
 use crate::{
@@ -826,6 +827,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !self.level.allow_spread(Spread::Fluid, from, pos) {
             return;
         }
+        if self.level.level_sink().is_some()
+            && !self.fluid_flow_allowed(from, pos, b.legacy_block(target), kind)
+        {
+            return;
+        }
         let lava = kind.same_family(FluidKind::Lava);
         if lava && direction == Direction::Down && b.is_water_fluid(self.fluid_at(pos).kind()) {
             if b.instance_of(state, Class::Liquid)
@@ -852,6 +858,28 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             let legacy = b.legacy_block(target);
             self.set_block_and_update(pos, legacy);
         }
+    }
+    /// The host's flow veto for `from` into `to`, which becomes `to_state`.
+    fn fluid_flow_allowed(
+        &self,
+        from: BlockPos,
+        to: BlockPos,
+        to_state: BlockStateId,
+        fluid: FluidKind,
+    ) -> bool {
+        let Some(host) = self.level.level_sink() else {
+            return true;
+        };
+        let Some(read) = self.level.level_read() else {
+            return true;
+        };
+        host.flow(&sink::Flow {
+            read,
+            from,
+            to,
+            to_state,
+            fluid,
+        })
     }
     /// `FlowingFluid.spreadToSides`: select the nearest paths and apply the arriving fluid.
     fn spread_to_sides(
@@ -1093,6 +1121,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         if !self.level.allow_block_ignite(test, "lava") {
                             return;
                         }
+                        if !self.lava_ignite_allowed(test, pos) {
+                            return;
+                        }
                         let fire = self.fire_state_for(test);
                         if let Some(state) = self.level.fluid_place_block(test, pos, fire) {
                             self.set_block_and_update(test, state);
@@ -1119,6 +1150,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     if !self.level.allow_block_ignite(above(test), "lava") {
                         continue;
                     }
+                    if !self.lava_ignite_allowed(above(test), pos) {
+                        continue;
+                    }
                     let fire = self.fire_state_for(test);
                     if let Some(state) = self.level.fluid_place_block(above(test), pos, fire) {
                         self.set_block_and_update(above(test), state);
@@ -1126,6 +1160,21 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
             }
         }
+    }
+    /// The host's veto on lava at `source` lighting fire at `pos`.
+    fn lava_ignite_allowed(&self, pos: BlockPos, source: BlockPos) -> bool {
+        let Some(host) = self.level.level_sink() else {
+            return true;
+        };
+        let Some(read) = self.level.level_read() else {
+            return true;
+        };
+        host.ignite(&sink::Ignite {
+            read,
+            pos,
+            cause: sink::IgniteCause::Lava,
+            source: Some(source),
+        })
     }
     /// `LavaFluid.isFlammable` of the block at `pos`, asked from its side
     /// `face`: the level's answer, else the state's `ignitedByLava` flag.
@@ -1198,7 +1247,7 @@ pub(crate) fn merged_face_occludes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::level) mod tests {
     use super::*;
     use crate::fluid::{ModFluidType, register_mod_fluid};
 
@@ -1589,5 +1638,211 @@ mod tests {
         // The generated floors reach holes at several distances and some never do.
         assert!(distances.contains(&1000));
         assert!(distances.range(1..5).count() >= 2, "{distances:?}");
+    }
+
+    use crate::level::Ticks;
+    use crate::level::sink::{BorderRead, GameRuleRead, LevelRead, LevelSink, WeatherRead};
+    use sunrise_core::random::LegacyRandom;
+
+    /// A level for sink tests: it hands its sink a read and records every payload.
+    pub(in crate::level) struct SinkLevel {
+        blocks: std::collections::HashMap<BlockPos, BlockStateId>,
+        air: BlockStateId,
+        random: LegacyRandom,
+        pub(in crate::level) sink: Veto,
+        /// The one state `before_ignited_by_lava` calls flammable, as a mod's part would.
+        flammable: Option<BlockStateId>,
+    }
+    #[derive(Default)]
+    pub(in crate::level) struct Veto {
+        pub(in crate::level) refuse_spread: std::cell::Cell<bool>,
+        pub(in crate::level) refuse_flow: std::cell::Cell<bool>,
+        pub(in crate::level) refuse_ignite: std::cell::Cell<bool>,
+        pub(in crate::level) spreads: std::cell::Cell<u32>,
+        pub(in crate::level) flows: std::cell::Cell<u32>,
+        pub(in crate::level) ignites: std::cell::Cell<u32>,
+    }
+    impl LevelSink for Veto {
+        fn spread(&self, _spread: &sink::Spread<'_>) -> bool {
+            self.spreads.set(self.spreads.get() + 1);
+            !self.refuse_spread.get()
+        }
+        fn flow(&self, _flow: &sink::Flow<'_>) -> bool {
+            self.flows.set(self.flows.get() + 1);
+            !self.refuse_flow.get()
+        }
+        fn ignite(&self, _ignite: &sink::Ignite<'_>) -> bool {
+            self.ignites.set(self.ignites.get() + 1);
+            !self.refuse_ignite.get()
+        }
+    }
+    impl SinkLevel {
+        pub(in crate::level) fn new(air: BlockStateId) -> Self {
+            Self {
+                blocks: std::collections::HashMap::new(),
+                air,
+                random: LegacyRandom::new(0),
+                sink: Veto::default(),
+                flammable: None,
+            }
+        }
+        pub(in crate::level) fn put(&mut self, pos: BlockPos, state: BlockStateId) {
+            self.blocks.insert(pos, state);
+        }
+        pub(in crate::level) fn get(&self, pos: BlockPos) -> BlockStateId {
+            self.blocks.get(&pos).copied().unwrap_or(self.air)
+        }
+        pub(in crate::level) fn set_flammable(&mut self, state: BlockStateId) {
+            self.flammable = Some(state);
+        }
+        pub(in crate::level) fn set_seed(&mut self, seed: i64) {
+            self.random = LegacyRandom::new(seed);
+        }
+    }
+    impl crate::level::BlockEntityNeighbors for SinkLevel {}
+    impl LevelAccess for SinkLevel {
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.get(pos)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            Some(self.blocks.insert(pos, state).unwrap_or(self.air))
+        }
+        fn is_loaded(&self, _pos: BlockPos) -> bool {
+            true
+        }
+        fn random(&mut self) -> &mut LegacyRandom {
+            &mut self.random
+        }
+        fn game_time(&self) -> i64 {
+            0
+        }
+        fn before_ignited_by_lava(
+            &self,
+            state: BlockStateId,
+            _pos: BlockPos,
+            _face: Direction,
+            ignites: &mut Option<bool>,
+        ) {
+            if self.flammable == Some(state) {
+                *ignites = Some(true);
+            }
+        }
+        fn level_sink(&self) -> Option<&dyn LevelSink> {
+            Some(&self.sink)
+        }
+        fn level_read(&self) -> Option<&dyn LevelRead> {
+            Some(self)
+        }
+    }
+    impl LevelRead for SinkLevel {
+        fn world_id(&self) -> &str {
+            "minecraft:overworld"
+        }
+        fn block_name(&self, _pos: BlockPos) -> Option<&str> {
+            None
+        }
+        fn block_name_of(&self, _state: BlockStateId) -> Option<&str> {
+            None
+        }
+        fn is_chunk_loaded(&self, _pos: BlockPos) -> bool {
+            true
+        }
+        fn highest_block_y(&self, _x: i32, _z: i32) -> i32 {
+            0
+        }
+        fn time(&self) -> i64 {
+            0
+        }
+        fn full_time(&self) -> i64 {
+            0
+        }
+        fn weather(&self) -> WeatherRead {
+            WeatherRead {
+                raining: false,
+                thundering: false,
+                clear_ticks: 0,
+                rain_ticks: 0,
+                thunder_ticks: 0,
+            }
+        }
+        fn difficulty(&self) -> i32 {
+            2
+        }
+        fn game_rule(&self, _rule: &str) -> Option<GameRuleRead> {
+            None
+        }
+        fn world_border(&self) -> Option<BorderRead> {
+            None
+        }
+        fn biome(&self, _pos: BlockPos) -> Option<&str> {
+            None
+        }
+    }
+
+    /// `FlowingFluid.spreadTo` asks the sink before writing: a refused flow leaves the target as it was.
+    #[test]
+    #[ignore = "daily"]
+    fn a_vetoed_fluid_flow_leaves_the_target_empty() {
+        let f = super::super::tests::fixture();
+        let water = f.registry.default_state("minecraft:water").unwrap();
+        let air = f.behaviours.air();
+        let source = BlockPos::new(0, 4, 0);
+        let target = below(source);
+        let tick = |refuse: bool| {
+            let mut level = SinkLevel::new(air);
+            level.put(source, water);
+            level.sink.refuse_flow.set(refuse);
+            let mut ticks = Ticks::new(0);
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    ticks
+                        .add_empty_chunk(sunrise_core::position::ChunkPos::new(x, z))
+                        .unwrap();
+                }
+            }
+            f.behaviours.sim(&mut level, &mut ticks).fluid_tick(source);
+            (level.get(target), level.sink.flows.get())
+        };
+        let (allowed, asked) = tick(false);
+        assert_eq!(asked, 1, "the sink hears the one flow down");
+        assert_ne!(allowed, air, "an allowed flow fills the target");
+        let (vetoed, asked) = tick(true);
+        assert_eq!(asked, 1);
+        assert_eq!(vetoed, air, "a vetoed flow leaves the target empty");
+    }
+
+    /// `LavaFluid.randomTick` asks the sink before writing fire: a refused ignite writes none.
+    #[test]
+    #[ignore = "daily"]
+    fn a_vetoed_lava_ignite_writes_no_fire() {
+        let f = super::super::tests::fixture();
+        let lava = f.registry.default_state("minecraft:lava").unwrap();
+        let planks = f.registry.default_state("minecraft:oak_planks").unwrap();
+        let stone = f.registry.default_state("minecraft:stone").unwrap();
+        let fire = f.registry.default_state("minecraft:fire").unwrap();
+        let air = f.behaviours.air();
+        let source = BlockPos::new(4, 8, 4);
+        let fuel = BlockPos::new(5, 8, 5);
+        let above_fuel = above(fuel);
+        let tick = |refuse: bool| {
+            let mut level = SinkLevel::new(air);
+            level.set_flammable(planks);
+            level.set_seed(0);
+            level.put(source, lava);
+            level.put(fuel, planks);
+            level.put(below(fuel), stone);
+            level.sink.refuse_ignite.set(refuse);
+            let mut ticks = Ticks::new(0);
+            f.behaviours
+                .sim(&mut level, &mut ticks)
+                .lava_random_tick(source);
+            (level.get(above_fuel), level.sink.ignites.get())
+        };
+        let (allowed, asked) = tick(false);
+        assert_eq!(asked, 1, "the sink hears the one ignite");
+        assert_eq!(allowed, fire, "an allowed ignite writes fire");
+        let (vetoed, asked) = tick(true);
+        assert!(asked >= 1, "the sink hears the ignite it refuses");
+        assert_eq!(vetoed, air, "a vetoed ignite writes no fire");
     }
 }
