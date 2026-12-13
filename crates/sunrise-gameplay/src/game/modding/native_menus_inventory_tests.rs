@@ -122,10 +122,11 @@ fn record(game: &mut ServerGame<'_>) -> Arc<Control> {
 
 /// A single chest at `pos`, in a loaded chunk.
 fn chest(game: &mut ServerGame<'_>, pos: (i32, i32, i32)) {
-    game.world.chunks.insert(
-        (pos.0 >> 4, pos.2 >> 4),
-        Arc::new(Chunk::empty(pos.0 >> 4, pos.2 >> 4)),
-    );
+    // Two chests can share a column; replacing its chunk would erase the first block.
+    let key = (pos.0 >> 4, pos.2 >> 4);
+    if !game.world.chunks.contains_key(&key) {
+        game.world.chunks.insert(key, Arc::new(Chunk::empty(key.0, key.1)));
+    }
     let state = game
         .pack
         .assets
