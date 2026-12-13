@@ -5,7 +5,7 @@ use sunrise_core::geometry::Direction;
 use sunrise_core::position::BlockPos;
 use sunrise_plugin_sdk::block_data::BlockFace;
 use sunrise_plugin_sdk::environment::{Difficulty, GameRuleValue, WeatherState, WorldBorder};
-use sunrise_plugin_sdk::event::Cancellable;
+use sunrise_plugin_sdk::event::{Cancellable, EventBus};
 use sunrise_plugin_sdk::events::block::{
     BlockBurnEvent, BlockFadeEvent, BlockFormEvent, BlockFromToEvent, BlockGrowEvent,
     BlockIgniteEvent, BlockPistonExtendEvent, BlockPistonRetractEvent, BlockSpreadEvent,
@@ -49,6 +49,25 @@ impl PluginLevelSink {
             _ => true,
         })
     }
+}
+
+/// Dispatches a level event no handler can cancel; the payload is built only when one listens.
+pub(in crate::game) fn observe_level_event<E: 'static>(
+    bus: &EventBus,
+    world: &WorldId,
+    read: &dyn LevelRead,
+    event: impl FnOnce() -> E,
+) -> bool {
+    if bus.listener_count_level_for::<E>() == 0 {
+        return false;
+    }
+    let mut event = event();
+    let mut level = SinkLevelContext { read, world };
+    // Fail open: a panicking or over-budget listener never blocks the world.
+    catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_level_event(bus, &mut level, &mut event);
+    }))
+    .is_ok()
 }
 
 impl LevelSink for PluginLevelSink {
