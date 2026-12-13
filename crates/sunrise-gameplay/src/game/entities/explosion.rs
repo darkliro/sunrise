@@ -2240,6 +2240,9 @@ impl crate::game::ServerGame<'_> {
                     // BaseFireBlock.getState: soul fire on its base blocks,
                     // fire shaped by its neighbours elsewhere.
                     let at = BlockPos::new(pos[0], pos[1], pos[2]);
+                    if !self.native_block_ignite_allowed(at, "explosion") {
+                        continue;
+                    }
                     let fire =
                         self.with_level(|b, level, ticks| b.fire_state_for(level, ticks, at));
                     self.level_set(pos, fire)?;

@@ -5882,9 +5882,12 @@ impl crate::game::ServerGame<'_> {
                                 .is_air(self.common.world.block(fire[0], fire[1], fire[2]))
                         {
                             let at = BlockPos::new(fire[0], fire[1], fire[2]);
-                            let state = self
-                                .with_level(|b, level, ticks| b.fire_state_for(level, ticks, at));
-                            self.level_set(fire, state)?;
+                            if self.native_block_ignite_allowed(at, "fireball") {
+                                let state = self.with_level(|b, level, ticks| {
+                                    b.fire_state_for(level, ticks, at)
+                                });
+                                self.level_set(fire, state)?;
+                            }
                         }
                     }
                     Hit::None => {}

@@ -2188,6 +2188,15 @@ impl crate::game::ServerGame<'_> {
                 hit.pos[2] + hit.face[2],
             ];
             if self.can_place_used_fire(target) {
+                let cause = if item == "fire_charge" {
+                    "fire_charge"
+                } else {
+                    "flint_and_steel"
+                };
+                let target_pos = BlockPos::new(target[0], target[1], target[2]);
+                if !self.native_block_ignite_allowed(target_pos, cause) {
+                    return Ok(UseResult::Fail);
+                }
                 // With mods, the fire goes in and `BaseFireBlock.onPlace`
                 // fills the frame, as vanilla's order is, so that
                 // `portal_spawn` is asked once, where vanilla asks it.
@@ -2909,6 +2918,396 @@ mod player_fire_tests {
                 let queried = query_entity(game, rx, id as i32);
                 assert_eq!(queried.get("Fire"), Some(&Tag::Short(expected)), "{ticks}");
             }
+        });
+    }
+}
+
+/// The plugin level gates: a listener proves the payload arrives, and a veto stops the write.
+#[cfg(test)]
+mod level_sink_gates_tests {
+    use std::sync::{Arc, Mutex};
+
+    use sunrise_core::geometry::Vec3;
+    use sunrise_core::position::BlockPos;
+    use sunrise_core::random::LegacyRandom;
+    use sunrise_gameplay_common::hit::Hit;
+    use sunrise_items::items::ItemStack;
+    use sunrise_plugin_sdk::event::{Cancellable, EventPriority};
+    use sunrise_plugin_sdk::events::block::{
+        BlockBurnEvent, BlockFadeEvent, BlockFormEvent, BlockIgniteEvent, LeavesDecayEvent,
+    };
+    use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
+    use sunrise_plugin_sdk::plugin::PluginMeta;
+    use sunrise_plugin_sdk::prelude::SdkResult;
+    use sunrise_sim::projectiles::{Projectile, ProjectileKind};
+    use sunrise_world::level::LevelAccess as _;
+    use sunrise_world::registry::BlockStateId;
+
+    use crate::game::ServerGame;
+    use crate::game::explosion::BlockInteraction;
+    use crate::game::native_guest_turn_tests::{with_guests, with_resident_guests};
+
+    #[derive(Default)]
+    struct Gates {
+        seen: Mutex<Vec<String>>,
+        cancels: Mutex<Vec<&'static str>>,
+    }
+
+    impl Gates {
+        fn push(&self, line: String) {
+            self.seen.lock().unwrap().push(line);
+        }
+
+        fn cancel(&self, key: &'static str) {
+            self.cancels.lock().unwrap().push(key);
+        }
+
+        fn veto<E: Cancellable>(&self, key: &str, event: &mut E) {
+            if self.cancels.lock().unwrap().iter().any(|k| *k == key) {
+                event.set_cancelled(true);
+            }
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn count(&self, prefix: &str) -> usize {
+            self.lines()
+                .iter()
+                .filter(|line| line.starts_with(prefix))
+                .count()
+        }
+
+        fn first(&self, prefix: &str) -> String {
+            let lines = self.lines();
+            lines
+                .iter()
+                .find(|line| line.starts_with(prefix))
+                .cloned()
+                .unwrap_or_else(|| panic!("no {prefix} line in {lines:?}"))
+        }
+    }
+
+    struct GateRecorder {
+        meta: PluginMeta,
+        gates: Arc<Gates>,
+    }
+
+    impl Plugin for GateRecorder {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let g = Arc::clone(&self.gates);
+            ctx.subscribe::<BlockIgniteEvent>(EventPriority::Normal, move |event, _server| {
+                g.push(format!(
+                    "ignite:{},{},{}",
+                    event.pos.x, event.pos.y, event.pos.z
+                ));
+                g.veto("ignite", event);
+            });
+            let g = Arc::clone(&self.gates);
+            ctx.subscribe::<BlockBurnEvent>(EventPriority::Normal, move |event, _server| {
+                g.push(format!(
+                    "burn:{},{},{}",
+                    event.pos.x, event.pos.y, event.pos.z
+                ));
+                g.veto("burn", event);
+            });
+            let g = Arc::clone(&self.gates);
+            ctx.subscribe::<BlockFadeEvent>(EventPriority::Normal, move |event, _server| {
+                g.push(format!(
+                    "fade:{},{},{}:{}>{}",
+                    event.pos.x,
+                    event.pos.y,
+                    event.pos.z,
+                    event.old_state.material,
+                    event.new_state.material
+                ));
+                g.veto("fade", event);
+            });
+            let g = Arc::clone(&self.gates);
+            ctx.subscribe::<BlockFormEvent>(EventPriority::Normal, move |event, _server| {
+                g.push(format!(
+                    "form:{},{},{}:{}>{}",
+                    event.pos.x,
+                    event.pos.y,
+                    event.pos.z,
+                    event.old_state.material,
+                    event.new_state.material
+                ));
+                g.veto("form", event);
+            });
+            let g = Arc::clone(&self.gates);
+            ctx.subscribe::<LeavesDecayEvent>(EventPriority::Normal, move |event, _server| {
+                g.push(format!(
+                    "decay:{},{},{}",
+                    event.pos.x, event.pos.y, event.pos.z
+                ));
+                g.veto("decay", event);
+            });
+            Ok(())
+        }
+    }
+
+    fn record(game: &mut ServerGame<'_>) -> Arc<Gates> {
+        let gates = Arc::new(Gates::default());
+        game.plugin_host_mut()
+            .plugins_mut()
+            .register(Box::new(GateRecorder {
+                meta: PluginMeta::new("level-sink-gates", "1.0.0"),
+                gates: Arc::clone(&gates),
+            }))
+            .unwrap();
+        game.plugin_boot().unwrap();
+        gates
+    }
+
+    fn state(game: &ServerGame<'_>, name: &str) -> BlockStateId {
+        game.pack.assets.registry.default_state(name).unwrap()
+    }
+
+    fn block_name(game: &ServerGame<'_>, pos: [i32; 3]) -> String {
+        let state = game.world.block(pos[0], pos[1], pos[2]);
+        game.pack
+            .assets
+            .registry
+            .state(state)
+            .unwrap()
+            .name
+            .to_string()
+    }
+
+    fn has_fire(
+        game: &ServerGame<'_>,
+        x: std::ops::RangeInclusive<i32>,
+        y: std::ops::RangeInclusive<i32>,
+        z: std::ops::RangeInclusive<i32>,
+    ) -> bool {
+        for x in x {
+            for y in y.clone() {
+                for z in z.clone() {
+                    if block_name(game, [x, y, z]) == "minecraft:fire" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Every gate allows by default and refuses on a veto; the fluid placement reuses form.
+    #[test]
+    fn level_sink_vetoes_burn_fade_form_and_decay() {
+        with_guests(|game| {
+            let gates = record(game);
+            let pos = BlockPos::new(3, 64, 5);
+            let liquid = BlockPos::new(3, 64, 6);
+            let air = state(game, "minecraft:air");
+            let ice = state(game, "minecraft:ice");
+
+            assert!(game.with_level_access(false, |_, level, _| level.allow_block_burn(pos)));
+            assert!(
+                game.with_level_access(false, |_, level, _| level.allow_block_fade(pos, ice, air))
+            );
+            assert!(
+                game.with_level_access(false, |_, level, _| level.allow_block_form(pos, air, ice))
+            );
+            assert!(game.with_level_access(false, |_, level, _| level.allow_leaves_decay(pos)));
+            assert_eq!(
+                game.with_level_access(false, |_, level, _| level
+                    .fluid_place_block(liquid, pos, ice)),
+                Some(ice)
+            );
+
+            assert_eq!(gates.first("burn:"), "burn:3,64,5");
+            assert!(
+                gates.first("fade:").contains("minecraft:ice>minecraft:air"),
+                "{:?}",
+                gates.lines()
+            );
+            assert!(
+                gates.first("form:").contains("minecraft:air>minecraft:ice"),
+                "{:?}",
+                gates.lines()
+            );
+            assert_eq!(gates.first("decay:"), "decay:3,64,5");
+            assert_eq!(
+                gates.count("form:"),
+                2,
+                "the fluid placement reports a form"
+            );
+
+            for key in ["burn", "fade", "form", "decay"] {
+                gates.cancel(key);
+            }
+            assert!(!game.with_level_access(false, |_, level, _| level.allow_block_burn(pos)));
+            assert!(
+                !game.with_level_access(false, |_, level, _| level.allow_block_fade(pos, ice, air))
+            );
+            assert!(
+                !game.with_level_access(false, |_, level, _| level.allow_block_form(pos, air, ice))
+            );
+            assert!(!game.with_level_access(false, |_, level, _| level.allow_leaves_decay(pos)));
+            assert_eq!(
+                game.with_level_access(false, |_, level, _| level
+                    .fluid_place_block(liquid, pos, ice)),
+                None
+            );
+        });
+    }
+
+    /// Flint and steel, then a fire charge: a veto leaves the air untouched, and the
+    /// allowed flint writes fire.
+    #[test]
+    fn engine_player_fire_starter_respects_the_level_sink() {
+        with_resident_guests(|game| {
+            let gates = record(game);
+            let ground = state(game, "minecraft:stone");
+            let air = state(game, "minecraft:air");
+            game.world.set(3, 63, 5, ground).unwrap();
+            let hit = Hit {
+                pos: [3, 63, 5],
+                face: [0, 1, 0],
+                point: [3.5, 64.0, 5.5],
+                inside: false,
+            };
+            let flint = ItemStack::new("minecraft:flint_and_steel", 1);
+            game.with_player_actor(|g| {
+                g.common.creative = false;
+                *g.common.held_mut() = Some(flint.clone());
+                g.server.forced_hit = Some(hit);
+                g.use_hand(Some(&hit)).unwrap();
+                g.server.forced_hit = None;
+            });
+            assert_eq!(block_name(game, [3, 64, 5]), "minecraft:fire");
+            assert_eq!(gates.first("ignite:"), "ignite:3,64,5");
+
+            gates.cancel("ignite");
+            game.world.set(3, 64, 5, air).unwrap();
+            let charge = ItemStack::new("minecraft:fire_charge", 1);
+            game.with_player_actor(|g| {
+                *g.common.held_mut() = Some(charge.clone());
+                g.server.forced_hit = Some(hit);
+                g.use_hand(Some(&hit)).unwrap();
+                g.server.forced_hit = None;
+            });
+            assert_eq!(block_name(game, [3, 64, 5]), "minecraft:air");
+            assert_eq!(gates.count("ignite:"), 2);
+        });
+    }
+
+    /// Lightning's `spawnFire`: a veto leaves the strike point air.
+    #[test]
+    fn engine_lightning_fire_respects_the_level_sink() {
+        with_resident_guests(|game| {
+            let gates = record(game);
+            let ground = state(game, "minecraft:stone");
+            let air = state(game, "minecraft:air");
+            assert!(game.common.ui.rules.set(
+                "fire_spread_radius_around_player",
+                sunrise_game_data::gamerules::Value::Int(-1),
+            ));
+            for x in 0..=6 {
+                for z in 0..=10 {
+                    game.world.set(x, 63, z, ground).unwrap();
+                }
+            }
+            let mut random = LegacyRandom::new(0);
+            assert_eq!(game.bolt_fire([3.0, 64.0, 5.0], 0, &mut random), 1);
+            assert_eq!(block_name(game, [3, 64, 5]), "minecraft:fire");
+
+            gates.cancel("ignite");
+            game.world.set(3, 64, 5, air).unwrap();
+            let mut random = LegacyRandom::new(0);
+            assert_eq!(game.bolt_fire([3.0, 64.0, 5.0], 0, &mut random), 0);
+            assert_eq!(block_name(game, [3, 64, 5]), "minecraft:air");
+            assert_eq!(gates.count("ignite:"), 2);
+        });
+    }
+
+    fn lay_pad(
+        game: &mut ServerGame<'_>,
+        air: BlockStateId,
+        ground: BlockStateId,
+        x0: i32,
+        x1: i32,
+    ) {
+        for x in x0..=x1 {
+            for z in 20..=32 {
+                for y in 64..=70 {
+                    game.world.set(x, y, z, air).unwrap();
+                }
+                for y in 62..=63 {
+                    game.world.set(x, y, z, ground).unwrap();
+                }
+            }
+        }
+    }
+
+    /// A blast's fire step: one pad catches fire, a vetoed blast leaves its own pad alone.
+    #[test]
+    fn engine_explosion_fire_respects_the_level_sink() {
+        with_resident_guests(|game| {
+            let gates = record(game);
+            let ground = state(game, "minecraft:dirt");
+            let air = state(game, "minecraft:air");
+            lay_pad(game, air, ground, 8, 20);
+            lay_pad(game, air, ground, 26, 38);
+            game.server_explode([14.5, 64.0, 26.5], 5.0, BlockInteraction::Destroy, true)
+                .unwrap();
+            assert!(
+                has_fire(game, 8..=20, 62..=70, 20..=32),
+                "the allowed blast lights its pad"
+            );
+
+            gates.cancel("ignite");
+            game.server_explode([32.5, 64.0, 26.5], 5.0, BlockInteraction::Destroy, true)
+                .unwrap();
+            assert!(
+                !has_fire(game, 26..=38, 62..=70, 20..=32),
+                "the vetoed blast lights nothing"
+            );
+            assert!(gates.count("ignite:") > 0);
+        });
+    }
+
+    /// A small fireball's block hit: the veto keeps the neighbouring cell air.
+    #[test]
+    fn engine_small_fireball_respects_the_level_sink() {
+        with_resident_guests(|game| {
+            let gates = record(game);
+            let stone = state(game, "minecraft:stone");
+            let air = state(game, "minecraft:air");
+            game.world.set(1, 64, 0, stone).unwrap();
+            game.world.set(0, 63, 0, stone).unwrap();
+            let mut shot = Projectile::new(
+                ProjectileKind::SmallFireball,
+                Vec3::new(0.5, 64.5, 0.5),
+                None,
+            );
+            shot.core.id = 900;
+            shot.core.velocity = Vec3::new(1.2, 0.0, 0.0);
+            game.entities.projectiles.push(shot);
+            game.tick_projectiles().unwrap();
+            assert_eq!(block_name(game, [0, 64, 0]), "minecraft:fire");
+            assert_eq!(gates.first("ignite:"), "ignite:0,64,0");
+
+            gates.cancel("ignite");
+            game.world.set(0, 64, 0, air).unwrap();
+            let mut shot = Projectile::new(
+                ProjectileKind::SmallFireball,
+                Vec3::new(0.5, 64.5, 0.5),
+                None,
+            );
+            shot.core.id = 901;
+            shot.core.velocity = Vec3::new(1.2, 0.0, 0.0);
+            game.entities.projectiles.push(shot);
+            game.tick_projectiles().unwrap();
+            assert_eq!(block_name(game, [0, 64, 0]), "minecraft:air");
+            assert_eq!(gates.count("ignite:"), 2);
         });
     }
 }

@@ -1,6 +1,7 @@
 //! The world behaviour adapter, kept beside the block operations it serves.
 use super::*;
 use sunrise_level::sculk::SculkKind;
+use sunrise_world::level::sink::{Burn, Decay, Fade, Form, Ignite, IgniteCause};
 
 /// `SculkSensorBlock.getAnalogOutputSignal`: the last vibration's frequency
 /// while the sensor is active.
@@ -21,6 +22,19 @@ pub(in crate::game) fn sensor_signal(
             })
         }
         _ => None,
+    }
+}
+
+/// The sink's cause for the engine's `block_ignite` string.
+fn ignite_cause(cause: &str) -> IgniteCause {
+    match cause {
+        "lava" => IgniteCause::Lava,
+        "flint_and_steel" => IgniteCause::FlintAndSteel,
+        "spread" => IgniteCause::Spread,
+        "lightning" => IgniteCause::Lightning,
+        "fireball" | "fire_charge" => IgniteCause::Fireball,
+        "explosion" => IgniteCause::Explosion,
+        _ => IgniteCause::Unknown,
     }
 }
 
@@ -348,7 +362,19 @@ impl LevelAccess for GameLevel<'_> {
                 &mut cancel,
             );
         }
-        (!cancel).then_some(new_state)
+        if cancel {
+            return None;
+        }
+        let Some(sink) = self.level_sink() else {
+            return Some(new_state);
+        };
+        let form = Form {
+            read: self,
+            pos,
+            from: self.block_state(pos),
+            to: new_state,
+        };
+        sink.form(&form).then_some(new_state)
     }
     #[inline]
     fn allow_fluid_tick(&self, pos: BlockPos, fluid: &'static str) -> bool {
@@ -424,7 +450,18 @@ impl LevelAccess for GameLevel<'_> {
     }
     #[inline]
     fn allow_block_ignite(&self, pos: BlockPos, cause: &'static str) -> bool {
-        self.block_ignite_allowed(pos, cause)
+        if !self.block_ignite_allowed(pos, cause) {
+            return false;
+        }
+        let Some(sink) = self.level_sink() else {
+            return true;
+        };
+        sink.ignite(&Ignite {
+            read: self,
+            pos,
+            cause: ignite_cause(cause),
+            source: None,
+        })
     }
     #[inline]
     fn block_grow_feature<'a>(
@@ -462,7 +499,17 @@ impl LevelAccess for GameLevel<'_> {
     }
     #[inline]
     fn allow_block_burn(&self, pos: BlockPos) -> bool {
-        self.block_burn_allowed(pos)
+        if !self.block_burn_allowed(pos) {
+            return false;
+        }
+        let Some(sink) = self.level_sink() else {
+            return true;
+        };
+        sink.burn(&Burn {
+            read: self,
+            pos,
+            igniting: None,
+        })
     }
     #[inline]
     fn allow_leaves_decay(&self, pos: BlockPos) -> bool {
@@ -470,7 +517,13 @@ impl LevelAccess for GameLevel<'_> {
         if self.native_authoritative {
             self.native_leaves_decay(self.dimension, pos, &mut cancel);
         }
-        !cancel
+        if cancel {
+            return false;
+        }
+        let Some(sink) = self.level_sink() else {
+            return true;
+        };
+        sink.decay(&Decay { read: self, pos })
     }
     #[inline]
     fn has_water_ticket(&self, pos: BlockPos) -> bool {
@@ -496,7 +549,18 @@ impl LevelAccess for GameLevel<'_> {
         if self.native_authoritative {
             self.native_block_fade(self.dimension, pos, from, to, &mut cancel);
         }
-        !cancel
+        if cancel {
+            return false;
+        }
+        let Some(sink) = self.level_sink() else {
+            return true;
+        };
+        sink.fade(&Fade {
+            read: self,
+            pos,
+            from,
+            to,
+        })
     }
     #[inline]
     fn allow_block_form(&self, pos: BlockPos, from: BlockStateId, to: BlockStateId) -> bool {
@@ -504,7 +568,18 @@ impl LevelAccess for GameLevel<'_> {
         if self.native_authoritative {
             self.native_block_form(self.dimension, pos, from, to, &mut cancel);
         }
-        !cancel
+        if cancel {
+            return false;
+        }
+        let Some(sink) = self.level_sink() else {
+            return true;
+        };
+        sink.form(&Form {
+            read: self,
+            pos,
+            from,
+            to,
+        })
     }
     #[inline]
     fn note_block_change(
