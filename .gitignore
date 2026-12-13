@@ -45,3 +45,6 @@
 
 # Visual Studio editor state.
 .vs/
+
+# engine test fixture writes
+crates/sunrise-gameplay/players/
