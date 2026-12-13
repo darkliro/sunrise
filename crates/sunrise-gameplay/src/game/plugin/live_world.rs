@@ -29,6 +29,10 @@ use crate::game::server_side::explosion::BlockInteraction;
 
 const MAX_RAY_TRACE_DISTANCE: f64 = 512.0;
 const DEFAULT_BIOME: NamespacedKey = NamespacedKey::minecraft_static("plains");
+/// Reserved PDC key that `Entity::persistent_data` maps onto, so the bytes live in the entity's
+/// saved `minecraft:custom_data` component and are visible through both read seams.
+const PERSISTENT_DATA_KEY: NamespacedKey =
+    NamespacedKey::from_static("sunrise_plugin_sdk", "persistent_data");
 
 /// The level's `World` as plugins see it while a `with_world` call runs.
 pub struct LiveWorld<'a, 'g> {
@@ -295,6 +299,29 @@ impl World for LiveWorld<'_, '_> {
         Ok(EntityId::new(u64::from(id)))
     }
 
+    fn spawn_entity_with_data(
+        &mut self,
+        kind: &str,
+        location: Location,
+        data: Option<Vec<u8>>,
+    ) -> SdkResult<EntityId> {
+        let id = self.spawn_entity(NamespacedKey::parse(kind)?, location)?;
+        let Some(data) = data else {
+            return Ok(id);
+        };
+        let mut applied = false;
+        self.with_entity(id, &mut |entity| {
+            applied = entity.set_persistent_data(Some(data.clone()));
+        });
+        if applied {
+            return Ok(id);
+        }
+        self.remove_entity(id);
+        Err(SdkError::Unsupported(format!(
+            "the host did not persist entity data for {kind}"
+        )))
+    }
+
     fn drop_item(&mut self, location: Location, item: ItemStack) -> SdkResult<EntityId> {
         let stack = GameItemStack {
             item: Arc::from(item.material.key().to_string().as_str()),
@@ -484,6 +511,7 @@ struct LiveEntity<'a, 'g> {
     kind: NamespacedKey,
     world: WorldId,
     pdc: PersistentDataContainer,
+    persistent_data: Option<Vec<u8>>,
 }
 
 impl<'a, 'g> LiveEntity<'a, 'g> {
@@ -509,6 +537,7 @@ impl<'a, 'g> LiveEntity<'a, 'g> {
             .get(&id)
             .map(pdc_from_tag)
             .unwrap_or_default();
+        let persistent_data = persistent_data_from(&pdc);
         Some(Self {
             game,
             handle,
@@ -517,6 +546,7 @@ impl<'a, 'g> LiveEntity<'a, 'g> {
             kind,
             world,
             pdc,
+            persistent_data,
         })
     }
 }
@@ -632,6 +662,49 @@ impl Entity for LiveEntity<'_, '_> {
     fn pdc(&self) -> &PersistentDataContainer {
         &self.pdc
     }
+
+    fn persistent_data(&self) -> Option<&[u8]> {
+        self.persistent_data.as_deref()
+    }
+
+    fn set_persistent_data(&mut self, data: Option<Vec<u8>>) -> bool {
+        let mut pdc = self.pdc.clone();
+        match &data {
+            Some(bytes) => {
+                pdc.set(
+                    PERSISTENT_DATA_KEY,
+                    PdcValue::ByteArray(bytes.iter().map(|byte| *byte as i8).collect()),
+                );
+            }
+            None => {
+                pdc.remove(&PERSISTENT_DATA_KEY);
+            }
+        }
+
+        let memory = &mut self.game.common.persist;
+        let existed = memory.raw.contains_key(&self.id);
+        let raw = memory
+            .raw
+            .entry(self.id)
+            .or_insert_with(|| Tag::Compound(Compound::new()));
+        write_pdc_into(raw, &pdc);
+        if !existed && pdc.is_empty() {
+            memory.raw.remove(&self.id);
+        }
+
+        // Provenance: only claim success when a fresh read of the saved compound returns `data`.
+        let stored = memory
+            .raw
+            .get(&self.id)
+            .map(pdc_from_tag)
+            .and_then(|stored| persistent_data_from(&stored));
+        if stored != data {
+            return false;
+        }
+        self.pdc = pdc;
+        self.persistent_data = stored;
+        true
+    }
 }
 
 impl LivingEntity for LiveEntity<'_, '_> {
@@ -710,6 +783,13 @@ fn border_from_game(border: &sunrise_level::worldborder::WorldBorder) -> WorldBo
 fn uuid_from_ints(uuid: [i32; 4]) -> EntityUuid {
     let parts = uuid.map(|part| u128::from(part as u32));
     EntityUuid::new((parts[0] << 96) | (parts[1] << 64) | (parts[2] << 32) | parts[3])
+}
+
+fn persistent_data_from(pdc: &PersistentDataContainer) -> Option<Vec<u8>> {
+    match pdc.get(&PERSISTENT_DATA_KEY) {
+        Some(PdcValue::ByteArray(bytes)) => Some(bytes.iter().map(|byte| *byte as u8).collect()),
+        _ => None,
+    }
 }
 
 fn pdc_from_tag(tag: &Tag) -> PersistentDataContainer {
@@ -815,5 +895,107 @@ fn write_pdc_into(tag: &mut Tag, pdc: &PersistentDataContainer) {
         root.remove(&JavaString::from("components"));
     } else {
         root.insert(JavaString::from("components"), Tag::Compound(components));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_resident_guests;
+    use crate::game::plugin_host::SunrisePluginHost;
+    use sunrise_plugin_sdk::server::ServerContext;
+
+    fn overworld() -> WorldId {
+        WorldId::new("minecraft:overworld").unwrap()
+    }
+
+    fn spawn_zombie(live: &mut crate::game::plugin_host::SunriseLiveServer<'_, '_>) -> EntityId {
+        let world_id = overworld();
+        let mut spawned = None;
+        assert!(live.with_world(&world_id, &mut |world| {
+            spawned = world
+                .spawn_entity(
+                    NamespacedKey::minecraft("zombie").unwrap(),
+                    Location::at(world_id.clone(), 3.5, 64.0, 5.5),
+                )
+                .ok();
+        }));
+        spawned.expect("the fixture spawns a zombie")
+    }
+
+    #[test]
+    fn persistent_data_round_trips_through_pdc_and_a_second_call() {
+        with_resident_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let world_id = overworld();
+            host.with_live_server(game, |live| {
+                let id = spawn_zombie(live);
+
+                let mut replaced = false;
+                assert!(live.with_world(&world_id, &mut |world| {
+                    assert!(world.with_entity(id, &mut |entity| {
+                        assert_eq!(entity.persistent_data(), None);
+                        replaced = entity.set_persistent_data(Some(vec![1, 2, 3]));
+                        assert!(replaced, "the live host must persist entity data");
+                        assert_eq!(entity.persistent_data(), Some(&[1_u8, 2, 3][..]));
+                    }));
+                }));
+
+                let mut reread = None;
+                let mut pdc_value = None;
+                assert!(live.with_world(&world_id, &mut |world| {
+                    assert!(world.with_entity(id, &mut |entity| {
+                        reread = entity.persistent_data().map(<[u8]>::to_vec);
+                        pdc_value = entity.pdc().get(&PERSISTENT_DATA_KEY).cloned();
+                    }));
+                }));
+                assert_eq!(reread, Some(vec![1, 2, 3]));
+                assert_eq!(pdc_value, Some(PdcValue::ByteArray(vec![1, 2, 3])));
+
+                let mut cleared = false;
+                assert!(live.with_world(&world_id, &mut |world| {
+                    assert!(world.with_entity(id, &mut |entity| {
+                        cleared = entity.set_persistent_data(None);
+                    }));
+                }));
+                let mut after_clear = Some(vec![9_u8]);
+                assert!(live.with_world(&world_id, &mut |world| {
+                    assert!(world.with_entity(id, &mut |entity| {
+                        after_clear = entity.persistent_data().map(<[u8]>::to_vec);
+                        assert!(entity.pdc().get(&PERSISTENT_DATA_KEY).is_none());
+                    }));
+                }));
+                assert!(cleared);
+                assert_eq!(after_clear, None);
+            });
+        });
+    }
+
+    #[test]
+    fn spawn_entity_with_data_persists_or_fails() {
+        with_resident_guests(|game| {
+            let mut host = SunrisePluginHost::new();
+            let world_id = overworld();
+            host.with_live_server(game, |live| {
+                let mut id = None;
+                assert!(live.with_world(&world_id, &mut |world| {
+                    id = world
+                        .spawn_entity_with_data(
+                            "minecraft:zombie",
+                            Location::at(world_id.clone(), 3.5, 64.0, 5.5),
+                            Some(vec![7, 8, 9]),
+                        )
+                        .ok();
+                }));
+                let id = id.expect("spawn_entity_with_data returns the spawn");
+                let mut reread = None;
+                assert!(live.with_world(&world_id, &mut |world| {
+                    assert!(world.with_entity(id, &mut |entity| {
+                        reread = entity.persistent_data().map(<[u8]>::to_vec);
+                    }));
+                }));
+                assert_eq!(reread, Some(vec![7, 8, 9]));
+            });
+        });
     }
 }

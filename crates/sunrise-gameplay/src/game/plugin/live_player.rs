@@ -1035,6 +1035,8 @@ mod tests {
 
     use super::*;
     use crate::game::native_guest_turn_tests::with_guests;
+    use crate::game::plugin_host::SunrisePluginHost;
+    use sunrise_plugin_sdk::server::ServerContext;
 
     fn enchanted_named_damaged() -> GameStack {
         let mut data = StackData::default();
@@ -1156,5 +1158,26 @@ mod tests {
         );
         assert_eq!(component_value(&component)["text"], "hello");
         assert!(component_value(&component).get("content").is_none());
+    }
+
+    #[test]
+    fn pdc_writes_read_back_and_flush_on_drop() {
+        with_guests(|game| {
+            let key = NamespacedKey::minecraft("l3_probe").expect("valid key");
+            {
+                let mut player = LivePlayer::enter(game, PlayerId::new(12)).expect("live player");
+                player.pdc_mut().set(key.clone(), PdcValue::Int(41));
+                assert_eq!(player.pdc().get_i32(&key), Some(41));
+            }
+
+            let mut host = SunrisePluginHost::new();
+            let mut reread = None;
+            host.with_live_server(game, |live| {
+                assert!(live.with_player(PlayerId::new(12), &mut |player| {
+                    reread = player.pdc().get_i32(&key);
+                }));
+            });
+            assert_eq!(reread, Some(41), "a PDC key must survive the next view");
+        });
     }
 }
