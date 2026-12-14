@@ -59,6 +59,9 @@ fn holder_label(holder: &Option<InventoryHolder>) -> String {
         Some(InventoryHolder::Entity(id)) => format!("entity:{}", id.as_u64()),
         Some(InventoryHolder::Player(id)) => format!("player:{}", id.as_u128()),
         Some(InventoryHolder::Custom { plugin, tag }) => format!("custom:{plugin}:{tag}"),
+        // `InventoryHolder` is `#[non_exhaustive]`: a new holder kind must stay distinguishable
+        // from "no holder" in the assertion text.
+        Some(_) => "unknown-holder".to_owned(),
         None => "none".to_owned(),
     }
 }

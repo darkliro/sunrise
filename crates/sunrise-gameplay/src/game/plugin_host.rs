@@ -15,9 +15,7 @@ use sunrise_plugin_sdk::component_json::to_mc_json;
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::entity::EquipmentSlot;
 use sunrise_plugin_sdk::error::SdkError;
-use sunrise_plugin_sdk::event::{
-    Cancellable, EventBus, dispatch_event, dispatch_event_deny_on_panic,
-};
+use sunrise_plugin_sdk::event::{Cancellable, EventBus, dispatch_event, dispatch_event_observe};
 use sunrise_plugin_sdk::events::block::BlockBreakEvent;
 use sunrise_plugin_sdk::events::player::{
     EventResult, InteractAction, PlayerInteractEvent, PlayerJoinEvent,
@@ -426,15 +424,14 @@ impl<'a, 'g> SunriseLiveServer<'a, 'g> {
         &self.broadcasts
     }
 
-    pub fn dispatch_event<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
+    /// Deny path: the first handler fault cancels the event and fails the call.
+    pub fn dispatch_event<E: Cancellable + 'static>(&mut self, event: &mut E) -> SdkResult<()> {
         dispatch_event(self, event)
     }
 
-    pub fn dispatch_event_cancellable<E: Cancellable + 'static>(
-        &mut self,
-        event: &mut E,
-    ) -> SdkResult<()> {
-        dispatch_event_deny_on_panic(self, event)
+    /// Observe path, for host events that cannot be cancelled.
+    pub fn dispatch_event_observe<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
+        dispatch_event_observe(self, event)
     }
 
     pub fn tick_folia(&mut self) {
@@ -885,8 +882,14 @@ impl SunrisePluginHost {
         self.booted
     }
 
-    pub fn dispatch_event<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
+    /// Deny path: the first handler fault cancels the event and fails the call.
+    pub fn dispatch_event<E: Cancellable + 'static>(&mut self, event: &mut E) -> SdkResult<()> {
         dispatch_event(&mut self.host, event)
+    }
+
+    /// Observe path, for host events that cannot be cancelled.
+    pub fn dispatch_event_observe<E: 'static>(&mut self, event: &mut E) -> SdkResult<()> {
+        dispatch_event_observe(&mut self.host, event)
     }
 
     pub fn tick_folia(&mut self) {
@@ -1021,9 +1024,7 @@ impl SunrisePluginHost {
         event: &mut BlockBreakEvent,
     ) -> SdkResult<()> {
         let dispatched = self.with_live_server(game, |live| {
-            let dispatched = catch_unwind(AssertUnwindSafe(|| {
-                live.dispatch_event_cancellable(&mut *event)
-            }));
+            let dispatched = catch_unwind(AssertUnwindSafe(|| live.dispatch_event(&mut *event)));
             contain("block break", dispatched).unwrap_or_else(|| {
                 Err(SdkError::PluginError(
                     "the block break listener panicked".to_owned(),
@@ -1043,9 +1044,7 @@ impl SunrisePluginHost {
         event: &mut PlayerInteractEvent,
     ) -> SdkResult<()> {
         let dispatched = self.with_live_server(game, |live| {
-            let dispatched = catch_unwind(AssertUnwindSafe(|| {
-                live.dispatch_event_cancellable(&mut *event)
-            }));
+            let dispatched = catch_unwind(AssertUnwindSafe(|| live.dispatch_event(&mut *event)));
             contain("player interact", dispatched).unwrap_or_else(|| {
                 Err(SdkError::PluginError(
                     "the player interact listener panicked".to_owned(),
@@ -1064,7 +1063,8 @@ impl SunrisePluginHost {
         game: &mut ServerGame<'_>,
         event: &mut PlayerJoinEvent,
     ) -> SdkResult<()> {
-        self.with_live_server(game, |live| live.dispatch_event(event))
+        // `PlayerJoinEvent` is not cancellable, so this is the observe path.
+        self.with_live_server(game, |live| live.dispatch_event_observe(event))
     }
 
     /// Whether any enabled plugin listens for `E`. Hot engine paths must call this before
@@ -1277,7 +1277,7 @@ impl<'g> ServerGame<'g> {
                 ))
             },
             "event",
-            |host, game| host.with_live_server(game, |live| live.dispatch_event_cancellable(event)),
+            |host, game| host.with_live_server(game, |live| live.dispatch_event(event)),
         );
         if dispatched.is_err() {
             event.set_cancelled(true);
@@ -1294,7 +1294,9 @@ impl<'g> ServerGame<'g> {
         self.with_plugin_host(
             || false,
             "event",
-            |host, game| host.with_live_server(game, |live| live.dispatch_event(event).is_ok()),
+            |host, game| {
+                host.with_live_server(game, |live| live.dispatch_event_observe(event).is_ok())
+            },
         )
     }
 
@@ -1429,6 +1431,7 @@ impl<'g> ServerGame<'g> {
                 | CommandResult::Error(text)
                 | CommandResult::Denied(text) => Some(text.as_str()),
                 CommandResult::Ok(None) => None,
+                _ => None,
             };
             if let Some(text) = text {
                 replies.extend(

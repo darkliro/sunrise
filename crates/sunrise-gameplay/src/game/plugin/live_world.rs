@@ -190,6 +190,9 @@ impl World for LiveWorld<'_, '_> {
             Difficulty::Easy => 1,
             Difficulty::Normal => 2,
             Difficulty::Hard => 3,
+            // A difficulty this build predates: leave the world's own value alone rather than
+            // silently forcing one of the four we know.
+            _ => return,
         };
         self.game.set_difficulty_forced(index);
     }
@@ -229,6 +232,8 @@ impl World for LiveWorld<'_, '_> {
             WeatherState::Clear { duration_ticks } => (duration_ticks as i32, 0, false, false),
             WeatherState::Rain { duration_ticks } => (0, duration_ticks as i32, true, false),
             WeatherState::Thunder { duration_ticks } => (0, duration_ticks as i32, true, true),
+            // Same rule as `set_difficulty`: an unknown request is ignored, not coerced to clear.
+            _ => return,
         };
         self.game
             .set_weather_parameters(self.id.as_str(), clear, ticks, raining, thundering);
@@ -862,6 +867,9 @@ fn tag_from_pdc(value: &PdcValue) -> Option<Tag> {
             }
             Tag::Compound(compound)
         }
+        // `PdcValue` is `#[non_exhaustive]`: a tag this build cannot represent is dropped rather
+        // than written back as something else.
+        _ => return None,
     })
 }
 

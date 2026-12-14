@@ -395,6 +395,9 @@ impl<'a, 'g> LivePlayer<'a, 'g> {
             GameMode::Creative => 1,
             GameMode::Adventure => 2,
             GameMode::Spectator => 3,
+            // Only reachable if the SDK adds a mode this build predates; the wire protocol has no
+            // id for it, and the join path must still send one, so survival is the safe default.
+            _ => 0,
         }
     }
 
@@ -1026,6 +1029,9 @@ fn tag_from_pdc(value: &PdcValue) -> Option<Tag> {
         PdcValue::IntArray(value) => Tag::IntArray(value.clone()),
         PdcValue::LongArray(value) => Tag::LongArray(value.clone()),
         PdcValue::Container(_) => return None,
+        // `PdcValue` is `#[non_exhaustive]`: a tag this build cannot represent is dropped rather
+        // than written back as something else.
+        _ => return None,
     })
 }
 
