@@ -1,0 +1,2 @@
+# A chest keeps its stacks across save_all_levels(true) and a fresh SaveDir decode (prepared resources).
+sunrise-gameplay game::container_persist_tests::container_contents_survive_save_and_a_fresh_decode lib daily resources

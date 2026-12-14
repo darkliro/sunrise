@@ -48,3 +48,6 @@
 
 # engine test fixture writes
 crates/sunrise-gameplay/players/
+
+# A plugin host that boots without an explicit data dir writes its index here during tests.
+crates/sunrise-gameplay/plugins/

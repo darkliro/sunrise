@@ -1,0 +1,4 @@
+# Daily rows for the V2 container drills: open/click/close rows and their rollback on the real host.
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-gameplay game::container_drill_tests::open_click_close_writes_amounts lib daily game-boot
+sunrise-gameplay game::container_drill_tests::rollback_restores_container_totals lib daily game-boot

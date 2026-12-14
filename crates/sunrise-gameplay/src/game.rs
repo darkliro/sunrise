@@ -5,6 +5,12 @@ pub mod server_side;
 #[path = "game/entities/cart_block_hurt_tests.rs"]
 mod cart_block_hurt_tests;
 #[cfg(test)]
+#[path = "game/plugin/container_drill_tests.rs"]
+mod container_drill_tests;
+#[cfg(test)]
+#[path = "game/plugin/container_persist_tests.rs"]
+mod container_persist_tests;
+#[cfg(test)]
 #[path = "game/plugin/coreprotect_milestone_tests.rs"]
 mod coreprotect_milestone_tests;
 #[cfg(test)]
