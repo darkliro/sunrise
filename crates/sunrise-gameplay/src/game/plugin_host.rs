@@ -40,7 +40,7 @@ use sunrise_plugin_sdk::recipe::RecipeRegistry;
 use sunrise_plugin_sdk::scoreboard::Scoreboard;
 use sunrise_plugin_sdk::server::{CommandHost, DynScheduler, PluginHost, ServerContext};
 use sunrise_plugin_sdk::spatial::{BlockPos, Location};
-use sunrise_plugin_sdk::world::{BlockState, World};
+use sunrise_plugin_sdk::world::{BlockState, ContainerWorld, World};
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::first_person_sim::Hand;
 use sunrise_sim::lan::data::component_nbt;
@@ -48,6 +48,8 @@ use sunrise_world::registry::BlockStateId;
 
 use crate::game::ServerGame;
 
+#[path = "plugin/live_container.rs"]
+mod live_container;
 #[path = "plugin/live_player.rs"]
 mod live_player;
 #[path = "plugin/live_world.rs"]
@@ -510,6 +512,38 @@ fn contain<T>(hook: &str, result: std::thread::Result<T>) -> Option<T> {
 
 impl ServerContext for SunriseLiveServer<'_, '_> {
     fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool {
+        if !Dim::exists(id.as_str()) {
+            return false;
+        }
+        let dim = Dim::from_id(id.as_str());
+        let back = if dim == self.game.common.dim {
+            None
+        } else {
+            match self.game.enter_command_level(dim) {
+                Some(back) if self.game.common.dim == dim => Some(back),
+                _ => return false,
+            }
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut world = LiveWorld::new(&mut *self.game, id.clone());
+            f(&mut world);
+        }));
+        if let Some(back) = back {
+            let _ = self.game.enter_command_level(back);
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+        true
+    }
+
+    fn with_container_world(
+        &mut self,
+        id: &WorldId,
+        f: &mut dyn FnMut(&mut dyn ContainerWorld),
+    ) -> bool {
+        // `Containers` reads the level in place, so switch to the requested dimension exactly
+        // as `with_world` does before resolving anything.
         if !Dim::exists(id.as_str()) {
             return false;
         }

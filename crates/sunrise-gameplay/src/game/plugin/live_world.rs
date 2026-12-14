@@ -16,10 +16,11 @@ use sunrise_plugin_sdk::environment::{
 };
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::identity::WorldId;
+use sunrise_plugin_sdk::inventory::Inventory;
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue, PersistentDataContainer};
 use sunrise_plugin_sdk::spatial::{BlockPos, ChunkPos, Location, Vec3};
-use sunrise_plugin_sdk::world::{BlockState, EntitySnapshot, RayTraceHit, World};
+use sunrise_plugin_sdk::world::{BlockState, ContainerWorld, EntitySnapshot, RayTraceHit, World};
 use sunrise_plugin_sdk::world_services::BoundingBox;
 use sunrise_world::chunk::BlockState as GameBlockState;
 use sunrise_world::registry::BlockStateId;
@@ -903,6 +904,13 @@ fn write_pdc_into(tag: &mut Tag, pdc: &PersistentDataContainer) {
         root.remove(&JavaString::from("components"));
     } else {
         root.insert(JavaString::from("components"), Tag::Compound(components));
+    }
+}
+
+impl ContainerWorld for LiveWorld<'_, '_> {
+    fn with_container(&mut self, pos: BlockPos, f: &mut dyn FnMut(&mut Inventory)) -> bool {
+        let id = self.id.clone();
+        super::live_container::with_container(&mut *self.game, &id, pos, f)
     }
 }
 

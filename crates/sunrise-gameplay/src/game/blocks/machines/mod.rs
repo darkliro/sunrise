@@ -192,6 +192,14 @@ impl TakeThroughFace for TakeAsk<'_, '_> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How often `view_changed` ran on this test thread, so a bridge test can assert it was
+    /// announced once rather than once per slot.
+    pub(in crate::game) static VIEW_CHANGED_CALLS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 pub(in crate::game::server_side) trait ViewTestSlots {
     fn slots_to_add(&self, face: Option<Direction>) -> Vec<usize>;
 }
@@ -247,6 +255,8 @@ impl ServerGame<'_> {
     }
     /// `BlockEntity.setChanged` for every block entity of a container.
     pub fn view_changed(&mut self, view: &View) {
+        #[cfg(test)]
+        VIEW_CHANGED_CALLS.with(|calls| calls.set(calls.get() + 1));
         // A composter's containers change its block state instead.
         if let Kind::Composter(_) = view.kind {
             return;
@@ -1202,7 +1212,7 @@ impl ServerGame<'_> {
     }
     /// Where a container is in the world for the mods: its block, or the block a chest
     /// boat or minecart is in (its view sits under a placeholder key).
-    pub(in crate::game::server_side) fn container_world_pos(&self, view: &View) -> [i32; 3] {
+    pub(in crate::game) fn container_world_pos(&self, view: &View) -> [i32; 3] {
         let (x, y, z) = view.first.0;
         if x == i32::MAX - 15 && y == super::minecarts::CART_KEY_Y {
             let id = z as u32;
@@ -1231,7 +1241,7 @@ impl ServerGame<'_> {
         slots.max(1).div_ceil(9).clamp(1, 6) as u8
     }
     /// The SDK kind of a container view; a cart or boat keeps the kind it names.
-    fn inventory_kind(&self, view: &View) -> InventoryKind {
+    pub(in crate::game) fn inventory_kind(&self, view: &View) -> InventoryKind {
         let (x, y, z) = view.first.0;
         if x == i32::MAX - 15 && y == super::minecarts::CART_KEY_Y {
             let id = z as u32;
