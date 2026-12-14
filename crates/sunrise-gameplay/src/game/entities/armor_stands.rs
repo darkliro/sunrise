@@ -166,7 +166,7 @@ mod manipulate_event_tests {
             .plugins_mut()
             .register(Box::new(Recorder {
                 meta: PluginMeta::new("armor-stand-recorder", "1.0.0")
-                    .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
+                    .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(5, 0)),
                 recorded: Arc::clone(&recorded),
             }))
             .unwrap();

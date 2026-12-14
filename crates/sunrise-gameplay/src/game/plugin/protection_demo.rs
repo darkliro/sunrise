@@ -91,7 +91,7 @@ impl ProtectionDemoPlugin {
     pub(crate) fn new() -> Self {
         Self {
             meta: PluginMeta::new("protection_demo", "1.0.0")
-                .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
+                .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(5, 0)),
             state: ProtectionState::default(),
         }
     }
