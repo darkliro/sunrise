@@ -32,7 +32,7 @@ use sunrise_plugin_sdk::lifecycle::{LifecycleEventManager, LifecyclePhase, Plugi
 use sunrise_plugin_sdk::live_host::{LiveServerBackend, LiveServerHost, PluginRuntime};
 use sunrise_plugin_sdk::manager::PluginContext;
 use sunrise_plugin_sdk::permission::{MapPermissionProvider, PermissionProvider, Tristate};
-use sunrise_plugin_sdk::player::{OfflinePlayer, Player};
+use sunrise_plugin_sdk::player::{MockOfflinePlayer, OfflinePlayer, Player};
 use sunrise_plugin_sdk::prelude::{
     CommandActor, CommandResult, MessageSink, PluginManager, SdkResult,
 };
@@ -52,6 +52,8 @@ use crate::game::ServerGame;
 mod live_player;
 #[path = "plugin/live_world.rs"]
 mod live_world;
+#[path = "plugin/player_index.rs"]
+mod player_index;
 
 pub use live_player::LivePlayer;
 pub use live_world::LiveWorld;
@@ -919,6 +921,7 @@ impl SunrisePluginHost {
             return Ok(Vec::new());
         }
         self.booted = true;
+        self.load_player_index();
         self.with_live_server(game, |live| {
             let mut plugins = std::mem::take(live.runtime_mut().plugins_mut());
             let enabled = catch_unwind(AssertUnwindSafe(|| plugins.enable_all(live)));
@@ -946,6 +949,35 @@ impl SunrisePluginHost {
             );
             Ok(enabled)
         })
+    }
+
+    /// Loads the persisted name -> UUID index into the SDK's offline player map, so a name
+    /// still resolves after a restart.
+    fn load_player_index(&mut self) {
+        let dir = self.host.server().data_dir().to_path_buf();
+        let index = player_index::PlayerIndex::load(&dir, self.host.server().logger());
+        for (name, id) in index.entries() {
+            self.host
+                .server_mut()
+                .add_offline_player(MockOfflinePlayer::new(id, Some(name.to_owned())));
+        }
+    }
+
+    /// Persists the joining player's name -> UUID before the join listeners run.
+    ///
+    /// The index logs its own I/O failures: a join must never fail because its data dir is not
+    /// writable.
+    fn remember_join(&self, game: &ServerGame<'_>, player: PlayerId) {
+        let Some((_, name)) = plugin_online_players(game)
+            .into_iter()
+            .find(|(uuid, _)| PlayerId::new(*uuid) == player)
+        else {
+            return;
+        };
+        let dir = self.host.server().data_dir().to_path_buf();
+        let logger = self.host.server().logger();
+        let mut index = player_index::PlayerIndex::load(&dir, logger);
+        index.record(&name, player, logger);
     }
 
     /// Dev-reloads one plugin through the live host: snapshot, disable, re-enable, restore.
@@ -1063,6 +1095,7 @@ impl SunrisePluginHost {
         game: &mut ServerGame<'_>,
         event: &mut PlayerJoinEvent,
     ) -> SdkResult<()> {
+        self.remember_join(game, event.player);
         // `PlayerJoinEvent` is not cancellable, so this is the observe path.
         self.with_live_server(game, |live| live.dispatch_event_observe(event))
     }
