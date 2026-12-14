@@ -1,4 +1,4 @@
-//! L6 live-integration milestone: the SDK 3.9 host in the real engine, with CoreProtect.
+//! L6 live-integration milestone: the SDK 4.0 host in the real engine, with CoreProtect.
 //!
 //! Every drill drives a path the server actually takes: the engine's own block-break, level
 //! sink, hub and lifecycle seams feed the real `SunrisePluginHost`, and the rows come from the
