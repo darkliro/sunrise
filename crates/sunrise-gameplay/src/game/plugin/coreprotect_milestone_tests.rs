@@ -316,7 +316,8 @@ fn milestone_reload_preserves_plugin_state_and_its_listener() {
         game.plugin_host_mut()
             .plugins_mut()
             .register(Box::new(ReloadPlugin {
-                meta: PluginMeta::new("milestone-reload", "1.0.0"),
+                meta: PluginMeta::new("milestone-reload", "1.0.0")
+                    .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                 probe: Arc::clone(&probe),
             }))
             .expect("register the reload plugin");

@@ -137,7 +137,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(PopulateRecorder {
-                    meta: PluginMeta::new("chunk-populate-recorder", "1.0.0"),
+                    meta: PluginMeta::new("chunk-populate-recorder", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();

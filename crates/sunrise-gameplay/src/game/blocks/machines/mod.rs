@@ -2469,7 +2469,8 @@ pub(in crate::game) mod inventory_move_event_tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(Vetoer {
-                    meta: PluginMeta::new("l5-hopper", "1.0.0"),
+                    meta: PluginMeta::new("l5-hopper", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                     veto: Arc::new(Mutex::new(veto)),
                 }))

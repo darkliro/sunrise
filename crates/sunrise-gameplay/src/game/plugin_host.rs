@@ -1779,7 +1779,8 @@ mod tests {
             let mut host = SunrisePluginHost::new();
             host.plugins_mut()
                 .register(Box::new(MessagePlugin {
-                    meta: PluginMeta::new("messages", "1.0.0"),
+                    meta: PluginMeta::new("messages", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                 }))
                 .unwrap();
             host.plugin_boot(game).unwrap();
@@ -1801,7 +1802,8 @@ mod tests {
     impl CommandPlugin {
         fn new(name: &str, command: &'static str) -> Self {
             Self {
-                meta: PluginMeta::new(name, "1.0.0"),
+                meta: PluginMeta::new(name, "1.0.0")
+                    .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                 command,
                 error: Arc::new(Mutex::new(None)),
             }
@@ -1901,7 +1903,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(LifecyclePlugin {
-                    meta: PluginMeta::new("lifecycle", "1.0.0"),
+                    meta: PluginMeta::new("lifecycle", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     enables: Arc::clone(&enables),
                     disables: Arc::clone(&disables),
                 }))
@@ -1945,7 +1948,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(JoinPlugin {
-                    meta: PluginMeta::new("watcher", "1.0.0"),
+                    meta: PluginMeta::new("watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -1985,7 +1989,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(HealPlugin {
-                    meta: PluginMeta::new("healer", "1.0.0"),
+                    meta: PluginMeta::new("healer", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                 }))
                 .unwrap();
             game.plugin_boot().unwrap();
@@ -2053,7 +2058,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(TickPlugin {
-                    meta: PluginMeta::new("ticker", "1.0.0"),
+                    meta: PluginMeta::new("ticker", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     ticks: Arc::clone(&ticks),
                 }))
                 .unwrap();
@@ -2102,7 +2108,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(BombPlugin {
-                    meta: PluginMeta::new("bomb", "1.0.0"),
+                    meta: PluginMeta::new("bomb", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     armed: Arc::new(AtomicBool::new(true)),
                 }))
                 .unwrap();
@@ -2160,7 +2167,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(BreakBombPlugin {
-                    meta: PluginMeta::new("break-bomb", "1.0.0"),
+                    meta: PluginMeta::new("break-bomb", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     armed: Arc::new(AtomicBool::new(true)),
                 }))
                 .unwrap();
@@ -2190,7 +2198,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(BreakBombPlugin {
-                    meta: PluginMeta::new("break-bomb", "1.0.0"),
+                    meta: PluginMeta::new("break-bomb", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     armed: Arc::new(AtomicBool::new(true)),
                 }))
                 .unwrap();
@@ -2242,7 +2251,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(JoinPanicPlugin {
-                    meta: PluginMeta::new("join-panic", "1.0.0"),
+                    meta: PluginMeta::new("join-panic", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     sibling_runs: Arc::clone(&sibling_runs),
                 }))
                 .unwrap();
@@ -2844,7 +2854,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(AsyncPlugin {
-                    meta: PluginMeta::new("async", "1.0.0"),
+                    meta: PluginMeta::new("async", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     hops: Arc::clone(&hops),
                 }))
                 .unwrap();
@@ -3146,7 +3157,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(PlaceRecorder {
-                    meta: PluginMeta::new("place-watcher", "1.0.0"),
+                    meta: PluginMeta::new("place-watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -3219,7 +3231,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(ExplodeRecorder {
-                    meta: PluginMeta::new("explode-watcher", "1.0.0"),
+                    meta: PluginMeta::new("explode-watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -3270,7 +3283,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(CommandRecorder {
-                    meta: PluginMeta::new("command-watcher", "1.0.0"),
+                    meta: PluginMeta::new("command-watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -3313,7 +3327,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(DropRecorder {
-                    meta: PluginMeta::new("drop-watcher", "1.0.0"),
+                    meta: PluginMeta::new("drop-watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -3370,7 +3385,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(ItemBreakRecorder {
-                    meta: PluginMeta::new("break-watcher", "1.0.0"),
+                    meta: PluginMeta::new("break-watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -3423,7 +3439,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(SignRecorder {
-                    meta: PluginMeta::new("sign-watcher", "1.0.0"),
+                    meta: PluginMeta::new("sign-watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -3516,7 +3533,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(ChatRecorder {
-                    meta: PluginMeta::new("chat-watcher", "1.0.0"),
+                    meta: PluginMeta::new("chat-watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -3619,7 +3637,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(PickupRecorder {
-                    meta: PluginMeta::new("pickup-watcher", "1.0.0"),
+                    meta: PluginMeta::new("pickup-watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -3694,7 +3713,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(DeathRecorder {
-                    meta: PluginMeta::new("death-watcher", "1.0.0"),
+                    meta: PluginMeta::new("death-watcher", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                     seen: Arc::clone(&seen),
                 }))
                 .unwrap();
@@ -3741,7 +3761,8 @@ mod tests {
             game.plugin_host_mut()
                 .plugins_mut()
                 .register(Box::new(PluginMessagePlugin {
-                    meta: PluginMeta::new("channel-sender", "1.0.0"),
+                    meta: PluginMeta::new("channel-sender", "1.0.0")
+                        .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                 }))
                 .unwrap();
             game.plugin_boot().unwrap();

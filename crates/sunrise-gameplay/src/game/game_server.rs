@@ -3082,7 +3082,8 @@ mod level_sink_gates_tests {
         game.plugin_host_mut()
             .plugins_mut()
             .register(Box::new(GateRecorder {
-                meta: PluginMeta::new("level-sink-gates", "1.0.0"),
+                meta: PluginMeta::new("level-sink-gates", "1.0.0")
+                    .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                 gates: Arc::clone(&gates),
             }))
             .unwrap();

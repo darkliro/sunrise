@@ -523,7 +523,8 @@ mod click_event_tests {
         game.plugin_host_mut()
             .plugins_mut()
             .register(Box::new(Recorder {
-                meta: PluginMeta::new("click-recorder", "1.0.0"),
+                meta: PluginMeta::new("click-recorder", "1.0.0")
+                    .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(4, 0)),
                 control: Arc::clone(&control),
             }))
             .unwrap();
