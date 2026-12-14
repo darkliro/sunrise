@@ -36,6 +36,14 @@ const ALLOWED_BLOCKS: [&str; 6] = [
     "minecraft:dispenser",
 ];
 
+/// Whether a block name may expose its container inventory.
+///
+/// A mod-namespace name is never in the list, so it is rejected before any container view is
+/// consulted: that is what keeps `Kind::Mod` block entities from leaking slots.
+fn is_allowed(name: &str) -> bool {
+    ALLOWED_BLOCKS.contains(&name)
+}
+
 /// Runs `f` with a snapshot of the allowed container at `pos` in `world`, then writes back the
 /// slots that changed.
 ///
@@ -49,11 +57,7 @@ pub(in crate::game) fn with_container(
 ) -> bool {
     let at = (pos.x, pos.y, pos.z);
     let state = game.common.world.block(at.0, at.1, at.2);
-    let allowed = {
-        let name = &*game.common.res.facts().get(state).name;
-        ALLOWED_BLOCKS.contains(&name)
-    };
-    if !allowed {
+    if !is_allowed(&game.common.res.facts().get(state).name) {
         return false;
     }
     let Some(view) = game.containers().view(at, false) else {
@@ -134,25 +138,37 @@ fn sdk_stack(stack: &GameStack) -> Option<SdkItemStack> {
     }
     let material = MaterialId::parse(&stack.item).ok()?;
     let amount = u8::try_from(stack.count.min(99)).ok().filter(|a| *a > 0)?;
-    SdkItemStack::new(material, amount).ok()
+    let sdk = SdkItemStack::new(material, amount).ok()?;
+    // Damage has to cross the boundary: a listener cannot see a damaged item otherwise, and
+    // CoreProtect only fills its `item_nbt` column when damage or custom data is set.
+    Some(if stack.damage > 0 {
+        sdk.with_damage(stack.damage)
+    } else {
+        sdk
+    })
 }
 
 /// The engine stack a plugin's edited slot becomes.
 ///
-/// A same-material write reuses the engine stack, so its damage and components survive and
-/// only the count changes. A new material carries material and count only.
+/// A same-material write reuses the engine stack, so its damage and components survive unless the
+/// plugin set a damage of its own. A new material carries material, count, and the plugin's damage
+/// when there is one.
 fn game_stack(original: Option<&GameStack>, stack: &SdkItemStack) -> GameStack {
     let same_material = original.is_some_and(
         |base| matches!(MaterialId::parse(&base.item), Ok(material) if material == stack.material),
     );
-    match original {
+    let mut written = match original {
         Some(base) if same_material => {
             let mut merged = base.clone();
             merged.count = u32::from(stack.amount);
             merged
         }
         _ => GameStack::new(&stack.material.to_string(), u32::from(stack.amount)),
+    };
+    if let Some(damage) = stack.components.damage {
+        written.damage = damage;
     }
+    written
 }
 
 #[cfg(test)]
@@ -233,7 +249,12 @@ mod tests {
             name: name.into(),
             properties: props,
         };
-        let id = game.pack.assets.registry.resolve(&descriptor).unwrap();
+        let id = game
+            .pack
+            .assets
+            .registry
+            .resolve(&descriptor)
+            .unwrap_or_else(|error| panic!("block {name} must resolve: {error:?}"));
         game.world.set(pos.0, pos.1, pos.2, id).unwrap();
         game.world.block_entities.insert(pos, entity);
     }
@@ -416,12 +437,15 @@ mod tests {
                 assert!(!called, "{name} never reaches the plugin");
             }
 
-            // A mod or unknown block name is rejected by name even when it holds container slots.
+            // A mod-namespace block cannot be placed in a vanilla registry, so the gate is what
+            // gets asserted: the name check runs before the container view, so a `Kind::Mod`
+            // block entity can never hand its slots over no matter what it holds.
+            assert!(!is_allowed("example:mod_barrel"));
             let pos = (30, 64, 0);
             place(
                 game,
                 pos,
-                "example:mod_barrel",
+                "minecraft:shulker_box",
                 &[],
                 BlockEntity::Chest(vec![None; 9]),
             );
