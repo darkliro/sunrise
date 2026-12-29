@@ -2399,6 +2399,10 @@ impl Hub {
         // a native mod hides it from). A held player is not announced, and
         // not placed.
         if !held {
+            if !self.lan.shared.place_player(conn, uuid, name.clone()) {
+                self.kick(conn, translatable(super::admission::DUPLICATE_LOGIN, &[]));
+                return;
+            }
             let joined = C::SystemChat(play::SystemChat {
                 content: self.joined_line(uuid, &name),
                 overlay: false,
@@ -2415,9 +2419,9 @@ impl Hub {
             }
             self.guests.update(i, |guest| guest.placed = true);
             self.record_guest_joined(i, players);
-            self.lan.shared.place_player(conn, uuid, name.clone());
-        } else {
-            self.lan.shared.hold_player(conn);
+        } else if !self.lan.shared.hold_player(conn) {
+            self.kick(conn, translatable(super::admission::DUPLICATE_LOGIN, &[]));
+            return;
         }
         self.resend_teleport(i, None, players);
         let g = &self.guests[i];
@@ -2619,6 +2623,10 @@ impl Hub {
             let g = &self.guests[i];
             (g.name.clone(), g.uuid, game_mode_of(g, &*players), g.conn)
         };
+        if !self.lan.shared.place_player(conn, uuid, name.clone()) {
+            self.kick(conn, translatable(super::admission::DUPLICATE_LOGIN, &[]));
+            return;
+        }
         if announce {
             let joined = C::SystemChat(play::SystemChat {
                 content: self.joined_line(uuid, &name),
@@ -2645,7 +2653,6 @@ impl Hub {
             g.last_reported = (body.body.position(), [body.yaw, body.pitch]);
         });
         self.record_guest_joined(i, players);
-        self.lan.shared.place_player(conn, uuid, name.clone());
         // The player list entry of the newcomer, to everyone placed or held (itself included).
         let newcomer = C::PlayerInfoUpdate(play::PlayerInfoUpdate {
             actions: Self::INFO_ACTIONS,
