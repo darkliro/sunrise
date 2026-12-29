@@ -95,7 +95,7 @@ inventory is `{"mods":[]}`. The supervisor's `GET /api/v1/mods` uses this query,
 
 ```toml
 [transfer]
-enabled = false              # true: take a proxy's player-* requests; refused at start since Velocity forwarding was removed
+enabled = false              # true: take a proxy's player-* requests; requires Velocity forwarding, a valid secret, trusted_proxies and online_mode = false
 expect_seconds = 10          # how long a player the proxy announced is waited for, when it names no time
 max_expect_seconds = 60      # the longest the proxy may ask for
 max_expected = 64            # players waited for at once
@@ -110,9 +110,11 @@ with vanilla's `accepts-transfers`, which is about the transfer packet a server 
 every `player-*` request and `transfer-status` are answered `{"error": "transfers are off on this server"}`, the
 engine keeps no table and does nothing for transfers on a tick.
 
-With it on, the engine refuses to start. The proxy must be the only way in: a player who joined a source server
-directly would find there the older copy of itself that a hand-over left behind, and items would double. Velocity
-forwarding made sure of that, and Sunrise no longer has it.
+With it on, the engine refuses to start unless `proxy.velocity_forwarding = true`, `forwarding_secret_file` is a
+valid non-empty secret, `proxy.trusted_proxies` lists at least one CIDR, `online_mode = false`, and the fail-closed
+Velocity login path is active (a login is accepted only after its HMAC-verified UUID). The proxy must be the only
+way in: a player who joined a source server directly would find there the older copy of itself that a hand-over left
+behind, and items would double. A leftover `forwarding.secret` with Velocity forwarding off also stops the start.
 
 **A proxy in front of the server** is configured under `[proxy]` in `server.toml`, with every feature off by
 default: `proxy_protocol` (`off`, `v1`, `v2` or `v1_v2`), `trusted_proxies` (the CIDRs the proxy connects from),

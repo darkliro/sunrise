@@ -45,6 +45,11 @@ impl crate::game::ServerGame<'_> {
             Some(Arg::Int(port)) => *port,
             _ => 25565,
         };
+        if let Err(why) = crate::game::dedicated::transfer::validate_destination(&hostname, port) {
+            return Err(sunrise_command::CommandError::new(Text::literal(format!(
+                "Invalid transfer destination: {why}"
+            ))));
+        }
         let targets = if ctx.get("players").is_some() {
             self.entities(lp, ctx, "players", true)?
         } else if self.server.players.actor_conn().is_none() {

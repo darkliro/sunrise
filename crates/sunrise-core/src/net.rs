@@ -272,6 +272,106 @@ pub fn read_forwarding_secret(path: &Path) -> Result<ForwardingSecret, String> {
     Ok(ForwardingSecret { bytes })
 }
 
+/// Why a server's `[transfer]` section cannot safely accept proxy hand-overs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferGateError {
+    VelocityForwardingOff,
+    ForwardingSecretInvalid,
+    TrustedProxiesEmpty,
+    OnlineModeOn,
+}
+
+impl fmt::Display for TransferGateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::VelocityForwardingOff => "proxy.velocity_forwarding must be true",
+            Self::ForwardingSecretInvalid => {
+                "proxy.forwarding_secret_file must hold a valid non-empty secret"
+            }
+            Self::TrustedProxiesEmpty => "proxy.trusted_proxies must list at least one CIDR",
+            Self::OnlineModeOn => "server.online_mode must be false",
+        })
+    }
+}
+
+/// `[transfer]` needs the proxy as the only way in: Velocity forwarding with a validated secret,
+/// a non-empty trusted proxy list, offline mode and the fail-closed forwarding login path.
+pub fn check_transfer_gate(
+    velocity_forwarding: bool,
+    secret_valid: bool,
+    trusted_proxies: usize,
+    online_mode: bool,
+) -> Result<(), TransferGateError> {
+    if !velocity_forwarding {
+        return Err(TransferGateError::VelocityForwardingOff);
+    }
+    if !secret_valid {
+        return Err(TransferGateError::ForwardingSecretInvalid);
+    }
+    if trusted_proxies == 0 {
+        return Err(TransferGateError::TrustedProxiesEmpty);
+    }
+    if online_mode {
+        return Err(TransferGateError::OnlineModeOn);
+    }
+    Ok(())
+}
+
+/// Validates a `/transfer` destination: a hostname, IPv4 literal or bracketed IPv6 literal,
+/// and a port from 1 to 65535. Control characters, whitespace and URL/authority punctuation
+/// are refused so the host and port stay unambiguous in packets and logs.
+pub fn validate_transfer_destination(host: &str, port: i32) -> Result<(), String> {
+    if !(1..=65535).contains(&port) {
+        return Err(format!("port {port} must be from 1 to 65535"));
+    }
+    if host.is_empty() {
+        return Err("host must not be empty".into());
+    }
+    if host.len() > 253 {
+        return Err("host is longer than 253 bytes".into());
+    }
+    if host.chars().any(char::is_control) {
+        return Err("host must not contain control characters".into());
+    }
+    if host.chars().any(char::is_whitespace) {
+        return Err("host must not contain whitespace".into());
+    }
+    if !host.is_ascii() {
+        return Err("host must be ASCII".into());
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        inner
+            .parse::<Ipv6Addr>()
+            .map_err(|_| "host is not a valid IPv6 address".to_string())?;
+        return Ok(());
+    }
+    if host.contains(':') {
+        return Err("host must not contain ':' (use a hostname, IPv4, or [IPv6])".into());
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty() {
+        return Err("host must not be empty".into());
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("host has an empty or overlong label".into());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("host label must not start or end with '-'".into());
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("host contains characters outside hostname syntax".into());
+        }
+    }
+    Ok(())
+}
+
 /// A server's proxy settings as passed from `sunrise-server` to the game's `--proxy` argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxySettings {
@@ -562,5 +662,19 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn transfer_gate_requires_every_condition_and_names_the_missing_one() {
+        assert_eq!(check_transfer_gate(true, true, 1, false), Ok(()));
+        for (velocity, secret, trusted, online, expected) in [
+            (false, true, 1, false, "velocity_forwarding"),
+            (true, false, 1, false, "forwarding_secret_file"),
+            (true, true, 0, false, "trusted_proxies"),
+            (true, true, 1, true, "online_mode"),
+        ] {
+            let error = check_transfer_gate(velocity, secret, trusted, online).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 }

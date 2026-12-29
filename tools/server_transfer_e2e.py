@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """A whole hand-over between two Sunrise dedicated servers, over their real control sockets (#7484).
 
-Two engines (`sunrise-client --dedicated`) run with `[transfer]` on (`--transfers`) and Velocity forwarding
-(`forwarding.secret`), as docs/server.md requires. This harness is the proxy: a small relay per engine answers
-the engine's `velocity:player_info` request with a signed payload (docs/velocity-forwarding.md), then copies
-bytes both ways, and the control requests are sent on each engine's control socket. The player is a
+Two engines (`sunrise-client --dedicated`) run with `[transfer]` on (`--transfers`) and the `[proxy]` Velocity
+forwarding settings from `server.toml` (`--proxy`, trusted proxies, `forwarding.secret` mode 0600), as
+docs/server.md and docs/velocity-forwarding.md require. This harness is the proxy: a small relay per engine answers
+the engine's `velocity:player_info` request with a signed payload, then copies bytes both ways, and the control
+requests are sent on each engine's control socket. The player is a
 sunrise-bots client; the hand-over's two connections are two bot processes with the same name, as a proxy
 holds two connections for one client.
 
@@ -88,6 +89,8 @@ def click_body(slot):
 
 TRANSFERS = ('expect_seconds=20,max_expect_seconds=60,max_expected=8,max_freeze_seconds=30,max_hold_seconds=60,'
              'stop_wait_seconds=10')
+PROXY = ('proxy_protocol=off,trusted_proxies=127.0.0.0/8,velocity_forwarding=true,'
+         'forwarding_secret_file=forwarding.secret')
 
 
 class Failed(Exception):
@@ -266,22 +269,56 @@ class Engine:
         self.folder = folder
         folder.mkdir(parents=True)
         self.port = lab.free_port()
+        max_players = int(extra.get('max-players', 20))
         props = dict(PROPERTIES, **extra, **{'server-port': str(self.port), 'motd': f'transfer e2e {label}'})
         (folder / 'server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
         (folder / 'eula.txt').write_text('eula=true\n')
-        (folder / 'forwarding.secret').write_bytes(SECRET + b'\n')
+        secret = folder / 'forwarding.secret'
+        secret.write_bytes(SECRET + b'\n')
+        if os.name != 'nt':
+            os.chmod(secret, 0o600)
+        # The same settings a supervisor reads from server.toml's [proxy] and [transfer] tables.
+        (folder / 'server.toml').write_text(f'''[server]
+port = {self.port}
+max_players = {max_players}
+motd = "transfer e2e {label}"
+online_mode = false
+whitelist = false
+view_distance = 3
+simulation_distance = 3
+
+[properties]
+level-type = "minecraft:flat"
+generate-structures = false
+gamemode = "survival"
+spawn-protection = 0
+
+[proxy]
+proxy_protocol = "off"
+trusted_proxies = ["127.0.0.0/8"]
+velocity_forwarding = true
+forwarding_secret_file = "forwarding.secret"
+
+[transfer]
+enabled = true
+expect_seconds = 20
+max_expect_seconds = 60
+max_expected = 8
+max_freeze_seconds = 30
+max_hold_seconds = 60
+stop_wait_seconds = 10
+''')
         # sunrise-server makes the folder of the game's control endpoint; the game does not.
         self.endpoint = folder / '.sunrise' / 'engine.json'
         self.endpoint.parent.mkdir()
         command = [bins / f'sunrise-client{EXE}', '--resources', resources, '--control-socket', self.endpoint,
-                   '--transfers', TRANSFERS, '--dedicated', '--nogui']
+                   '--transfers', TRANSFERS, '--proxy', PROXY, '--dedicated', '--nogui']
         self.server = Server(command, folder, out / f'server-{label}.log')
         self.control = None
 
     def ready(self):
         self.server.wait_for(DONE, 300)
         self.server.wait_for(r'Transfers on \(server\.toml \[transfer\]\)', 5)
-        self.server.wait_for(r'Velocity player information forwarding is on', 5)
         info = json.loads(self.endpoint.read_text())
         sock = socket.create_connection(('127.0.0.1', info['port']), timeout=30)
         reader = sock.makefile('r', encoding='utf-8')
@@ -452,7 +489,7 @@ def run(bins, resources, scratch, out):
         bots.append(direct)
         direct.process.wait(60)
         steps.check('a login that skips the proxy is refused',
-                    any('behind a proxy' in l or 'Refused' in l for l in a.server.since(0)))
+                    any('Velocity forwarding refused' in l for l in a.server.since(0)))
         mark_a = a.server.count()
         # Three seconds after it joins, the client picks up its first hotbar slot (inventory menu
         # slot 36, where the diamonds go) and puts it in the 2x2 crafting grid (slot 1): two

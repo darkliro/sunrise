@@ -54,7 +54,7 @@ pub mod report;
 #[cfg(feature = "state-digest")]
 mod scene_ticks;
 mod status;
-mod transfer;
+pub(crate) mod transfer;
 
 pub struct Services {
     pub find_name: fn(&str) -> Option<NameAndId>,
@@ -200,16 +200,37 @@ pub(in crate::game) fn launch_world() -> Option<PathBuf> {
 static SETUP: OnceLock<Mutex<Option<Setup>>> = OnceLock::new();
 
 /// What the start answers when the server folder still has a `forwarding.secret`.
-pub const FORWARDING_REMOVED: &str = "Velocity forwarding was removed from Sunrise; delete forwarding.secret from the \
-     server folder (with online-mode=false, anyone who can reach the port then joins under any name)";
+pub const FORWARDING_REMOVED: &str = "forwarding.secret is present but proxy.velocity_forwarding is off: delete it from the \
+     server folder (with online-mode=false, anyone who can reach the port then joins under any name), or enable \
+     proxy.velocity_forwarding with trusted_proxies and online-mode=false";
 
-/// A `forwarding.secret` in `dir` stops the start: Velocity forwarding is gone, and an owner who relied on it
+/// A `forwarding.secret` in `dir` stops the start while Velocity forwarding is off: an owner who relied on it
 /// to keep an offline server closed must not find it silently open.
 pub fn refuse_forwarding_secret(dir: &std::path::Path) -> std::result::Result<(), String> {
     if dir.join("forwarding.secret").exists() {
         return Err(FORWARDING_REMOVED.to_owned());
     }
     Ok(())
+}
+
+/// Defense in depth for `[transfer]`: it is allowed only behind a fail-closed Velocity proxy path.
+pub(crate) fn check_transfer_gate(
+    enabled: bool,
+    velocity_forwarding: bool,
+    secret_valid: bool,
+    trusted_proxies: usize,
+    online_mode: bool,
+) -> std::result::Result<(), String> {
+    if !enabled {
+        return Ok(());
+    }
+    sunrise_core::net::check_transfer_gate(
+        velocity_forwarding,
+        secret_valid,
+        trusted_proxies,
+        online_mode,
+    )
+    .map_err(|e| format!("server.toml's [transfer] is on, but {e}"))
 }
 
 /// `DedicatedServer.initServer`: elapsed level-load nanoseconds as ROOT `%.3f` seconds.
@@ -1214,18 +1235,19 @@ impl crate::game::ServerGame<'_> {
         };
         // `[transfer]` on: a player's only way in must be the proxy, or one who joins this server
         // directly finds the older copy of itself that a hand-over left here, and items double.
-        // Velocity forwarding made it so; without it nothing does.
         let transfers = self
             .common
             .options
             .transfers
             .clone()
             .map(sunrise_sim::lan::arrivals::Transfers::new);
-        if transfers.is_some() {
-            return Err("server.toml's [transfer] is on, but players can join this server without the proxy \
-                 (Sunrise has no Velocity forwarding any more): turn [transfer] off"
-                .into());
-        }
+        check_transfer_gate(
+            transfers.is_some(),
+            proxy.velocity_forwarding,
+            forwarding_secret.is_some(),
+            proxy.trusted_proxies.len(),
+            props.online_mode,
+        )?;
         let sunrise_clients_only = props
             .raw
             .get(sunrise_sim::lan::SUNRISE_CLIENTS_ONLY)
@@ -2759,8 +2781,8 @@ mod tests {
     use sunrise_gameplay_common::game::server_side::dedicated::tests::assert_log_lines;
 
     use super::{
-        FORWARDING_REMOVED, capture_log, log, log_from, overload_warning, panic_message,
-        refuse_forwarding_secret,
+        FORWARDING_REMOVED, capture_log, check_transfer_gate, log, log_from, overload_warning,
+        panic_message, refuse_forwarding_secret,
     };
     use std::{
         fs,
@@ -2825,6 +2847,57 @@ mod tests {
             a[1].contains("Alex") && a[1].contains(", ") && a[1].contains("Steve"),
             "{a:?}"
         );
+    }
+
+    /// `[transfer]` needs every condition of the fail-closed Velocity forwarding path.
+    #[test]
+    fn transfer_gate_rejects_every_missing_condition() {
+        assert_eq!(check_transfer_gate(false, false, false, 0, true), Ok(()));
+        assert_eq!(check_transfer_gate(true, true, true, 1, false), Ok(()));
+        for (enabled, velocity, secret, trusted, online, expected) in [
+            (true, false, true, 1, false, "velocity_forwarding"),
+            (true, true, false, 1, false, "forwarding_secret_file"),
+            (true, true, true, 0, false, "trusted_proxies"),
+            (true, true, true, 1, true, "online_mode"),
+        ] {
+            let error =
+                check_transfer_gate(enabled, velocity, secret, trusted, online).unwrap_err();
+            assert!(error.contains(expected), "missing {expected}: {error}");
+        }
+    }
+
+    /// Transfer destinations keep unambiguous host/port syntax and never carry control characters.
+    #[test]
+    fn transfer_destinations_reject_bad_hosts_ports_and_control_characters() {
+        for host in ["example.net", "localhost", "127.0.0.1", "[::1]"] {
+            assert_eq!(
+                super::transfer::validate_destination(host, 25565),
+                Ok(()),
+                "{host}"
+            );
+        }
+        for (host, port) in [
+            ("", 25565),
+            ("example.net", 0),
+            ("example.net", -1),
+            ("example.net", 65536),
+            ("bad host", 25565),
+            ("example.net\n", 25565),
+            ("example.net\r", 25565),
+            ("example.net\0", 25565),
+            ("example.net\t", 25565),
+            ("example.net:25565", 25565),
+            ("example.net/path", 25565),
+            ("-bad.example", 25565),
+            ("[::1", 25565),
+            ("[not-ipv6]", 25565),
+            ("exa_mple.net", 25565),
+        ] {
+            assert!(
+                super::transfer::validate_destination(host, port).is_err(),
+                "{host:?}:{port}"
+            );
+        }
     }
 
     /// A server folder that still has the forwarding secret is told what to do.

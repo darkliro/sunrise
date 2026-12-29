@@ -707,6 +707,9 @@ impl Hub {
     /// client closes the connection and logs in there. Nothing disconnects the
     /// player here: as in vanilla, the close comes from the client.
     pub fn transfer(&self, conn: u32, host: &str, port: i32) {
+        if sunrise_core::net::validate_transfer_destination(host, port).is_err() {
+            return;
+        }
         self.send_to(
             conn,
             &C::Transfer(sunrise_protocol::packets::configuration::Transfer {

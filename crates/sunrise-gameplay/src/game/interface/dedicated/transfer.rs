@@ -15,6 +15,11 @@ use sunrise_gameplay_common::game::Dim;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::lan::arrivals;
 
+/// Validates a `/transfer` destination before it is sent to a client.
+pub(crate) fn validate_destination(host: &str, port: i32) -> Result<(), String> {
+    sunrise_core::net::validate_transfer_destination(host, port)
+}
+
 impl crate::game::ServerGame<'_> {
     /// A proxy's `player-*` request; the reply is one JSON line, `{"ok": true, ...}` or
     /// `{"error": "..."}`. Each request writes one line to the log with what became of it

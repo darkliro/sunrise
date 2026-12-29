@@ -9,7 +9,9 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
 };
-use sunrise_core::net::{IpNet, ProxyProtocol, ProxySettings, read_forwarding_secret};
+use sunrise_core::net::{
+    IpNet, ProxyProtocol, ProxySettings, check_transfer_gate, read_forwarding_secret,
+};
 use sunrise_platform::java_properties::{Properties, date_string, now_millis};
 #[cfg(test)]
 use sunrise_platform::server_files::biome_regions::MissingRegions;
@@ -87,7 +89,7 @@ forwarding_secret_file = "forwarding.secret" # Velocity forwarding secret: a 060
 
 # A proxy handing players over between servers (docs/server.md). Not vanilla's accepts-transfers (the transfer packet).
 [transfer]
-enabled = false              # true: take a proxy's player-* requests; refused at start since Velocity forwarding was removed
+enabled = false              # true: take a proxy's player-* requests; needs Velocity forwarding
 expect_seconds = 10          # how long a player the proxy announced is waited for, when it names no time
 max_expect_seconds = 60      # the longest the proxy may ask for
 max_expected = 64            # players waited for at once
@@ -801,6 +803,20 @@ impl Config {
             };
             read_forwarding_secret(&path)
                 .map_err(|e| format!("proxy.forwarding_secret_file: {e}"))?;
+            if self.transfer.enabled {
+                check_transfer_gate(
+                    true,
+                    true,
+                    self.proxy.trusted_proxies.len(),
+                    self.server.online_mode,
+                )
+                .map_err(|e| format!("transfer.enabled requires {e}"))?;
+            }
+        } else if dir.join("forwarding.secret").exists() {
+            return Err(
+                "forwarding.secret is leftover while proxy.velocity_forwarding is off: delete it or enable Velocity forwarding"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -852,6 +868,15 @@ impl Config {
                  authenticates players, so the backend must not check them again"
                     .into(),
             );
+        }
+        if self.transfer.enabled {
+            check_transfer_gate(
+                self.proxy.velocity_forwarding,
+                true,
+                self.proxy.trusted_proxies.len(),
+                self.server.online_mode,
+            )
+            .map_err(|e| format!("transfer.enabled requires {e}"))?;
         }
         self.transfer.check()?;
         self.discord.check()?;
@@ -1366,33 +1391,97 @@ mod tests {
         assert!(retired_in(TEMPLATE).is_empty());
     }
 
-    /// `[transfer]` is off by default, passes nothing to the game then, and is checked when it is read.
-    #[test]
-    fn transfers_are_off_by_default_and_checked() {
-        assert_eq!(Config::default().transfer.engine_arg(), None);
+    fn transfer_on_template() -> String {
         let on = TEMPLATE.replace(
             "enabled = false              # true: take",
             "enabled = true               # true: take",
         );
-        let config = Config::parse(&on).unwrap();
+        on.replace("online_mode = true ", "online_mode = false ")
+            .replace("velocity_forwarding = false", "velocity_forwarding = true")
+            .replace("trusted_proxies = []", "trusted_proxies = [\"10.0.0.0/8\"]")
+    }
+
+    /// `[transfer]` is off by default, requires the Velocity proxy path, and is checked when it is read.
+    #[test]
+    fn transfers_are_off_by_default_and_checked() {
+        assert_eq!(Config::default().transfer.engine_arg(), None);
+        let raw_on = TEMPLATE.replace(
+            "enabled = false              # true: take",
+            "enabled = true               # true: take",
+        );
+        let missing_proxy = Config::parse(&raw_on).unwrap_err();
+        assert!(
+            missing_proxy.contains("velocity_forwarding"),
+            "{missing_proxy}"
+        );
+        let on = transfer_on_template();
+        let config = Config::from_toml(&on).unwrap();
         assert_eq!(
             config.transfer.engine_arg().as_deref(),
             Some(
                 "expect_seconds=10,max_expect_seconds=60,max_expected=64,max_freeze_seconds=30,max_hold_seconds=60,stop_wait_seconds=10"
             )
         );
-        assert_eq!(Config::parse(&render(&config)).unwrap(), config);
+        assert_eq!(Config::from_toml(&render(&config)).unwrap(), config);
         for (from, to) in [
             ("expect_seconds = 10 ", "expect_seconds = 0  "),
             ("max_expect_seconds = 60", "max_expect_seconds = 5 "),
+            ("max_expected = 64", "max_expected = 0"),
             ("max_freeze_seconds = 30", "max_freeze_seconds = 0 "),
+            ("max_hold_seconds = 60", "max_hold_seconds = 0"),
             ("stop_wait_seconds = 10", "stop_wait_seconds = 61"),
             ("max_freeze_seconds = 30", "max_freeze_seconds = 81"),
         ] {
             let bad = on.replace(from, to);
             assert_ne!(bad, on, "{from} is in the template");
-            assert!(Config::parse(&bad).is_err(), "{to} was taken");
+            assert!(Config::from_toml(&bad).is_err(), "{to} was taken");
         }
+    }
+
+    /// Every missing condition of the `[transfer]` gate refuses the start, including leftover secrets.
+    #[cfg(unix)]
+    #[test]
+    fn transfer_gate_rejects_each_missing_condition() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-transfer-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = transfer_on_template();
+        // Transfer enabled without Velocity forwarding.
+        let no_forwarding =
+            ready.replace("velocity_forwarding = true", "velocity_forwarding = false");
+        assert_ne!(no_forwarding, ready);
+        let err = Config::from_toml(&no_forwarding).unwrap_err();
+        assert!(err.contains("velocity_forwarding"), "{err}");
+        // Missing forwarding secret file.
+        let config = Config::from_toml(&ready).unwrap();
+        let err = config.check_with_dir(&dir).unwrap_err();
+        assert!(err.contains("forwarding_secret_file"), "{err}");
+        // Valid secret file passes.
+        let secret = dir.join("forwarding.secret");
+        std::fs::write(&secret, b"secret-value\n").unwrap();
+        chmod(&secret, 0o600);
+        assert_eq!(config.check_with_dir(&dir), Ok(()));
+        // Missing trusted_proxies.
+        let no_trusted =
+            ready.replace("trusted_proxies = [\"10.0.0.0/8\"]", "trusted_proxies = []");
+        assert_ne!(no_trusted, ready);
+        let err = Config::from_toml(&no_trusted).unwrap_err();
+        assert!(err.contains("trusted_proxies"), "{err}");
+        // online_mode = true.
+        let online = ready.replace("online_mode = false ", "online_mode = true ");
+        assert_ne!(online, ready);
+        let err = Config::from_toml(&online).unwrap_err();
+        assert!(err.contains("online_mode"), "{err}");
+        // Leftover forwarding.secret while Velocity forwarding is off.
+        let err = Config::default().check_with_dir(&dir).unwrap_err();
+        assert!(err.contains("forwarding.secret"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
