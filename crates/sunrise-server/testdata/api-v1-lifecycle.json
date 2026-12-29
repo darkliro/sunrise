@@ -17,6 +17,7 @@
       "sample": {"t": 200, "tps": 20, "players": 2},
       "update": null,
       "proxy_protocol": "off",
+      "velocity_forwarding": false,
       "trusted_proxies_count": 0
     }
   },

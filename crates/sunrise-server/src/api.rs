@@ -54,7 +54,7 @@ pub const ROUTES: [Route; 32] = [
         method: "GET",
         path: "/api/v1/status",
         takes: "",
-        answers: "`phase`, `version`, `pid`, `uptime_seconds`, `engine_pid`, `engine_uptime_seconds`, `crashes`, `last_crash`, `sample` (TPS, MSPT, players, RAM, CPU), `update`, `proxy_protocol`, `trusted_proxies_count`",
+        answers: "`phase`, `version`, `pid`, `uptime_seconds`, `engine_pid`, `engine_uptime_seconds`, `crashes`, `last_crash`, `sample` (TPS, MSPT, players, RAM, CPU), `update`, `proxy_protocol`, `velocity_forwarding`, `trusted_proxies_count`",
         what: "How the server does",
     },
     Route {
@@ -566,10 +566,11 @@ fn save_on(dir: &std::path::Path, game: Option<&mut engine::Control>) {
 
 fn status(shared: &Shared) -> Value {
     let state = shared.state.lock().unwrap();
-    let (proxy_protocol, trusted_proxies_count) =
-        Config::load(&shared.dir).map_or(("off", 0), |config| {
+    let (proxy_protocol, velocity_forwarding, trusted_proxies_count) = Config::load(&shared.dir)
+        .map_or(("off", false, 0), |config| {
             (
                 config.proxy.proxy_protocol.as_str(),
+                config.proxy.velocity_forwarding,
                 config
                     .proxy
                     .trusted_proxies
@@ -590,6 +591,7 @@ fn status(shared: &Shared) -> Value {
         "sample": state.sample,
         "update": updates(shared),
         "proxy_protocol": proxy_protocol,
+        "velocity_forwarding": velocity_forwarding,
         "trusted_proxies_count": trusted_proxies_count,
     })
 }
@@ -1974,6 +1976,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let secret = "super-secret-proxy-value";
         let toml = crate::config::TEMPLATE
             .replace("token = \"\"", "token = \"test-token-for-proxy-status\"")
             .replace("online_mode = true", "online_mode = false")
@@ -1981,8 +1984,20 @@ mod tests {
             .replace(
                 "trusted_proxies = []",
                 "trusted_proxies = [\"127.0.0.1/32\", \"10.0.0.0/8\"]",
+            )
+            .replace("velocity_forwarding = false", "velocity_forwarding = true")
+            .replace(
+                "forwarding_secret_file = \"forwarding.secret\"",
+                "forwarding_secret_file = \"proxy-secret-file\"",
             );
         std::fs::write(dir.join(crate::config::FILE), toml).unwrap();
+        let secret_path = dir.join("proxy-secret-file");
+        std::fs::write(&secret_path, format!("{secret}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let shared = Shared::with_install(&dir, None);
         shared.set_phase(Phase::Stopped);
         let response = route(
@@ -1998,8 +2013,16 @@ mod tests {
         assert_eq!(response.status, 200, "{}", response.body);
         let body: Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(body["proxy_protocol"], "v1_v2");
+        assert_eq!(body["velocity_forwarding"], true);
         assert_eq!(body["trusted_proxies_count"], 2);
-        for forbidden in ["test-token-for-proxy-status", "127.0.0.1/32", "10.0.0.0/8"] {
+        for forbidden in [
+            secret,
+            "proxy-secret-file",
+            "forwarding_secret_file",
+            "test-token-for-proxy-status",
+            "127.0.0.1/32",
+            "10.0.0.0/8",
+        ] {
             assert!(!response.body.contains(forbidden), "{forbidden}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2090,6 +2113,7 @@ mod tests {
         let status = call("GET", "/api/v1/status", Some(token));
         assert_eq!(status["status"], 200);
         assert_eq!(status["body"]["proxy_protocol"], "off");
+        assert_eq!(status["body"]["velocity_forwarding"], false);
         assert_eq!(status["body"]["trusted_proxies_count"], 0);
 
         let players = call("GET", "/api/v1/players", Some(token));

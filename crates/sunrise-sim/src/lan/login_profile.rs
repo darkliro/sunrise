@@ -14,10 +14,10 @@ pub struct LoginProfileRequest {
 
 /// `ByteBufCodecs.GAME_PROFILE_PROPERTIES`: at most 16 properties, a name of at most 64 UTF-16
 /// units, a value of at most 32767 and a present signature of at most 1024 (`Utf8String`).
-const MAX_PROPERTIES: usize = 16;
-const MAX_NAME_UNITS: usize = 64;
-const MAX_VALUE_UNITS: usize = 32767;
-const MAX_SIGNATURE_UNITS: usize = 1024;
+pub(crate) const MAX_PROPERTIES: usize = 16;
+pub(crate) const MAX_NAME_UNITS: usize = 64;
+pub(crate) const MAX_VALUE_UNITS: usize = 32767;
+pub(crate) const MAX_SIGNATURE_UNITS: usize = 1024;
 
 /// Whether the login packet can carry `properties`.
 pub fn properties_fit(properties: &[AccountProperty]) -> bool {

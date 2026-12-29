@@ -21,7 +21,7 @@ pub use sunrise_perf_format as perf_format;
 pub use sunrise_core::version;
 
 /// Shared network address helpers: CIDR parsing and matching, IPv4-mapped IPv6 unmapping,
-/// per-address limit keys.
+/// per-address limit keys, and forwarding secret files.
 pub use sunrise_core::net;
 
 /// The player's "no AI" switch, which the launcher, the game and their agent tools share.

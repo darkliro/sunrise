@@ -31,6 +31,7 @@ pub mod data;
 pub mod discovery;
 mod effect_meta;
 pub mod entity;
+pub mod forwarding;
 pub mod guest;
 pub mod guest_list;
 pub mod handoff;
@@ -269,6 +270,7 @@ pub type LoginGate =
 pub enum PeerProvenance {
     Direct,
     ProxyProtocol,
+    VelocityForwarding,
 }
 
 /// The accepted socket's raw peer and the client address policies see.
@@ -484,8 +486,12 @@ pub struct NetConfig {
     pub arrivals: Option<Arc<std::sync::Mutex<arrivals::Expectations>>>,
     /// `[proxy]` PROXY protocol mode (`off`, `v1`, `v2` or `v1_v2`).
     pub proxy_protocol: sunrise_core::net::ProxyProtocol,
-    /// `[proxy]` trusted proxy CIDRs allowed to send PROXY lines.
+    /// `[proxy]` trusted proxy CIDRs allowed to send PROXY lines or Velocity forwarding.
     pub trusted_proxies: Vec<sunrise_core::net::IpNet>,
+    /// `[proxy]` Velocity forwarding on.
+    pub velocity_forwarding: bool,
+    /// The loaded Velocity forwarding secret, never logged or formatted.
+    pub forwarding_secret: Option<Arc<sunrise_core::net::ForwardingSecret>>,
     pub log: Option<NetLog>,
     /// server.properties `resource-pack`: offered to every player during
     /// configuration (a dedicated server's; MinecraftServer.getServerResourcePack).
@@ -564,6 +570,8 @@ impl NetConfig {
             arrivals: None,
             proxy_protocol: sunrise_core::net::ProxyProtocol::Off,
             trusted_proxies: Vec::new(),
+            velocity_forwarding: false,
+            forwarding_secret: None,
             log: None,
             resource_pack: None,
             code_of_conducts: Vec::new(),

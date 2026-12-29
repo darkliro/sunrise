@@ -27,6 +27,7 @@
       },
       "update": null,
       "proxy_protocol": "off",
+      "velocity_forwarding": false,
       "trusted_proxies_count": 0
     }
   },

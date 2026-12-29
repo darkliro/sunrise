@@ -60,7 +60,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// and one of the places the server keeps for connections, which a crowd of silent or slow
 /// sockets would otherwise take for 30 s each. Configuration and play keep [`READ_TIMEOUT`] (a
 /// resource pack downloads in configuration).
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Vanilla's server-side disconnect during login is a JSON component.
 fn login_disconnect(c: &mut Connection, reason: &sunrise_core::nbt::Tag) {
     let json = component_json(reason);
@@ -1789,7 +1789,7 @@ fn serve_login(
     // The accepted intention, after any `player_handshake` rewrite, is the player's virtual host.
     intention: handshake::Intention,
     handed_off: bool,
-    peer: EffectivePeer,
+    mut peer: EffectivePeer,
     shared: &Arc<Shared>,
     counted: Option<super::Counted>,
 ) -> Result<(), String> {
@@ -1820,6 +1820,74 @@ fn serve_login(
         return Ok(());
     }
     let mut name = hello.name.clone();
+    let mut forwarded = None;
+    let mut forwarded_verified = false;
+    if shared.config.velocity_forwarding && !c.is_memory() {
+        let address = std::net::SocketAddr::new(
+            sunrise_core::net::unmap_ip(peer.client.ip()),
+            peer.client.port(),
+        );
+        let user = shared
+            .config
+            .log
+            .as_ref()
+            .map(|log| user_name(&name, address, log))
+            .unwrap_or_default();
+        let refuse_forwarding = |c: &mut Connection, reason: &sunrise_core::nbt::Tag| {
+            let text = refuse(c, shared, "Server thread", &user, reason);
+            lost(shared, &user, &text);
+        };
+        if !shared.trusted_proxy(peer.raw_peer.ip()) {
+            refuse_forwarding(
+                &mut c,
+                &translatable("multiplayer.disconnect.unverified_username", &[]),
+            );
+            return Ok(());
+        }
+        let Some(secret) = shared.config.forwarding_secret.as_deref() else {
+            refuse_forwarding(
+                &mut c,
+                &translatable("multiplayer.disconnect.unverified_username", &[]),
+            );
+            return Ok(());
+        };
+        match super::forwarding::handshake(&mut c, secret) {
+            Ok(profile) => {
+                if peer.provenance == super::PeerProvenance::ProxyProtocol
+                    && peer.client.ip() != profile.address
+                {
+                    refuse_forwarding(
+                        &mut c,
+                        &translatable("multiplayer.disconnect.unverified_username", &[]),
+                    );
+                    return Ok(());
+                }
+                let port = peer.client.port();
+                peer = EffectivePeer::new(
+                    peer.raw_peer,
+                    std::net::SocketAddr::new(profile.address, port),
+                    super::PeerProvenance::VelocityForwarding,
+                );
+                name = profile.name;
+                forwarded = Some((profile.uuid, profile.properties));
+                forwarded_verified = true;
+            }
+            Err(error) => {
+                if let Some(log) = &shared.config.log {
+                    (log.write)(
+                        "Server thread",
+                        "WARN",
+                        &format!("Velocity forwarding refused: {error}"),
+                    );
+                }
+                refuse_forwarding(
+                    &mut c,
+                    &translatable("multiplayer.disconnect.unverified_username", &[]),
+                );
+                return Ok(());
+            }
+        }
+    }
     let address = std::net::SocketAddr::new(
         sunrise_core::net::unmap_ip(peer.client.ip()),
         peer.client.port(),
@@ -1844,31 +1912,36 @@ fn serve_login(
         .as_ref()
         .filter(|(owner_name, _)| c.is_memory() && hello.name.eq_ignore_ascii_case(owner_name))
         .map(|(owner_name, uuid)| (owner_name.clone(), *uuid));
-    let (uuid, properties) = match online {
-        Some(online) => match authenticate(&mut c, shared, online, &hello.name, address, &user) {
-            Ok(Ok(profile)) => profile,
-            Ok(Err(refused)) => {
-                lost(shared, &user, &refused);
-                return Ok(());
-            }
-            Err(err) => {
-                lost(shared, &user, "Disconnected");
-                return Err(err);
-            }
-        },
-        None => match singleplayer {
-            Some((owner_name, owner_uuid)) => {
-                name = owner_name;
-                let properties = shared
-                    .config
-                    .owner_profile
-                    .as_ref()
-                    .map(|profile| profile.properties().to_vec())
-                    .unwrap_or_default();
-                (owner_uuid, properties)
-            }
-            None => (offline_uuid(&hello.name), Vec::new()),
-        },
+    let (uuid, properties) = if let Some(profile) = forwarded {
+        profile
+    } else {
+        match online {
+            Some(online) => match authenticate(&mut c, shared, online, &hello.name, address, &user)
+            {
+                Ok(Ok(profile)) => profile,
+                Ok(Err(refused)) => {
+                    lost(shared, &user, &refused);
+                    return Ok(());
+                }
+                Err(err) => {
+                    lost(shared, &user, "Disconnected");
+                    return Err(err);
+                }
+            },
+            None => match singleplayer {
+                Some((owner_name, owner_uuid)) => {
+                    name = owner_name;
+                    let properties = shared
+                        .config
+                        .owner_profile
+                        .as_ref()
+                        .map(|profile| profile.properties().to_vec())
+                        .unwrap_or_default();
+                    (owner_uuid, properties)
+                }
+                None => (offline_uuid(&hello.name), Vec::new()),
+            },
+        }
     };
     let Some(conn) = shared.next_id() else {
         return Ok(());
@@ -1900,8 +1973,12 @@ fn serve_login(
             return Ok(());
         }
     }
-    // Take the proxy expectation before configuration can outlast it.
-    let expected = attempt.take_expectation(uuid);
+    // Take the proxy expectation before configuration can outlast it, only for an HMAC-verified UUID.
+    let expected = if shared.config.velocity_forwarding && !forwarded_verified {
+        false
+    } else {
+        attempt.take_expectation(uuid)
+    };
     let result = login_and_configure(&mut c, shared, uuid, &name, &user, properties);
     match result {
         Ok(Some(parts)) => {
@@ -3643,6 +3720,15 @@ mod tests {
             Some("127.0.0.1".parse::<std::net::IpAddr>().unwrap())
         );
         assert_eq!(session_ip(false, peer.client), None);
+        let v6 = EffectivePeer::new(
+            "127.0.0.1:51000".parse().unwrap(),
+            "[2001:0db8:0:0:0:0:0:1]:40000".parse().unwrap(),
+            crate::lan::PeerProvenance::VelocityForwarding,
+        );
+        assert_eq!(
+            session_ip(true, v6.client),
+            Some("2001:db8::1".parse::<std::net::IpAddr>().unwrap())
+        );
     }
 
     /// Bodies shared between players reach each of them as the same bytes, in the order

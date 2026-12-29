@@ -1,9 +1,12 @@
 //! Network address helpers shared by the server, relay and simulation: CIDR parsing and
-//! matching, IPv4-mapped IPv6 unmapping and per-address limit keys.
+//! matching, IPv4-mapped IPv6 unmapping, per-address limit keys, and forwarding secret files.
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
+    fs::File,
+    io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
 };
 
 /// A PROXY protocol mode accepted in `server.toml` and on the command line.
@@ -185,11 +188,97 @@ pub fn address_limit_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The largest forwarding secret file accepted, in bytes.
+pub const MAX_FORWARDING_SECRET_BYTES: u64 = 4096;
+
+/// A forwarding secret's bytes, never printed in Debug or errors.
+#[derive(Clone)]
+pub struct ForwardingSecret {
+    bytes: Vec<u8>,
+}
+
+impl ForwardingSecret {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for ForwardingSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ForwardingSecret(<redacted>)")
+    }
+}
+
+impl PartialEq for ForwardingSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for ForwardingSecret {}
+
+/// Reads a Velocity forwarding secret after validating it is a canonical regular file of at
+/// most 4096 bytes, owned with mode 0600 on Unix, not a symlink or hardlink, and nonempty
+/// after trailing CR/LF bytes are trimmed. Errors name only the path, never the contents.
+pub fn read_forwarding_secret(path: &Path) -> Result<ForwardingSecret, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{}: must not be a symlink", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("{}: must be a regular file", path.display()));
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = std::fs::metadata(&canonical).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: must be a regular file", path.display()));
+    }
+    if meta.len() > MAX_FORWARDING_SECRET_BYTES {
+        return Err(format!(
+            "{}: forwarding secret is larger than {MAX_FORWARDING_SECRET_BYTES} bytes",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(format!("{}: must not be a hard link", path.display()));
+        }
+        if meta.mode() & 0o777 != 0o600 {
+            return Err(format!(
+                "{}: must have mode 0600 (readable and writable by its owner only)",
+                path.display()
+            ));
+        }
+    }
+    let file = File::open(&canonical).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FORWARDING_SECRET_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_FORWARDING_SECRET_BYTES {
+        return Err(format!(
+            "{}: forwarding secret is larger than {MAX_FORWARDING_SECRET_BYTES} bytes",
+            path.display()
+        ));
+    }
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return Err(format!("{}: forwarding secret is empty", path.display()));
+    }
+    Ok(ForwardingSecret { bytes })
+}
+
 /// A server's proxy settings as passed from `sunrise-server` to the game's `--proxy` argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxySettings {
     pub proxy_protocol: ProxyProtocol,
     pub trusted_proxies: Vec<IpNet>,
+    pub velocity_forwarding: bool,
+    pub forwarding_secret_file: PathBuf,
 }
 
 impl Default for ProxySettings {
@@ -197,6 +286,8 @@ impl Default for ProxySettings {
         Self {
             proxy_protocol: ProxyProtocol::Off,
             trusted_proxies: Vec::new(),
+            velocity_forwarding: false,
+            forwarding_secret_file: PathBuf::from("forwarding.secret"),
         }
     }
 }
@@ -210,9 +301,11 @@ impl ProxySettings {
             .collect::<Vec<_>>()
             .join("|");
         format!(
-            "proxy_protocol={},trusted_proxies={}",
+            "proxy_protocol={},trusted_proxies={},velocity_forwarding={},forwarding_secret_file={}",
             self.proxy_protocol.as_str(),
-            trusted
+            trusted,
+            self.velocity_forwarding,
+            escape_arg_component(&self.forwarding_secret_file.to_string_lossy())
         )
     }
 
@@ -242,6 +335,20 @@ impl ProxySettings {
                             })
                             .collect::<Result<Vec<_>, _>>()?
                     };
+                }
+                "velocity_forwarding" => {
+                    settings.velocity_forwarding = match value.trim() {
+                        "true" => true,
+                        "false" => false,
+                        other => {
+                            return Err(format!(
+                                "velocity_forwarding is {other:?}: use true or false"
+                            ));
+                        }
+                    };
+                }
+                "forwarding_secret_file" => {
+                    settings.forwarding_secret_file = PathBuf::from(unescape_arg_component(value)?);
                 }
                 other => return Err(format!("unknown proxy setting {other:?}")),
             }
@@ -368,11 +475,92 @@ mod tests {
                 IpNet::parse("10.0.0.0/8").unwrap(),
                 IpNet::parse("fd00::/8").unwrap(),
             ],
+            velocity_forwarding: true,
+            forwarding_secret_file: PathBuf::from("dir with,comma/forwarding=secret.txt"),
         };
         let encoded = settings.encode_arg();
         assert_eq!(ProxySettings::parse_arg(&encoded).unwrap(), settings);
         assert!(ProxySettings::parse_arg("nope").is_err());
         assert!(ProxySettings::parse_arg("proxy_protocol=v3").is_err());
         assert!(ProxySettings::parse_arg("trusted_proxies=10.0.0.0/99").is_err());
+    }
+
+    #[test]
+    fn debug_never_prints_the_secret() {
+        let secret = ForwardingSecret {
+            bytes: b"super-secret-value".to_vec(),
+        };
+        assert_eq!(format!("{secret:?}"), "ForwardingSecret(<redacted>)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwarding_secret_requires_0600_regular_file_without_links_and_bounded_size() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-net-secret-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("forwarding.secret");
+        let chmod = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        assert!(read_forwarding_secret(&path).is_err());
+
+        std::fs::write(&path, b"secret-value\r\n").unwrap();
+        chmod(0o600);
+        let secret = read_forwarding_secret(&path).unwrap();
+        assert_eq!(secret.as_bytes(), b"secret-value");
+        assert!(!format!("{secret:?}").contains("secret-value"));
+
+        let hard = dir.join("hardlink.secret");
+        std::fs::hard_link(&path, &hard).unwrap();
+        let err = read_forwarding_secret(&path).unwrap_err();
+        assert!(err.contains("hard link"), "{err}");
+        std::fs::remove_file(&hard).unwrap();
+
+        chmod(0o644);
+        let err = read_forwarding_secret(&path).unwrap_err();
+        assert!(err.contains("0600"), "{err}");
+        assert!(!err.contains("secret-value"), "{err}");
+        chmod(0o600);
+
+        std::fs::write(&path, b"\r\n\n").unwrap();
+        chmod(0o600);
+        assert!(read_forwarding_secret(&path).unwrap_err().contains("empty"));
+
+        std::fs::write(&path, vec![b'x'; MAX_FORWARDING_SECRET_BYTES as usize + 1]).unwrap();
+        chmod(0o600);
+        assert!(
+            read_forwarding_secret(&path)
+                .unwrap_err()
+                .contains("larger than 4096 bytes")
+        );
+
+        std::fs::write(&path, vec![b'y'; MAX_FORWARDING_SECRET_BYTES as usize]).unwrap();
+        chmod(0o600);
+        let full = read_forwarding_secret(&path).unwrap();
+        assert_eq!(full.as_bytes().len(), MAX_FORWARDING_SECRET_BYTES as usize);
+
+        let link = dir.join("link.secret");
+        symlink(&path, &link).unwrap();
+        let err = read_forwarding_secret(&link).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+
+        let subdir = dir.join("folder");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(
+            read_forwarding_secret(&subdir)
+                .unwrap_err()
+                .contains("regular file")
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

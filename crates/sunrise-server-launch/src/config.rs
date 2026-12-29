@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
 };
-use sunrise_core::net::{IpNet, ProxyProtocol, ProxySettings};
+use sunrise_core::net::{IpNet, ProxyProtocol, ProxySettings, read_forwarding_secret};
 use sunrise_platform::java_properties::{Properties, date_string, now_millis};
 #[cfg(test)]
 use sunrise_platform::server_files::biome_regions::MissingRegions;
@@ -77,11 +77,13 @@ bind = ""                    # the control API: "" a free port on 127.0.0.1; or 
 token = ""                   # its token (16 characters or more); "" a new random one at every start
 allow_public = false         # true lets bind be any address; the token is then all that guards the server
 
-# A proxy in front of this server speaking PROXY protocol (docs/server.md).
+# A proxy in front of this server: PROXY protocol and Velocity forwarding (docs/velocity-forwarding.md).
 [proxy]
 proxy_protocol = "off"       # off, v1, v2 or v1_v2: read the proxy's PROXY protocol line
-trusted_proxies = []         # CIDRs the proxy connects from; required when proxy_protocol is on
+trusted_proxies = []         # CIDRs the proxy connects from; required when proxy_protocol or velocity_forwarding is on
 allow_unrestricted_trusted_proxies = false # true allows 0.0.0.0/0 or ::/0 in trusted_proxies (dangerous)
+velocity_forwarding = false  # true: take player addresses from Velocity (needs online_mode = false)
+forwarding_secret_file = "forwarding.secret" # Velocity forwarding secret: a 0600 regular file, at most 4096 bytes
 
 # A proxy handing players over between servers (docs/server.md). Not vanilla's accepts-transfers (the transfer packet).
 [transfer]
@@ -168,7 +170,7 @@ pub struct Config {
     pub panel: Panel,
     #[serde(default)]
     pub api: Api,
-    /// A proxy in front of the server speaking PROXY protocol.
+    /// A proxy in front of the server: PROXY protocol and Velocity forwarding.
     #[serde(default)]
     pub proxy: Proxy,
     /// A proxy's hand-overs (docs/server.md), passed to the game as `--transfers`.
@@ -381,13 +383,15 @@ pub fn private(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// `[proxy]`: a proxy in front of this server speaking PROXY protocol.
+/// `[proxy]`: a proxy in front of this server speaking PROXY protocol or Velocity forwarding.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Proxy {
     pub proxy_protocol: ProxyProtocol,
     pub trusted_proxies: Vec<String>,
     pub allow_unrestricted_trusted_proxies: bool,
+    pub velocity_forwarding: bool,
+    pub forwarding_secret_file: String,
 }
 
 impl Default for Proxy {
@@ -396,6 +400,8 @@ impl Default for Proxy {
             proxy_protocol: ProxyProtocol::Off,
             trusted_proxies: Vec::new(),
             allow_unrestricted_trusted_proxies: false,
+            velocity_forwarding: false,
+            forwarding_secret_file: "forwarding.secret".into(),
         }
     }
 }
@@ -414,14 +420,15 @@ impl Proxy {
     }
 
     fn enabled(&self) -> bool {
-        self.proxy_protocol.is_enabled()
+        self.proxy_protocol.is_enabled() || self.velocity_forwarding
     }
 
     fn check(&self) -> Result<(), String> {
         let nets = self.parsed_trusted()?;
         if self.enabled() && nets.is_empty() {
             return Err(
-                "proxy.trusted_proxies must list at least one CIDR when proxy_protocol is enabled"
+                "proxy.trusted_proxies must list at least one CIDR when proxy_protocol or \
+                 velocity_forwarding is enabled"
                     .into(),
             );
         }
@@ -434,6 +441,9 @@ impl Proxy {
                  the proxy's specific CIDRs"
             ));
         }
+        if self.velocity_forwarding && self.forwarding_secret_file.trim().is_empty() {
+            return Err("proxy.forwarding_secret_file must not be empty".into());
+        }
         Ok(())
     }
 
@@ -441,6 +451,8 @@ impl Proxy {
         Ok(ProxySettings {
             proxy_protocol: self.proxy_protocol,
             trusted_proxies: self.parsed_trusted()?,
+            velocity_forwarding: self.velocity_forwarding,
+            forwarding_secret_file: self.forwarding_secret_file.trim().into(),
         })
     }
 
@@ -778,8 +790,18 @@ impl Config {
         self.check_with_dir(Path::new("."))
     }
 
-    fn check_with_dir(&self, _dir: &Path) -> Result<(), String> {
+    fn check_with_dir(&self, dir: &Path) -> Result<(), String> {
         self.check_structure()?;
+        if self.proxy.velocity_forwarding {
+            let configured = Path::new(self.proxy.forwarding_secret_file.trim());
+            let path = if configured.is_absolute() {
+                configured.to_path_buf()
+            } else {
+                dir.join(configured)
+            };
+            read_forwarding_secret(&path)
+                .map_err(|e| format!("proxy.forwarding_secret_file: {e}"))?;
+        }
         Ok(())
     }
 
@@ -824,6 +846,13 @@ impl Config {
         self.panel.address()?;
         self.api.check()?;
         self.proxy.check()?;
+        if self.proxy.velocity_forwarding && self.server.online_mode {
+            return Err(
+                "proxy.velocity_forwarding requires server.online_mode = false: Velocity \
+                 authenticates players, so the backend must not check them again"
+                    .into(),
+            );
+        }
         self.transfer.check()?;
         self.discord.check()?;
         self.prune_chunks.check()?;
@@ -1001,6 +1030,8 @@ pub fn render(config: &Config) -> String {
         ("proxy", "proxy_protocol"),
         ("proxy", "trusted_proxies"),
         ("proxy", "allow_unrestricted_trusted_proxies"),
+        ("proxy", "velocity_forwarding"),
+        ("proxy", "forwarding_secret_file"),
         ("transfer", "enabled"),
         ("transfer", "expect_seconds"),
         ("transfer", "max_expect_seconds"),
@@ -1410,6 +1441,88 @@ mod tests {
         assert_ne!(allowed, list);
         let config = Config::parse(&allowed).unwrap();
         assert!(!config.warnings().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn velocity_forwarding_requires_offline_mode_and_a_clean_secret_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-proxy-secret-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("forwarding.secret");
+        let mut config = Config::default();
+        config.proxy.velocity_forwarding = true;
+        config.proxy.trusted_proxies = vec!["10.0.0.0/8".into()];
+        config.server.online_mode = false;
+        // Missing file and online_mode=true both fail closed.
+        assert!(config.check_with_dir(&dir).is_err());
+        config.server.online_mode = true;
+        std::fs::write(&secret, b"secret-value\n").unwrap();
+        #[cfg(unix)]
+        chmod(&secret, 0o600);
+        assert!(
+            config
+                .check_with_dir(&dir)
+                .unwrap_err()
+                .contains("online_mode")
+        );
+        config.server.online_mode = false;
+        assert_eq!(config.check_with_dir(&dir), Ok(()));
+
+        // Empty after trailing newline trim.
+        std::fs::write(&secret, b"\r\n\n").unwrap();
+        #[cfg(unix)]
+        chmod(&secret, 0o600);
+        assert!(config.check_with_dir(&dir).is_err());
+
+        // Too large.
+        std::fs::write(&secret, vec![b'a'; 4097]).unwrap();
+        #[cfg(unix)]
+        chmod(&secret, 0o600);
+        assert!(config.check_with_dir(&dir).is_err());
+
+        // Permissions and hard links are refused on Unix.
+        std::fs::write(&secret, b"secret-value\n").unwrap();
+        #[cfg(unix)]
+        {
+            chmod(&secret, 0o644);
+            assert!(config.check_with_dir(&dir).is_err());
+            chmod(&secret, 0o600);
+            let hard = dir.join("hardlink.secret");
+            std::fs::hard_link(&secret, &hard).unwrap();
+            assert!(config.check_with_dir(&dir).is_err());
+            std::fs::remove_file(&hard).unwrap();
+
+            let link = dir.join("link.secret");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            config.proxy.forwarding_secret_file = "link.secret".into();
+            assert!(config.check_with_dir(&dir).is_err());
+            config.proxy.forwarding_secret_file = "forwarding.secret".into();
+        }
+        assert_eq!(config.check_with_dir(&dir), Ok(()));
+        assert!(!format!("{:?}", config).contains("secret-value"));
+
+        // Config::load resolves the secret path against the server folder.
+        std::fs::write(
+            dir.join(FILE),
+            "[server]\nonline_mode = false\n[proxy]\nvelocity_forwarding = true\n\
+             trusted_proxies = [\"10.0.0.0/8\"]\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&dir).unwrap();
+        assert!(loaded.proxy.engine_arg().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

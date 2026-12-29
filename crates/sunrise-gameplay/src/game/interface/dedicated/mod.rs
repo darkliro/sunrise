@@ -1186,14 +1186,32 @@ impl crate::game::ServerGame<'_> {
             .ok()
             .filter(|b| png_size(b) == Some((64, 64)));
         let proxy = self.common.options.proxy.clone();
-        if proxy.proxy_protocol.is_enabled() && proxy.trusted_proxies.is_empty() {
+        if (proxy.proxy_protocol.is_enabled() || proxy.velocity_forwarding)
+            && proxy.trusted_proxies.is_empty()
+        {
             return Err(
-                "proxy.trusted_proxies must list at least one CIDR when proxy_protocol is enabled"
+                "proxy.trusted_proxies must list at least one CIDR when proxy_protocol or \
+                 velocity_forwarding is enabled"
                     .into(),
             );
         }
-        // Sunrise only: a leftover `forwarding.secret` says that Velocity forwarding is gone.
-        refuse_forwarding_secret(std::path::Path::new("."))?;
+        if proxy.velocity_forwarding && props.online_mode {
+            return Err(
+                "proxy.velocity_forwarding requires online-mode=false in server.properties".into(),
+            );
+        }
+        // Sunrise only: a leftover `forwarding.secret` says that Velocity forwarding is off.
+        if !proxy.velocity_forwarding {
+            refuse_forwarding_secret(std::path::Path::new("."))?;
+        }
+        let forwarding_secret = if proxy.velocity_forwarding {
+            Some(Arc::new(
+                sunrise_core::net::read_forwarding_secret(&proxy.forwarding_secret_file)
+                    .map_err(|e| format!("proxy.forwarding_secret_file: {e}"))?,
+            ))
+        } else {
+            None
+        };
         // `[transfer]` on: a player's only way in must be the proxy, or one who joins this server
         // directly finds the older copy of itself that a hand-over left here, and items double.
         // Velocity forwarding made it so; without it nothing does.
@@ -1250,6 +1268,8 @@ impl crate::game::ServerGame<'_> {
             arrivals: transfers.as_ref().map(|t| t.expected.clone()),
             proxy_protocol: proxy.proxy_protocol,
             trusted_proxies: proxy.trusted_proxies,
+            velocity_forwarding: proxy.velocity_forwarding,
+            forwarding_secret,
             log: Some(NetLog {
                 write: Arc::new(log_from),
                 lang: Arc::new(sunrise_sim::lang_load::load_language(

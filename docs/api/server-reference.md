@@ -158,13 +158,15 @@ Any other server.properties key, spelled as vanilla spells it, for example: spaw
 
 ### `[proxy]`
 
-A proxy in front of this server speaking PROXY protocol (docs/server.md).
+A proxy in front of this server: PROXY protocol and Velocity forwarding (docs/velocity-forwarding.md).
 
 | Key | Default | In `server.properties` | What it does |
 | --- | --- | --- | --- |
 | `proxy_protocol` | `"off"` |  | off, v1, v2 or v1_v2: read the proxy's PROXY protocol line |
-| `trusted_proxies` | `[]` |  | CIDRs the proxy connects from; required when proxy_protocol is on |
+| `trusted_proxies` | `[]` |  | CIDRs the proxy connects from; required when proxy_protocol or velocity_forwarding is on |
 | `allow_unrestricted_trusted_proxies` | `false` |  | true allows 0.0.0.0/0 or ::/0 in trusted_proxies (dangerous) |
+| `velocity_forwarding` | `false` |  | true: take player addresses from Velocity (needs online_mode = false) |
+| `forwarding_secret_file` | `"forwarding.secret"` |  | Velocity forwarding secret: a 0600 regular file, at most 4096 bytes |
 
 ### `[transfer]`
 
@@ -196,7 +198,7 @@ HTTP and JSON on 127.0.0.1. A running server writes its address and a random tok
 
 | Method | Path | Takes | Answers | What it does |
 | --- | --- | --- | --- | --- |
-| `GET` | `/api/v1/status` | nothing | `phase`, `version`, `pid`, `uptime_seconds`, `engine_pid`, `engine_uptime_seconds`, `crashes`, `last_crash`, `sample` (TPS, MSPT, players, RAM, CPU), `update`, `proxy_protocol`, `trusted_proxies_count` | How the server does |
+| `GET` | `/api/v1/status` | nothing | `phase`, `version`, `pid`, `uptime_seconds`, `engine_pid`, `engine_uptime_seconds`, `crashes`, `last_crash`, `sample` (TPS, MSPT, players, RAM, CPU), `update`, `proxy_protocol`, `velocity_forwarding`, `trusted_proxies_count` | How the server does |
 | `GET` | `/api/v1/metrics` | `?since=T` (seconds since 1970) | `{"samples": [...]}`: one a second, the last 10 minutes | The samples taken after T, for graphs |
 | `GET` | `/api/v1/logs` | `?since=N` | `{"next": N, "lines": [...]}` | The log lines after the Nth (the last 2000 are kept) |
 | `GET` | `/api/v1/events` | `?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,death,log,phase` (all by default) | with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON), join/leave events with `client_ip` and `proxy_peer` when proxied; otherwise `{"next": N, "events": [...]}` | Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat and deaths (the last 2000 kept) |
