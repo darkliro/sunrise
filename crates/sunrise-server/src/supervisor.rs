@@ -278,7 +278,11 @@ pub fn run(dir: &Path) -> Result<(), String> {
             ),
         );
         shared.set_phase(Phase::Starting);
+        for warning in config.warnings() {
+            note(&shared, "WARN", &warning);
+        }
         let transfers = config.transfer.engine_arg();
+        let proxy = config.proxy.engine_arg();
         let mut child = engine::spawn(
             &program,
             &resources,
@@ -290,6 +294,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
                 config.engine.droppable_serverbound,
             ),
             transfers.as_deref(),
+            proxy.as_deref(),
         )
         .map_err(|e| format!("{}: {e}", program.display()))?;
         {

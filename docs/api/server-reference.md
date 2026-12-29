@@ -156,6 +156,16 @@ Any other server.properties key, spelled as vanilla spells it, for example: spaw
 | `token` | `""` |  | its token (16 characters or more); "" a new random one at every start |
 | `allow_public` | `false` |  | true lets bind be any address; the token is then all that guards the server |
 
+### `[proxy]`
+
+A proxy in front of this server speaking PROXY protocol (docs/server.md).
+
+| Key | Default | In `server.properties` | What it does |
+| --- | --- | --- | --- |
+| `proxy_protocol` | `"off"` |  | off, v1, v2 or v1_v2: read the proxy's PROXY protocol line |
+| `trusted_proxies` | `[]` |  | CIDRs the proxy connects from; required when proxy_protocol is on |
+| `allow_unrestricted_trusted_proxies` | `false` |  | true allows 0.0.0.0/0 or ::/0 in trusted_proxies (dangerous) |
+
 ### `[transfer]`
 
 A proxy handing players over between servers (docs/server.md). Not vanilla's accepts-transfers (the transfer packet).
@@ -186,10 +196,10 @@ HTTP and JSON on 127.0.0.1. A running server writes its address and a random tok
 
 | Method | Path | Takes | Answers | What it does |
 | --- | --- | --- | --- | --- |
-| `GET` | `/api/v1/status` | nothing | `phase`, `version`, `pid`, `uptime_seconds`, `engine_pid`, `engine_uptime_seconds`, `crashes`, `last_crash`, `sample` (TPS, MSPT, players, RAM, CPU), `update` | How the server does |
+| `GET` | `/api/v1/status` | nothing | `phase`, `version`, `pid`, `uptime_seconds`, `engine_pid`, `engine_uptime_seconds`, `crashes`, `last_crash`, `sample` (TPS, MSPT, players, RAM, CPU), `update`, `proxy_protocol`, `trusted_proxies_count` | How the server does |
 | `GET` | `/api/v1/metrics` | `?since=T` (seconds since 1970) | `{"samples": [...]}`: one a second, the last 10 minutes | The samples taken after T, for graphs |
 | `GET` | `/api/v1/logs` | `?since=N` | `{"next": N, "lines": [...]}` | The log lines after the Nth (the last 2000 are kept) |
-| `GET` | `/api/v1/events` | `?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,death,log,phase` (all by default) | with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON); otherwise `{"next": N, "events": [...]}` | Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat and deaths (the last 2000 kept) |
+| `GET` | `/api/v1/events` | `?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,death,log,phase` (all by default) | with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON), join/leave events with `client_ip` and `proxy_peer` when proxied; otherwise `{"next": N, "events": [...]}` | Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat and deaths (the last 2000 kept) |
 | `POST` | `/api/v1/command` | `{"line": "<one command>"}` | the lines the command logged | Run a console command on the running game |
 | `POST` | `/api/v1/stop` | nothing | `{"ok": true}` | Stop the game and the supervisor |
 | `POST` | `/api/v1/start` | nothing | `{"ok": true}` | Start the game while keeping the supervisor and API running |
@@ -203,7 +213,7 @@ HTTP and JSON on 127.0.0.1. A running server writes its address and a random tok
 | `POST` | `/api/v1/restore` | `{"name": "<backup>", "dimension": "minecraft:the_nether"}` (`dimension` optional) | `{"name": "<backup>", "dimension": "<id>" or null}` | Restart the game with that backup's world, or only one dimension of it (what it replaces is kept in backups/) |
 | `POST` | `/api/v1/update` | `{"tag": "...", "timeout": seconds}` (both optional) | `{"ok": true}`; `status` says how it went (`update`) | Restart on that installed release, or download the newest first; goes back if the game isn't up within the timeout |
 | `GET` | `/api/v1/metrics/prometheus` | nothing | the latest sample as Prometheus text: `sunrise_up`, `sunrise_tps`, `sunrise_mspt{stat}`, `sunrise_players_online`, `sunrise_memory_rss_bytes`, `sunrise_loaded_chunks{dimension}` and `sunrise_entities{dimension}` (players and block entities apart)... | Metrics for a monitoring tool to scrape |
-| `GET` | `/api/v1/players` | nothing | `online` (name, uuid, address, ping_ms, dimension, position, op_level), `max_players`, `ops`, `whitelist` (`enabled`, `players`), `bans`, `ip_bans` (with reason, source, created, expires) | Who is online, and vanilla's lists |
+| `GET` | `/api/v1/players` | nothing | `online` (name, uuid, address, client_ip, proxy_peer when proxied, ping_ms, dimension, position, op_level), `max_players`, `ops`, `whitelist` (`enabled`, `players`), `bans`, `ip_bans` (with reason, source, created, expires) | Who is online, and vanilla's lists |
 | `GET` | `/api/v1/mods` | nothing | `mods` (id, version) from the running engine's LoadedMods inventory; `provenance` contains `engine` (found, target, base, sunrise, hooks) and `native` (id, version, sha256) from the configured program's native-mods.json. 409 when the runtime inventory is unavailable | The packages loaded by the running server, with build provenance separate |
 | `POST` | `/api/v1/players/kick` | `{"name", "reason"}` (reason optional) | `{"changed": bool, "output": [...]}`: whether the list (or who is online) changed, and the console's lines | Kick an online player |
 | `POST` | `/api/v1/players/ban` | `{"name", "reason"}` (reason optional) | `{"changed": bool, "output": [...]}`: whether the list (or who is online) changed, and the console's lines | Ban a player (kicked if online) |

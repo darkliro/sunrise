@@ -888,7 +888,7 @@ fn management_ip_ban(entry: &Value, ip: String) -> IpBan {
     let source = entry["source"].as_str().unwrap_or("Management server");
     let reason = entry["reason"].as_str().map(str::to_owned);
     BanEntry::new(
-        ip,
+        sunrise_core::net::canonical_ip_text(&ip),
         Some(source.to_owned()),
         entry["expires"].as_i64(),
         reason,

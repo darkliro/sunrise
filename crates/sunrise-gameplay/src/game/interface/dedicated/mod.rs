@@ -480,7 +480,7 @@ impl Lists {
     /// The console's `/ban-ip` (`BanIpCommands.banIp`): whether the address is banned now. One banned
     /// already (`isBanned`) is left as it is.
     fn ban_ip(&mut self, ip: &str, reason: Option<String>) -> bool {
-        let ip = ip.to_owned();
+        let ip = sunrise_core::net::canonical_ip_text(ip);
         !self.ip_bans.contains(&ip)
             && self
                 .ip_bans
@@ -557,7 +557,7 @@ impl Lists {
         if !self.whitelisted(user) {
             return Some(translatable("multiplayer.disconnect.not_whitelisted", &[]));
         }
-        let ip = address.ip().to_string();
+        let ip = sunrise_core::net::unmap_ip(address.ip()).to_string();
         if self.ip_bans.contains(&ip)
             && let Some(ban) = self.ip_bans.get(&ip).cloned()
         {
@@ -1185,6 +1185,13 @@ impl crate::game::ServerGame<'_> {
         let favicon = std::fs::read("server-icon.png")
             .ok()
             .filter(|b| png_size(b) == Some((64, 64)));
+        let proxy = self.common.options.proxy.clone();
+        if proxy.proxy_protocol.is_enabled() && proxy.trusted_proxies.is_empty() {
+            return Err(
+                "proxy.trusted_proxies must list at least one CIDR when proxy_protocol is enabled"
+                    .into(),
+            );
+        }
         // Sunrise only: a leftover `forwarding.secret` says that Velocity forwarding is gone.
         refuse_forwarding_secret(std::path::Path::new("."))?;
         // `[transfer]` on: a player's only way in must be the proxy, or one who joins this server
@@ -1241,6 +1248,8 @@ impl crate::game::ServerGame<'_> {
             gate: Some(gate),
             online,
             arrivals: transfers.as_ref().map(|t| t.expected.clone()),
+            proxy_protocol: proxy.proxy_protocol,
+            trusted_proxies: proxy.trusted_proxies,
             log: Some(NetLog {
                 write: Arc::new(log_from),
                 lang: Arc::new(sunrise_sim::lang_load::load_language(
@@ -1722,7 +1731,7 @@ impl crate::game::ServerGame<'_> {
 
     pub fn ban_ip_target(&self, target: &str) -> Option<String> {
         if target.parse::<std::net::IpAddr>().is_ok() {
-            Some(target.to_owned())
+            Some(sunrise_core::net::canonical_ip_text(target))
         } else {
             self.server
                 .lan
@@ -1737,11 +1746,15 @@ impl crate::game::ServerGame<'_> {
 
     /// Network players `BanIpCommands` and the management service disconnect for an address.
     pub fn ip_ban_players(&self, ip: &str) -> Vec<u128> {
+        let ip = sunrise_core::net::canonical_ip_text(ip);
         self.server.lan.as_ref().map_or_else(Vec::new, |h| {
             h.hub
                 .guests
                 .iter()
-                .filter(|g| g.participates_online() && g.ip_address() == ip)
+                .filter(|g| {
+                    g.participates_online()
+                        && sunrise_core::net::canonical_ip_text(g.ip_address()) == ip
+                })
                 .map(|g| g.uuid)
                 .collect()
         })
@@ -2240,7 +2253,7 @@ impl crate::game::ServerGame<'_> {
                         h.hub
                             .guests
                             .iter()
-                            .filter(|g| g.ip_address() == ip)
+                            .filter(|g| sunrise_core::net::canonical_ip_text(g.ip_address()) == ip)
                             .map(|g| (g.uuid, g.name.clone()))
                             .collect()
                     })
@@ -3026,12 +3039,63 @@ mod tests {
         assert_eq!(reason.as_deref(), Some("cheating"));
         assert!(lists.ban_ip("1.2.3.4", Some("spam".into())));
         assert!(!lists.ban_ip("1.2.3.4", Some("more spam".into())));
+        assert!(!lists.ban_ip("::ffff:1.2.3.4", Some("more spam".into())));
         let reason = lists
             .ip_bans
             .get(&"1.2.3.4".to_owned())
             .and_then(|b| b.reason.clone());
         assert_eq!(reason.as_deref(), Some("spam"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn can_login_matches_canonical_ip_bans_exactly() {
+        use super::{BanList, IpBanList, Lists, NameAndId};
+        let mut lists = Lists {
+            ops: super::OpList::new("/nonexistent/ops.json"),
+            white: super::WhiteList::new("/nonexistent/whitelist.json"),
+            bans: BanList::new("/nonexistent/banned-players.json"),
+            ip_bans: IpBanList::new("/nonexistent/banned-ips.json"),
+            use_whitelist: false,
+            enforce_whitelist: false,
+            op_level: 4,
+            player_idle_timeout: 0,
+            stop: false,
+            autosave: true,
+        };
+        lists
+            .ip_bans
+            .load_str(
+                r#"[
+                    {"ip":"::ffff:203.0.113.7","source":"Server","expires":"forever"},
+                    {"ip":"2001:0DB8:0000:0000:0000:0000:0000:0001","source":"Server","expires":"forever"}
+                ]"#,
+            )
+            .unwrap();
+        let user = NameAndId {
+            id: 1,
+            name: "Steve".into(),
+        };
+        for address in [
+            "203.0.113.7:25565",
+            "[::ffff:203.0.113.7]:25565",
+            "[2001:db8::1]:25565",
+        ] {
+            assert!(
+                lists.can_login(address.parse().unwrap(), &user).is_some(),
+                "{address} should be refused"
+            );
+        }
+        assert!(
+            lists
+                .can_login("203.0.113.8:25565".parse().unwrap(), &user)
+                .is_none()
+        );
+        assert!(
+            lists
+                .can_login("[2001:db8::2]:25565".parse().unwrap(), &user)
+                .is_none()
+        );
     }
 
     /// A temporary ban keeps the player out and says when it ends;

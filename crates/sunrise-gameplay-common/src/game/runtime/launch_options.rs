@@ -56,6 +56,9 @@ pub struct Options {
     /// `--transfers SETTINGS`: a dedicated server takes a proxy's hand-over requests
     /// (`server.toml`'s `[transfer]`, which sunrise-server passes; lan/arrivals.rs).
     pub transfers: Option<sunrise_sim::lan::arrivals::Settings>,
+    /// `--proxy SETTINGS`: a dedicated server's PROXY protocol and Velocity forwarding settings
+    /// (`server.toml`'s `[proxy]`, which sunrise-server passes).
+    pub proxy: sunrise_core::net::ProxySettings,
     /// `--benchmark SCENARIO`: run the benchmark, write its report and quit.
     pub benchmark: Option<String>,
     /// `--benchmark-set SWITCH=VALUE`: a graphics choice for the travel benchmark.
@@ -184,6 +187,7 @@ impl Options {
                 .filter(|n| !n.is_empty()),
             dedicated: None,
             transfers: None,
+            proxy: sunrise_core::net::ProxySettings::default(),
             benchmark: None,
             benchmark_set: None,
             benchmark_profile: None,
@@ -315,6 +319,9 @@ impl Options {
                             "--transfers" => {
                                 o.transfers =
                                     Some(sunrise_sim::lan::arrivals::Settings::parse(&value)?)
+                            }
+                            "--proxy" => {
+                                o.proxy = sunrise_core::net::ProxySettings::parse_arg(&value)?
                             }
                             "--time" => o.time = Some(value.parse()?),
                             "--weather" => o.weather = Some(value),

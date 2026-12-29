@@ -61,7 +61,7 @@ fn finish_hit_uses_registered_guest_context_and_restores_the_host() {
                 brand: "test".into(),
                 sender: PlayerSender::new(tx, Arc::default()),
                 latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:25565".parse().unwrap(),
+                peer: sunrise_sim::lan::EffectivePeer::direct("127.0.0.1:25565".parse().unwrap()),
                 expected: false,
             },
             2,

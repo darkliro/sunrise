@@ -404,7 +404,7 @@ fn camera_selection_and_follow_queue_before_later_guest_move() {
             brand: "vanilla".into(),
             sender: crate::lan::PlayerSender::new(tx2, std::sync::Arc::default()),
             latency: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
-            address: "127.0.0.1:25566".parse().unwrap(),
+            peer: crate::lan::EffectivePeer::direct("127.0.0.1:25566".parse().unwrap()),
             expected: false,
         },
         2,

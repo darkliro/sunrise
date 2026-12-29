@@ -40,6 +40,7 @@ pub mod modified_utf8;
 pub mod mth;
 pub mod nbt;
 pub mod neighbour_update;
+pub mod net;
 pub mod no_ai;
 pub mod noise;
 pub mod paletted;

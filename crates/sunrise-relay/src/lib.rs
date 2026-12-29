@@ -178,65 +178,7 @@ impl Config {
 }
 
 /// An address or a CIDR range: `10.1.2.3`, `10.0.0.0/8`, `fd00::/8`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Net {
-    address: std::net::IpAddr,
-    prefix: u8,
-}
-impl Net {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let text = text.trim();
-        let (address, prefix) = match text.split_once('/') {
-            Some((a, p)) => (a, Some(p)),
-            None => (text, None),
-        };
-        let address: std::net::IpAddr = address
-            .parse()
-            .map_err(|_| format!("{text:?} is not an address or a range"))?;
-        let bits = if address.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
-            None => bits,
-            Some(p) => p
-                .parse::<u8>()
-                .ok()
-                .filter(|p| *p <= bits)
-                .ok_or_else(|| format!("{text:?}: the prefix is 0 to {bits}"))?,
-        };
-        Ok(Self { address, prefix })
-    }
-
-    /// A comma-separated list; empty entries are skipped, a bad one is an error.
-    pub fn parse_list(text: &str) -> Result<Vec<Self>, String> {
-        text.split(',')
-            .filter(|t| !t.trim().is_empty())
-            .map(Self::parse)
-            .collect()
-    }
-
-    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
-        use std::net::IpAddr;
-        // An IPv4 client of a dual-stack listener arrives as ::ffff:a.b.c.d.
-        let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-            v4 => v4,
-        };
-        match (self.address, ip) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                let mask = u32::MAX
-                    .checked_shl(32 - u32::from(self.prefix))
-                    .unwrap_or(0);
-                u32::from(net) & mask == u32::from(ip) & mask
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                let mask = u128::MAX
-                    .checked_shl(128 - u32::from(self.prefix))
-                    .unwrap_or(0);
-                u128::from(net) & mask == u128::from(ip) & mask
-            }
-            _ => false,
-        }
-    }
-}
+pub use sunrise_platform::net::IpNet as Net;
 
 /// What the relay reports (and logs): counts only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -437,13 +379,7 @@ fn proxy_line(line: &[u8]) -> Option<SocketAddr> {
 /// IPv4 clients of a dual-stack listener show up as `::ffff:a.b.c.d`:
 /// their address as IPv4, which is what the other end can dial.
 fn unmap(peer: SocketAddr) -> SocketAddr {
-    match peer {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::new(v4.into(), v6.port()),
-            None => peer,
-        },
-        v4 => v4,
-    }
+    SocketAddr::new(sunrise_platform::net::unmap_ip(peer.ip()), peer.port())
 }
 
 /// A connection counted against its address's cap ([`limits::Limiter::open_connection`]), given

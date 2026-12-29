@@ -109,7 +109,7 @@ fn a_guest_without_build_rights_neither_empties_nor_fills_a_bucket_under_spawn_p
                 brand: "test".into(),
                 sender: PlayerSender::new(tx, Arc::default()),
                 latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:25565".parse().unwrap(),
+                peer: sunrise_sim::lan::EffectivePeer::direct("127.0.0.1:25565".parse().unwrap()),
                 expected: false,
             },
             CONN as i32,

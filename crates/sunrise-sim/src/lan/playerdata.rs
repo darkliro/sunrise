@@ -1958,7 +1958,7 @@ mod tests {
                 brand: "test".into(),
                 sender: PlayerSender::new(tx, Arc::default()),
                 latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:25565".parse().unwrap(),
+                peer: crate::lan::EffectivePeer::direct("127.0.0.1:25565".parse().unwrap()),
                 expected: false,
             },
             2,

@@ -20,6 +20,10 @@ pub use sunrise_perf_format as perf_format;
 /// The pinned Minecraft version: its id, protocol and data version.
 pub use sunrise_core::version;
 
+/// Shared network address helpers: CIDR parsing and matching, IPv4-mapped IPv6 unmapping,
+/// per-address limit keys.
+pub use sunrise_core::net;
+
 /// The player's "no AI" switch, which the launcher, the game and their agent tools share.
 pub use sunrise_core::no_ai;
 

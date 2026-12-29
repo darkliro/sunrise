@@ -114,6 +114,12 @@ With it on, the engine refuses to start. The proxy must be the only way in: a pl
 directly would find there the older copy of itself that a hand-over left behind, and items would double. Velocity
 forwarding made sure of that, and Sunrise no longer has it.
 
+**A proxy in front of the server** is configured under `[proxy]` in `server.toml`, with every feature off by
+default: `proxy_protocol` (`off`, `v1`, `v2` or `v1_v2`) and `trusted_proxies` (the CIDRs the proxy connects
+from), plus `allow_unrestricted_trusted_proxies`. Enabling PROXY protocol requires at least one trusted CIDR;
+covering every address needs the explicit dangerous override. PROXY v1/v2 reads the client address from trusted
+peers only; a header from an untrusted peer is refused.
+
 **Who can ask.** The requests do not widen who can reach the engine: they use the control endpoint, a Unix socket
 or TCP on 127.0.0.1 only (sunrise-server starts it on TCP with a token). A proxy on another machine needs
 something local to each engine to relay for it. The token is all or nothing: whoever can move players can also
@@ -569,7 +575,8 @@ keep = 1                     # other releases kept by updates, besides the one i
 ```
 
 This is the file `init` writes today, and it also writes `[panel]` (`bind = "127.0.0.1:8130"` and
-`allow_public = false`, section 6), `[api]`, `[transfer]` (off; a proxy's hand-overs, section 2) and `[discord]`. The defaults are vanilla 26.3's (a test checks
+`allow_public = false`, section 6), `[api]`, `[proxy]` (off; PROXY protocol, section 2), `[transfer]` (off; a
+proxy's hand-overs, section 2) and `[discord]`. The defaults are vanilla 26.3's (a test checks
 each one). Unknown keys are errors, as are a typed key set again under `[properties]` and values vanilla would
 refuse. There is no `backups.before_update` setting: an update always backs up the world first (section 7).
 

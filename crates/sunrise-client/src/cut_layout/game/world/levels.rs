@@ -707,7 +707,9 @@ pub(crate) mod tests {
                     brand: "sunrise".into(),
                     sender: PlayerSender::new(tx, Arc::default()),
                     latency: Arc::new(std::sync::atomic::AtomicI32::new(0)),
-                    address: "127.0.0.1:25565".parse().unwrap(),
+                    peer: sunrise_sim::lan::EffectivePeer::direct(
+                        "127.0.0.1:25565".parse().unwrap(),
+                    ),
                     expected: false,
                 };
                 game.server.next_entity += 1;

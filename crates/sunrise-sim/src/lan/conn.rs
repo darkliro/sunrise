@@ -12,7 +12,7 @@ mod payloads;
 pub mod transaction_packets;
 use super::config_payloads::ConfigIo;
 use super::{
-    Body, Joined, NetEvent, Out, Shared,
+    Body, EffectivePeer, Joined, NetEvent, Out, Shared,
     admission::{LoginAttempt, LoginWait, SHUTDOWN},
     data::{CORE_PACK, SyncData},
     io_pool::{self, Session as _},
@@ -1485,7 +1485,7 @@ fn serve_legacy(mut stream: TcpStream, shared: &Shared) -> Result<(), String> {
 /// server's until it closes.
 pub(super) fn serve(
     stream: TcpStream,
-    address: std::net::SocketAddr,
+    peer: EffectivePeer,
     shared: Arc<Shared>,
     counted: super::Counted,
 ) -> Result<(), String> {
@@ -1499,8 +1499,9 @@ pub(super) fn serve(
     // its writer in a full send buffer for good, or until TCP gives up minutes later, and
     // its thread and its place among the server's connections with it.
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    debug_assert_eq!(counted.peer(), peer);
     let c = Connection::from_stream(stream).map_err(e)?;
-    serve_connection(c, address, shared, Some(counted))
+    serve_connection(c, peer, shared, Some(counted))
 }
 
 /// How long one write may wait on a peer that reads nothing: as long as a read may wait.
@@ -1517,12 +1518,17 @@ pub fn serve_local(
     pipe: sunrise_protocol::connection::Pipe,
     shared: Arc<Shared>,
 ) -> Result<(), String> {
-    serve_connection(Connection::local(pipe), MEMORY_ADDRESS, shared, None)
+    serve_connection(
+        Connection::local(pipe),
+        EffectivePeer::direct(MEMORY_ADDRESS),
+        shared,
+        None,
+    )
 }
 
 fn serve_connection(
     mut c: Connection,
-    address: std::net::SocketAddr,
+    peer: EffectivePeer,
     shared: Arc<Shared>,
     counted: Option<super::Counted>,
 ) -> Result<(), String> {
@@ -1568,8 +1574,8 @@ fn serve_connection(
                     || shared.next_connection.fetch_add(1, Ordering::Relaxed),
                     |counted| counted.2,
                 );
-                let peer_ip = (!c.is_memory()).then_some(address.ip());
-                let Some(decision) = shared.hand_off(id, intention, peer_ip) else {
+                let handoff_peer = (!c.is_memory()).then_some(peer);
+                let Some(decision) = shared.hand_off(id, intention, handoff_peer) else {
                     return Ok(());
                 };
                 if shared.stop.load(Ordering::Relaxed) {
@@ -1588,7 +1594,7 @@ fn serve_connection(
             } else {
                 intention
             };
-            serve_login(c, intention, handed_off, address, &shared, counted)
+            serve_login(c, intention, handed_off, peer, &shared, counted)
         }
         other => Err(format!("unknown intent {other}")),
     }
@@ -1636,6 +1642,8 @@ fn serve_status(c: &mut Connection, shared: &Shared) -> Result<(), String> {
 /// (Connection.getLoggableAddress, `/ip:port` as InetSocketAddress prints it).
 fn user_name(name: &str, address: std::net::SocketAddr, log: &super::NetLog) -> String {
     if log.log_ips {
+        let address =
+            std::net::SocketAddr::new(sunrise_core::net::unmap_ip(address.ip()), address.port());
         format!("{name} (/{address})")
     } else {
         format!("{name} (<ip address withheld>)")
@@ -1674,6 +1682,11 @@ fn lost(shared: &Shared, user: &str, text: &str) {
             &format!("{user} lost connection: {text}"),
         );
     }
+}
+
+/// The address given to the session service for `prevent-proxy-connections`, if enabled.
+fn session_ip(prevent_proxy: bool, address: std::net::SocketAddr) -> Option<std::net::IpAddr> {
+    prevent_proxy.then(|| sunrise_core::net::unmap_ip(address.ip()))
 }
 
 /// UNIQUE_THREAD_ID: the User Authenticator threads are numbered from 1.
@@ -1731,7 +1744,7 @@ fn authenticate(
             (log.write)(&thread, level, line);
         }
     };
-    let ip = online.prevent_proxy.then(|| address.ip());
+    let ip = session_ip(online.prevent_proxy, address);
     match (online.verify)(name, &digest, ip) {
         Ok(Some(profile)) => {
             log(
@@ -1776,7 +1789,7 @@ fn serve_login(
     // The accepted intention, after any `player_handshake` rewrite, is the player's virtual host.
     intention: handshake::Intention,
     handed_off: bool,
-    address: std::net::SocketAddr,
+    peer: EffectivePeer,
     shared: &Arc<Shared>,
     counted: Option<super::Counted>,
 ) -> Result<(), String> {
@@ -1807,6 +1820,10 @@ fn serve_login(
         return Ok(());
     }
     let mut name = hello.name.clone();
+    let address = std::net::SocketAddr::new(
+        sunrise_core::net::unmap_ip(peer.client.ip()),
+        peer.client.port(),
+    );
     let user = shared
         .config
         .log
@@ -1856,7 +1873,7 @@ fn serve_login(
     let Some(conn) = shared.next_id() else {
         return Ok(());
     };
-    let (attempt, victims) = match shared.verify_login(conn, address, uuid, &name) {
+    let (attempt, victims) = match shared.verify_login_peer(conn, peer, uuid, &name) {
         Ok(verified) => verified,
         Err(reason) => {
             let text = refuse(&mut c, shared, "Server thread", &user, &reason);
@@ -1892,7 +1909,7 @@ fn serve_login(
                 c,
                 shared,
                 parts,
-                address,
+                peer,
                 counted,
                 expected,
                 virtual_host,
@@ -2853,7 +2870,7 @@ fn play(
     mut c: Connection,
     shared: &Arc<Shared>,
     parts: Parts,
-    address: std::net::SocketAddr,
+    peer: EffectivePeer,
     counted: Option<super::Counted>,
     expected: bool,
     virtual_host: Option<VirtualHost>,
@@ -2955,7 +2972,7 @@ fn play(
         brand: parts.brand,
         sender,
         latency,
-        address,
+        peer,
         expected,
     };
     let mut session = Box::new(session);
@@ -3607,6 +3624,25 @@ mod tests {
                 "intent {intent}, host {host:?}, port {port}",
             );
         }
+    }
+
+    /// `prevent-proxy-connections` checks the effective canonical client address, not the proxy's.
+    #[test]
+    fn prevent_proxy_checks_the_effective_canonical_client_ip() {
+        let peer = EffectivePeer::new(
+            "127.0.0.1:51000".parse().unwrap(),
+            "[::ffff:203.0.113.7]:40000".parse().unwrap(),
+            crate::lan::PeerProvenance::ProxyProtocol,
+        );
+        assert_eq!(
+            session_ip(true, peer.client),
+            Some("203.0.113.7".parse::<std::net::IpAddr>().unwrap())
+        );
+        assert_ne!(
+            session_ip(true, peer.client),
+            Some("127.0.0.1".parse::<std::net::IpAddr>().unwrap())
+        );
+        assert_eq!(session_ip(false, peer.client), None);
     }
 
     /// Bodies shared between players reach each of them as the same bytes, in the order

@@ -104,7 +104,7 @@ fn hub_with_sunrise_and_vanilla() -> (
             brand: "vanilla".into(),
             sender: crate::lan::PlayerSender::new(tx_vanilla, Arc::default()),
             latency: Arc::new(std::sync::atomic::AtomicI32::new(0)),
-            address: "127.0.0.1:25566".parse().unwrap(),
+            peer: crate::lan::EffectivePeer::direct("127.0.0.1:25566".parse().unwrap()),
             expected: false,
         },
         2,

@@ -334,7 +334,7 @@ impl Entry for BanEntry<String> {
         &self.user
     }
     fn key(user: &String) -> String {
-        user.clone()
+        sunrise_core::net::canonical_ip_text(user)
     }
     fn from_json(o: &Json) -> Result<Option<Self>, String> {
         Ok(o.get("ip")
@@ -567,6 +567,31 @@ pub(crate) fn read_utf8(file: &std::path::Path) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ip_bans_match_canonical_addresses_exactly() {
+        let mut list = IpBanList::new("/nonexistent/banned-ips.json");
+        list.load_str(
+            r#"[
+                {"ip":"::ffff:203.0.113.7","source":"Server","expires":"forever"},
+                {"ip":"2001:0DB8:0000:0000:0000:0000:0000:0001","source":"Server","expires":"forever"},
+                {"ip":"192.0.2.10","source":"Server","expires":"forever"},
+                {"ip":"fe80::1%eth0","source":"Server","expires":"forever"}
+            ]"#,
+        )
+        .unwrap();
+        assert!(list.contains(&"203.0.113.7".to_string()));
+        assert!(list.contains(&"::ffff:203.0.113.7".to_string()));
+        assert!(list.contains(&"2001:db8::1".to_string()));
+        assert!(list.contains(&"2001:0db8:0:0:0:0:0:1".to_string()));
+        assert!(!list.contains(&"203.0.113.8".to_string()));
+        assert!(!list.contains(&"203.0.113.0/24".to_string()));
+        assert!(!list.contains(&"fe80::1".to_string()));
+        assert!(list.contains(&"::ffff:192.0.2.10".to_string()));
+        assert!(list.remove(&"::ffff:203.0.113.7".to_string()));
+        assert!(!list.contains(&"203.0.113.7".to_string()));
+        assert!(!list.contains(&"::ffff:203.0.113.7".to_string()));
+    }
 
     #[test]
     fn whitelist_accepts_java_uuid_digits_and_skips_overflowing_rows() {

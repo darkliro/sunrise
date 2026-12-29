@@ -4,6 +4,7 @@
 //! `server-events SINCE` on the control endpoint answers the events after the SINCE-th.
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Mutex};
+use sunrise_sim::lan::guest::Guest;
 
 /// The events kept for a reader that polls late.
 const KEPT: usize = 1000;
@@ -30,6 +31,18 @@ pub(in crate::game) fn record(kind: &str, name: &str, uuid: u128, mut fields: Va
 /// ban), and what else it says.
 pub(in crate::game) fn record_server(kind: &str, fields: Value) {
     push(kind, fields);
+}
+
+/// The canonical client IP and, through a proxy, the proxy peer kept apart.
+pub(in crate::game) fn ip_fields(guest: &Guest) -> Value {
+    let mut fields = json!({
+        "address": guest.ip_address(),
+        "client_ip": guest.ip_address(),
+    });
+    if let Some(peer) = guest.proxy_peer() {
+        fields["proxy_peer"] = peer.into();
+    }
+    fields
 }
 
 fn push(kind: &str, mut fields: Value) {

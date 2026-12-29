@@ -1866,7 +1866,7 @@ pub(crate) fn setup_interaction_guest(
             brand: String::new(),
             sender: PlayerSender::new(tx, Arc::new(AtomicUsize::new(0))),
             latency: Arc::new(AtomicI32::new(0)),
-            address: "127.0.0.1:1".parse().unwrap(),
+            peer: sunrise_sim::lan::EffectivePeer::direct("127.0.0.1:1".parse().unwrap()),
             expected: false,
         },
         12,

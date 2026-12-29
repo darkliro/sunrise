@@ -895,7 +895,9 @@ fn stock_menu_data_sync_round_trips_above_255_and_enforces_signed_short_boundary
                             brand: "sunrise".into(),
                             sender: PlayerSender::new(tx, Arc::default()),
                             latency: Arc::new(std::sync::atomic::AtomicI32::new(0)),
-                            address: "127.0.0.1:25565".parse().unwrap(),
+                            peer: sunrise_sim::lan::EffectivePeer::direct(
+                                "127.0.0.1:25565".parse().unwrap(),
+                            ),
                             expected: false,
                         },
                         1,

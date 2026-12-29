@@ -1,4 +1,4 @@
-use super::{LoginStage, NetEvent, Shared};
+use super::{EffectivePeer, LoginStage, NetEvent, Shared};
 use crate::fast_hash::FxHashMap;
 use std::{
     io,
@@ -137,10 +137,20 @@ impl Shared {
         uuid: u128,
         name: &str,
     ) -> Result<(LoginAttempt, Vec<u32>), Tag> {
+        self.verify_login_peer(conn, EffectivePeer::direct(address), uuid, name)
+    }
+
+    pub(super) fn verify_login_peer(
+        self: &Arc<Self>,
+        conn: u32,
+        peer: EffectivePeer,
+        uuid: u128,
+        name: &str,
+    ) -> Result<(LoginAttempt, Vec<u32>), Tag> {
         if self.is_stopping() {
             return Err(translatable(SHUTDOWN, &[]));
         }
-        let gate = self.login_gate(LoginStage::Verification, address, uuid, name);
+        let gate = self.login_gate(LoginStage::Verification, peer.client, uuid, name);
         let bypass = self.bypasses_player_limit(uuid);
         let mut state = self.admission.lock().unwrap();
         if let Some(reason) = self.eligibility(&state, None, name, gate, bypass) {
@@ -182,6 +192,16 @@ impl Shared {
         uuid: u128,
         name: &str,
     ) -> Option<Tag> {
+        self.configuration_refusal_peer(conn, EffectivePeer::direct(address), uuid, name)
+    }
+
+    pub fn configuration_refusal_peer(
+        &self,
+        conn: u32,
+        peer: EffectivePeer,
+        uuid: u128,
+        name: &str,
+    ) -> Option<Tag> {
         {
             let state = self.admission.lock().unwrap();
             if state.placed.iter().any(|p| p.uuid == uuid)
@@ -196,7 +216,7 @@ impl Shared {
         if self.is_stopping() {
             return Some(translatable(SHUTDOWN, &[]));
         }
-        let gate = self.login_gate(LoginStage::ConfigurationFinished, address, uuid, name);
+        let gate = self.login_gate(LoginStage::ConfigurationFinished, peer.client, uuid, name);
         let bypass = self.bypasses_player_limit(uuid);
         self.eligibility(
             &self.admission.lock().unwrap(),

@@ -162,10 +162,12 @@ impl ServerGame<'_> {
                 .filter(|g| g.participates_online())
                 .filter_map(|g| sunrise_sim::lan::GuestRead::of(g, &records))
                 .map(|g| {
+                    let proxy_peer = g.proxy_peer();
                     let mut status = player_status(
                         &g.name,
                         g.uuid,
                         g.ip_address(),
+                        proxy_peer.as_deref(),
                         g.latency.load(Ordering::Relaxed),
                         &g.dimension,
                         g.position(),
@@ -207,19 +209,25 @@ fn server_mods() -> Value {
 fn player_status(
     name: &str,
     uuid: u128,
-    address: &str,
+    client_ip: &str,
+    proxy_peer: Option<&str>,
     ping_ms: i32,
     dimension: &str,
     position: [f64; 3],
 ) -> Value {
-    json!({
+    let mut status = json!({
         "name": name,
         "uuid": sunrise_protocol::crypto::uuid_string(uuid),
-        "address": address,
+        "address": client_ip,
+        "client_ip": client_ip,
         "ping_ms": ping_ms,
         "dimension": dimension,
         "position": position,
-    })
+    });
+    if let Some(peer) = proxy_peer {
+        status["proxy_peer"] = json!(peer);
+    }
+    status
 }
 
 #[cfg(test)]
@@ -268,6 +276,7 @@ mod tests {
                 "Alex",
                 1,
                 "203.0.113.7",
+                None,
                 42,
                 "minecraft:the_nether",
                 [1.5, 64.0, -2.25]
@@ -276,10 +285,27 @@ mod tests {
                 "name": "Alex",
                 "uuid": "00000000-0000-0000-0000-000000000001",
                 "address": "203.0.113.7",
+                "client_ip": "203.0.113.7",
                 "ping_ms": 42,
                 "dimension": "minecraft:the_nether",
                 "position": [1.5, 64.0, -2.25],
             })
         );
+    }
+
+    #[test]
+    fn player_status_separates_proxy_peer_from_client_ip() {
+        let status = player_status(
+            "Alex",
+            1,
+            "203.0.113.7",
+            Some("127.0.0.1"),
+            42,
+            "minecraft:overworld",
+            [0.0, 64.0, 0.0],
+        );
+        assert_eq!(status["address"], "203.0.113.7");
+        assert_eq!(status["client_ip"], "203.0.113.7");
+        assert_eq!(status["proxy_peer"], "127.0.0.1");
     }
 }

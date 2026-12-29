@@ -58,16 +58,7 @@ impl Bucket {
 
 /// Addresses are counted by IPv4 address and by IPv6 /64 (one home).
 pub fn address_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => {
-                let s = v6.segments();
-                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-            }
-        },
-        v4 => v4,
-    }
+    sunrise_platform::net::address_limit_key(ip)
 }
 
 #[derive(Clone, Debug)]

@@ -498,7 +498,7 @@ mod tests {
                 brand: "sunrise".into(),
                 sender: super::super::PlayerSender::new(tx, Default::default()),
                 latency: Default::default(),
-                address: "127.0.0.1:25565".parse().unwrap(),
+                peer: crate::lan::EffectivePeer::direct("127.0.0.1:25565".parse().unwrap()),
                 expected: false,
             },
             conn as i32 + 10,

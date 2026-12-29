@@ -1022,7 +1022,7 @@ pub(in crate::game) mod tab_list_tests {
                 brand: "test".into(),
                 sender: PlayerSender::new(tx, Arc::default()),
                 latency: Arc::new(AtomicI32::new(42)),
-                address: "127.0.0.1:25565".parse().unwrap(),
+                peer: sunrise_sim::lan::EffectivePeer::direct("127.0.0.1:25565".parse().unwrap()),
                 expected: false,
             },
             uuid as i32,

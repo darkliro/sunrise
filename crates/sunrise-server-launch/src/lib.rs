@@ -159,13 +159,23 @@ pub fn engine(supervisor: &Path, dir: &Path) -> Result<Engine, EngineCommandErro
         resources::Selection::Ready(path) => (path, false),
         resources::Selection::NeedsPreparation(path) => (path, true),
     };
-    let command =
-        command(&program, &resources, dir, config.engine.low_memory).map_err(|source| {
-            EngineCommandError::Io {
-                path: dir.to_owned(),
-                source,
-            }
-        })?;
+    for warning in config.warnings() {
+        eprintln!("server.toml: WARN: {warning}");
+    }
+    let transfers = config.transfer.engine_arg();
+    let proxy = config.proxy.engine_arg();
+    let command = command_with_settings(
+        &program,
+        &resources,
+        dir,
+        config.engine.low_memory,
+        transfers.as_deref(),
+        proxy.as_deref(),
+    )
+    .map_err(|source| EngineCommandError::Io {
+        path: dir.to_owned(),
+        source,
+    })?;
     let resources = std::path::absolute(&resources).map_err(|source| EngineCommandError::Io {
         path: resources.clone(),
         source,
@@ -198,6 +208,18 @@ pub fn command_with_transfers(
     low_memory: bool,
     transfers: Option<&str>,
 ) -> std::io::Result<Command> {
+    command_with_settings(program, resources, dir, low_memory, transfers, None)
+}
+
+/// The supervisor command with optional transfer and proxy settings, placed before vanilla's server arguments.
+pub fn command_with_settings(
+    program: &Path,
+    resources: &Path,
+    dir: &Path,
+    low_memory: bool,
+    transfers: Option<&str>,
+    proxy: Option<&str>,
+) -> std::io::Result<Command> {
     // The game runs in the server folder, so a folder given relative to ours (`--dir srv`) would put its
     // control endpoint in `srv/srv/.sunrise`, which doesn't exist.
     let dir = std::path::absolute(dir)?;
@@ -210,6 +232,9 @@ pub fn command_with_transfers(
         .arg(control_path(&dir));
     if let Some(transfers) = transfers {
         command.arg("--transfers").arg(transfers);
+    }
+    if let Some(proxy) = proxy {
+        command.arg("--proxy").arg(proxy);
     }
     command
         .args(["--dedicated", "--nogui"])

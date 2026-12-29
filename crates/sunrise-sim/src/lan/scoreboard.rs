@@ -511,7 +511,7 @@ mod tests {
                 brand: String::new(),
                 sender: PlayerSender::new(tx, Arc::default()),
                 latency: Arc::default(),
-                address: "127.0.0.1:1".parse().unwrap(),
+                peer: crate::lan::EffectivePeer::direct("127.0.0.1:1".parse().unwrap()),
                 expected: false,
             },
             conn as i32,

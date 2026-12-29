@@ -12,7 +12,7 @@ pub trait Hooks {
     /// `Utf8String.read` applies only to decoding, not to a listener's rewrite.
     /// `requested_port`, `protocol_version` and `peer_ip` are the handshake's own values: each
     /// listener gets its own event with them, so no listener changes what the next one reads.
-    /// `peer_ip` is the numeric transport address without a port, or `None` for an
+    /// `peer_ip` is the numeric effective client address without a port, or `None` for an
     /// integrated server's memory connection. Rewriting the host does not change the
     /// peer address or bypass the normal login checks.
     ///

@@ -71,6 +71,7 @@ pub fn spawn(
     parallel_tick: bool,
     droppable: (u32, u32),
     transfers: Option<&str>,
+    proxy: Option<&str>,
 ) -> std::io::Result<Child> {
     command(
         program,
@@ -80,6 +81,7 @@ pub fn spawn(
         parallel_tick,
         droppable,
         transfers,
+        proxy,
     )?
     .spawn()
 }
@@ -93,9 +95,10 @@ fn command(
     parallel_tick: bool,
     droppable: (u32, u32),
     transfers: Option<&str>,
+    proxy: Option<&str>,
 ) -> std::io::Result<Command> {
-    let mut command = sunrise_server_launch::command_with_transfers(
-        program, resources, dir, low_memory, transfers,
+    let mut command = sunrise_server_launch::command_with_settings(
+        program, resources, dir, low_memory, transfers, proxy,
     )?;
     // `[engine] parallel_tick`: the game's switch, for a host that cannot set its environment. Off leaves
     // the variable alone, so one the operator set still works.
@@ -236,6 +239,7 @@ mod tests {
                 false,
                 (0, 0),
                 None,
+                None,
             )
             .unwrap();
             command
@@ -259,6 +263,7 @@ mod tests {
                 parallel_tick,
                 (0, 0),
                 None,
+                None,
             )
             .unwrap();
             command
@@ -280,6 +285,7 @@ mod tests {
             false,
             false,
             (1000, 0),
+            None,
             None,
         )
         .unwrap();
@@ -311,6 +317,7 @@ mod tests {
                 false,
                 (0, 0),
                 transfers,
+                None,
             )
             .unwrap();
             command
@@ -323,6 +330,33 @@ mod tests {
         let at = on.iter().position(|a| a == "--transfers").unwrap();
         assert_eq!(on[at + 1], "expect_seconds=10");
         // Before `--dedicated`: what follows it is vanilla's server arguments.
+        assert!(at < on.iter().position(|a| a == "--dedicated").unwrap());
+    }
+
+    #[test]
+    fn proxy_settings_reach_the_game_only_when_they_are_on() {
+        let dir = std::env::temp_dir();
+        let args = |proxy: Option<&str>| {
+            let command = command(
+                Path::new("sunrise-client"),
+                &dir,
+                &dir,
+                false,
+                false,
+                (0, 0),
+                None,
+                proxy,
+            )
+            .unwrap();
+            command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(!args(None).iter().any(|a| a == "--proxy"));
+        let on = args(Some("proxy_protocol=v1"));
+        let at = on.iter().position(|a| a == "--proxy").unwrap();
+        assert_eq!(on[at + 1], "proxy_protocol=v1");
         assert!(at < on.iter().position(|a| a == "--dedicated").unwrap());
     }
 
@@ -386,6 +420,7 @@ mod tests {
                 false,
                 false,
                 (0, 0),
+                None,
                 None,
             ) {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {

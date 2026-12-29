@@ -117,7 +117,7 @@ fn join_guest(game: &mut sunrise_gameplay::game::ServerGame<'_>, conn: u32) -> m
             brand: String::new(),
             sender: PlayerSender::new(tx, Arc::default()),
             latency: Arc::new(AtomicI32::new(0)),
-            address: "127.0.0.1:1".parse().unwrap(),
+            peer: sunrise_sim::lan::EffectivePeer::direct("127.0.0.1:1".parse().unwrap()),
             expected: false,
         },
         conn as i32,

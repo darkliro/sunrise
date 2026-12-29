@@ -294,7 +294,7 @@ impl crate::game::ServerGame<'_> {
                 .map(|g| g.ip_address().to_owned())
         };
         let ip = if is_ip {
-            Some(target)
+            Some(sunrise_core::net::canonical_ip_text(&target))
         } else {
             address(&target)
         };
@@ -311,7 +311,7 @@ impl crate::game::ServerGame<'_> {
             .map(|h| {
                 h.hub
                     .online_players()
-                    .filter(|g| g.ip_address() == ip)
+                    .filter(|g| sunrise_core::net::canonical_ip_text(g.ip_address()) == ip)
                     .map(|g| (g.uuid, g.name.clone()))
                     .collect()
             })

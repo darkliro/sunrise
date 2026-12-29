@@ -2,8 +2,9 @@
 //! player state (inventory, health, game mode) that the host's gameplay code
 //! operates on when it acts for them.
 use super::{
-    BodyParts, BodyPartsRef, GuestRead, HealthApply, Joined, ModePartsRef, PlayerKey, PlayerParts,
-    PlayerPartsRef, PlayerSender, ProgressPartsRef, entity::Tracker, track::ConnIncarnation,
+    BodyParts, BodyPartsRef, EffectivePeer, GuestRead, HealthApply, Joined, ModePartsRef,
+    PlayerKey, PlayerParts, PlayerPartsRef, PlayerSender, ProgressPartsRef, entity::Tracker,
+    track::ConnIncarnation,
 };
 use crate::item_sync::net_stack::network_stack_projecting;
 pub use crate::item_sync::net_stack::{
@@ -140,7 +141,7 @@ struct GuestInit {
     brand: String,
     sender: PlayerSender,
     latency: Arc<AtomicI32>,
-    address: SocketAddr,
+    peer: EffectivePeer,
     expected: bool,
 }
 
@@ -202,7 +203,7 @@ pub struct Guest {
     pub conn: u32,
     /// Minted when this connection was admitted: a reused `conn` number never carries it again.
     incarnation: ConnIncarnation,
-    address: SocketAddr,
+    peer: EffectivePeer,
     ip_address: String,
     /// The hub tick of the player's last action (ServerPlayer.lastActionTime),
     /// for player-idle-timeout.
@@ -530,14 +531,25 @@ impl<'a> LiveGuestView<'a> {
 }
 
 impl Guest {
-    /// The client's socket address, including the port.
+    /// The client's effective socket address, including the port.
     pub fn address(&self) -> SocketAddr {
-        self.address
+        self.peer.client
     }
 
-    /// The client's IP address as text, without the port.
+    /// The accepted socket's raw peer and effective client address.
+    pub fn peer(&self) -> EffectivePeer {
+        self.peer
+    }
+
+    /// The client's effective IP address as text, without the port.
     pub fn ip_address(&self) -> &str {
         &self.ip_address
+    }
+
+    /// The proxy's canonical IP when the connection arrived through a proxy.
+    pub fn proxy_peer(&self) -> Option<String> {
+        (self.peer.provenance != super::PeerProvenance::Direct)
+            .then(|| sunrise_core::net::unmap_ip(self.peer.raw_peer.ip()).to_string())
     }
 
     /// `PlayerChunkSender.onChunkBatchReceivedByClient`: a batch acknowledged, with the chunks a
@@ -557,8 +569,13 @@ impl Guest {
 
     /// Replaces the address and keeps its cached IP text in sync.
     pub fn set_address(&mut self, address: SocketAddr) {
-        self.address = address;
-        self.ip_address = address.ip().to_string();
+        self.set_peer(EffectivePeer::direct(address));
+    }
+
+    /// Replaces the effective peer and refreshes its cached IP text.
+    pub fn set_peer(&mut self, peer: EffectivePeer) {
+        self.peer = peer;
+        self.ip_address = sunrise_core::net::unmap_ip(self.peer.client.ip()).to_string();
     }
 
     /// `ServerPlayer.nextContainerCounter`: advance the window counter to `counter % 100 + 1`
@@ -691,7 +708,7 @@ impl Guest {
             brand,
             sender,
             latency,
-            address,
+            peer,
             expected,
         } = j;
         Self::with_defaults(
@@ -706,7 +723,7 @@ impl Guest {
                 brand,
                 sender,
                 latency,
-                address,
+                peer,
                 expected,
             },
             entity_id,
@@ -732,7 +749,7 @@ impl Guest {
             brand: String::new(),
             sender: PlayerSender::disabled(),
             latency: Arc::default(),
-            address: ([0, 0, 0, 0], 0).into(),
+            peer: EffectivePeer::direct(([0, 0, 0, 0], 0).into()),
             expected: false,
         };
         let mut guest = Self::with_defaults(player, GuestKind::Fake, init, entity_id, position, 2);
@@ -835,8 +852,8 @@ impl Guest {
             kind,
             conn: j.conn,
             incarnation: j.sender.incarnation(),
-            address: j.address,
-            ip_address: j.address.ip().to_string(),
+            peer: j.peer,
+            ip_address: sunrise_core::net::unmap_ip(j.peer.client.ip()).to_string(),
             last_action_tick: 0,
             chat_index: 0,
             chain: Default::default(),
@@ -1414,7 +1431,7 @@ mod tests {
                 brand: String::new(),
                 sender: PlayerSender::new(tx, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
                 latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:1".parse().unwrap(),
+                peer: crate::lan::EffectivePeer::direct("127.0.0.1:1".parse().unwrap()),
                 expected: false,
             },
             1,
@@ -1508,6 +1525,24 @@ mod tests {
         let _ = guest.next_menu_window(&mut player);
         assert!(guest.inventory_attachments.is_none());
         assert!(guest.menu_attachments_mut(0, replaced).is_none());
+    }
+
+    #[test]
+    fn effective_peer_keeps_the_proxy_separate_from_the_canonical_client_ip() {
+        let (mut guest, _slab) = guest_at([0.5, 64.0, 0.5]);
+        guest.set_peer(crate::lan::EffectivePeer::new(
+            "127.0.0.1:51000".parse().unwrap(),
+            "[::ffff:203.0.113.7]:40000".parse().unwrap(),
+            crate::lan::PeerProvenance::ProxyProtocol,
+        ));
+        assert_eq!(guest.ip_address(), "203.0.113.7");
+        assert_eq!(guest.proxy_peer().as_deref(), Some("127.0.0.1"));
+        assert_eq!(guest.address(), "203.0.113.7:40000".parse().unwrap());
+        assert_eq!(guest.peer().raw_peer, "127.0.0.1:51000".parse().unwrap());
+        assert_eq!(
+            guest.peer().provenance,
+            crate::lan::PeerProvenance::ProxyProtocol
+        );
     }
 
     #[test]
@@ -1848,7 +1883,7 @@ mod tests {
                 brand: "test".into(),
                 sender: PlayerSender::new(tx, Arc::default()),
                 latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:25565".parse().unwrap(),
+                peer: crate::lan::EffectivePeer::direct("127.0.0.1:25565".parse().unwrap()),
                 expected: false,
             },
             2,

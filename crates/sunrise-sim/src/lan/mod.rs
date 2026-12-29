@@ -53,6 +53,7 @@ pub mod player_record;
 pub mod player_shown;
 pub mod player_store;
 pub mod playerdata;
+pub mod proxy_protocol;
 pub mod recipes;
 mod registry_names;
 #[cfg(feature = "state-digest")]
@@ -173,7 +174,7 @@ pub struct Joined {
     pub sender: PlayerSender,
     /// Smoothed keep-alive round trip in milliseconds.
     pub latency: Arc<AtomicI32>,
-    pub address: SocketAddr,
+    pub peer: EffectivePeer,
     /// The login used up an expectation of a proxy's (`player-expect`) when it
     /// started (`arrivals`).
     pub expected: bool,
@@ -213,7 +214,7 @@ impl NetEvent {
                     brand,
                     sender: _,
                     latency: _,
-                    address: _,
+                    peer: _,
                     expected: _,
                 } = joined.as_ref();
                 // sender/latency are shared physical provider state, not this record.
@@ -262,6 +263,45 @@ pub enum LoginStage {
 /// The bans and whitelist refusal for a profile connecting from an address.
 pub type LoginGate =
     Arc<dyn Fn(LoginStage, SocketAddr, u128, &str) -> Option<sunrise_core::nbt::Tag> + Send + Sync>;
+
+/// Where a connection's effective client address came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerProvenance {
+    Direct,
+    ProxyProtocol,
+}
+
+/// The accepted socket's raw peer and the client address policies see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectivePeer {
+    pub raw_peer: SocketAddr,
+    pub client: SocketAddr,
+    pub provenance: PeerProvenance,
+}
+
+impl EffectivePeer {
+    pub fn new(raw_peer: SocketAddr, client: SocketAddr, provenance: PeerProvenance) -> Self {
+        Self {
+            raw_peer,
+            client: SocketAddr::new(sunrise_core::net::unmap_ip(client.ip()), client.port()),
+            provenance,
+        }
+    }
+
+    pub fn direct(peer: SocketAddr) -> Self {
+        Self::new(peer, peer, PeerProvenance::Direct)
+    }
+
+    pub fn limit_key(&self) -> IpAddr {
+        sunrise_core::net::address_limit_key(self.client.ip())
+    }
+}
+
+impl From<SocketAddr> for EffectivePeer {
+    fn from(peer: SocketAddr) -> Self {
+        Self::direct(peer)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct VerifiedSession {
@@ -442,6 +482,10 @@ pub struct NetConfig {
     /// (`arrivals::Transfers`), shared with the hub. A login uses its
     /// expectation up as it starts, once the bans and the whitelist let it in.
     pub arrivals: Option<Arc<std::sync::Mutex<arrivals::Expectations>>>,
+    /// `[proxy]` PROXY protocol mode (`off`, `v1`, `v2` or `v1_v2`).
+    pub proxy_protocol: sunrise_core::net::ProxyProtocol,
+    /// `[proxy]` trusted proxy CIDRs allowed to send PROXY lines.
+    pub trusted_proxies: Vec<sunrise_core::net::IpNet>,
     pub log: Option<NetLog>,
     /// server.properties `resource-pack`: offered to every player during
     /// configuration (a dedicated server's; MinecraftServer.getServerResourcePack).
@@ -518,6 +562,8 @@ impl NetConfig {
             gate: None,
             online: None,
             arrivals: None,
+            proxy_protocol: sunrise_core::net::ProxyProtocol::Off,
+            trusted_proxies: Vec::new(),
             log: None,
             resource_pack: None,
             code_of_conducts: Vec::new(),
@@ -643,7 +689,7 @@ type HandshakeDecision = Result<Intention, String>;
 pub struct Handoff {
     id: u64,
     pub intention: Intention,
-    pub peer_ip: Option<IpAddr>,
+    pub peer: Option<EffectivePeer>,
     reply: Sender<HandshakeDecision>,
 }
 
@@ -697,6 +743,8 @@ pub struct Shared {
     random: Mutex<u64>,
     /// Connections accepted from the network whose thread still runs.
     connections: AtomicUsize,
+    /// Trusted proxy connections still waiting for their PROXY header.
+    pending_proxy_headers: AtomicUsize,
     /// Those connections by address.
     by_address: Mutex<FxHashMap<IpAddr, usize>>, // LOOKUP
     /// Those not playing yet (handshake, status, login, configuration), oldest first.
@@ -1074,6 +1122,7 @@ impl Lan {
             next: AtomicU32::new(1),
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            pending_proxy_headers: AtomicUsize::new(0),
             by_address: Mutex::new(FxHashMap::default()),
             waiting: Mutex::new(Vec::new()),
             next_connection: AtomicU64::new(0),
@@ -1284,6 +1333,9 @@ impl Drop for Lan {
 /// Connections from the network accepted beyond the server's player limit.
 const SPARE_CONNECTIONS: usize = 64;
 
+/// Trusted proxy connections that may wait for their PROXY header at once.
+const MAX_PENDING_PROXY_HEADERS: usize = 64;
+
 /// Connections from one address at once (a household or a school behind one address plays well
 /// under it): past it a new one is closed, so that one machine can't take the places
 /// [`SPARE_CONNECTIONS`] leaves for everyone's logins and server-list pings. Not for a local or
@@ -1324,8 +1376,34 @@ thread_local! {
     static WAITING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+/// A provisional place while a trusted proxy connection sends its PROXY header.
+struct HeaderWait {
+    shared: Arc<Shared>,
+    id: Option<u64>,
+}
+impl Drop for HeaderWait {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.shared
+                .waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|w| w.id != id);
+        }
+        self.shared
+            .pending_proxy_headers
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// An accepted connection, uncounted once its thread ends (or couldn't start).
-struct Counted(Arc<Shared>, IpAddr, u64);
+struct Counted(Arc<Shared>, EffectivePeer, u64);
+impl Counted {
+    fn peer(&self) -> EffectivePeer {
+        self.1
+    }
+}
+
 impl Drop for Counted {
     fn drop(&mut self) {
         self.0
@@ -1334,11 +1412,12 @@ impl Drop for Counted {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|w| w.id != self.2);
         self.0.drop_handoff(self.2);
+        let key = self.1.limit_key();
         let mut by = self.0.by_address.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = by.get_mut(&self.1) {
+        if let Some(n) = by.get_mut(&key) {
             *n -= 1;
             if *n == 0 {
-                by.remove(&self.1);
+                by.remove(&key);
             }
         }
         self.0.connections.fetch_sub(1, Ordering::AcqRel);
@@ -1346,27 +1425,99 @@ impl Drop for Counted {
 }
 
 impl Shared {
-    /// Counts a connection from `ip`, or None when `ip` holds its own most, or the server its
-    /// most and no connection that waits could be closed to make room ([`Shared::make_room`]).
-    fn count(self: &Arc<Self>, ip: IpAddr) -> Option<Counted> {
+    fn reserve_header_wait(&self) -> bool {
+        let mut current = self.pending_proxy_headers.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_PENDING_PROXY_HEADERS {
+                return false;
+            }
+            match self.pending_proxy_headers.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    /// Reserves a provisional header-wait slot for a trusted proxy connection.
+    #[cfg(test)]
+    fn try_header_wait(self: &Arc<Self>) -> Option<HeaderWait> {
+        self.reserve_header_wait().then(|| HeaderWait {
+            shared: self.clone(),
+            id: None,
+        })
+    }
+
+    /// Reserves a provisional header-wait slot and lists the socket for make_room.
+    fn begin_header_wait(self: &Arc<Self>, stream: &TcpStream) -> Option<HeaderWait> {
+        if !self.reserve_header_wait() {
+            return None;
+        }
+        let mut wait = HeaderWait {
+            shared: self.clone(),
+            id: None,
+        };
+        if let Ok(stream) = stream.try_clone() {
+            let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
+            wait.shared
+                .waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Waiting {
+                    id,
+                    since: Instant::now(),
+                    stream,
+                });
+            wait.id = Some(id);
+        }
+        Some(wait)
+    }
+
+    /// Whether `ip` is an immediate peer allowed to send a PROXY header.
+    fn trusted_proxy(&self, ip: IpAddr) -> bool {
+        self.config
+            .trusted_proxies
+            .iter()
+            .any(|net| net.contains(ip))
+    }
+
+    /// Counts a connection from `peer`, or None when its address holds its own most, or the
+    /// server its most and no connection that waits could be closed to make room
+    /// ([`Shared::make_room`]).
+    fn count_peer(self: &Arc<Self>, peer: EffectivePeer) -> Option<Counted> {
+        let key = peer.limit_key();
         let most = self.max_players().saturating_add(SPARE_CONNECTIONS);
-        // LOOKUP
-        let here = |by: &FxHashMap<IpAddr, usize>| by.get(&ip).copied().unwrap_or(0);
-        let by = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
-        if here(&by) >= PER_ADDRESS && !shared_address(ip) {
-            return None;
+        let mut made_room = false;
+        loop {
+            // LOOKUP
+            let mut by = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
+            let here = by.get(&key).copied().unwrap_or(0);
+            if here >= PER_ADDRESS && !shared_address(key) {
+                return None;
+            }
+            if self.connections.load(Ordering::Acquire) >= most && !made_room {
+                // make_room logs, which reads by_address: never call it holding that lock.
+                drop(by);
+                if !self.make_room() {
+                    return None;
+                }
+                made_room = true;
+                continue;
+            }
+            by.insert(key, here + 1);
+            self.connections.fetch_add(1, Ordering::AcqRel);
+            let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
+            return Some(Counted(self.clone(), peer, id));
         }
-        // make_room logs, which reads by_address: never call it holding that lock.
-        drop(by);
-        if self.connections.load(Ordering::Acquire) >= most && !self.make_room() {
-            return None;
-        }
-        let mut by = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
-        let n = here(&by) + 1;
-        by.insert(ip, n);
-        self.connections.fetch_add(1, Ordering::AcqRel);
-        let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
-        Some(Counted(self.clone(), ip, id))
+    }
+
+    #[cfg(test)]
+    fn count(self: &Arc<Self>, ip: IpAddr) -> Option<Counted> {
+        self.count_peer(EffectivePeer::direct(SocketAddr::new(ip, 0)))
     }
 
     /// Waits for the server tick's decision on connection `id`'s `intention`: None when the
@@ -1375,7 +1526,7 @@ impl Shared {
         &self,
         id: u64,
         intention: Intention,
-        peer_ip: Option<IpAddr>,
+        peer: Option<EffectivePeer>,
     ) -> Option<HandshakeDecision> {
         let (reply, decision) = channel();
         {
@@ -1391,7 +1542,7 @@ impl Shared {
             handoffs.push(Handoff {
                 id,
                 intention,
-                peer_ip,
+                peer,
                 reply,
             });
         }
@@ -1509,11 +1660,29 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: &AtomicBool) {
     while !shared.stop.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, addr)) => {
+                if shared.config.proxy_protocol.is_enabled() {
+                    // Untrusted peers are closed before reading a byte and take no slot.
+                    if !shared.trusted_proxy(addr.ip()) {
+                        drop(stream);
+                        continue;
+                    }
+                    let Some(header_wait) = shared.begin_header_wait(&stream) else {
+                        drop(stream);
+                        continue;
+                    };
+                    let shared = shared.clone();
+                    let _ = std::thread::Builder::new()
+                        .stack_size(sunrise_threads::GAME_THREAD_STACK_BYTES)
+                        .name("sunrise-lan-proxy".into())
+                        .spawn(move || handle_proxied(stream, addr, shared, header_wait));
+                    continue;
+                }
                 // A thread a connection, where vanilla's Netty has a few for all: past the players
                 // the server takes and [`SPARE_CONNECTIONS`] more (logins, server-list pings), a
                 // new one is closed at once, so that a flood of sockets can't use up the threads a
                 // container allows and crash the server.
-                let Some(counted) = shared.count(addr.ip()) else {
+                let peer = EffectivePeer::direct(addr);
+                let Some(counted) = shared.count_peer(peer) else {
                     drop(stream);
                     shared.turned_away();
                     continue;
@@ -1525,7 +1694,7 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: &AtomicBool) {
                     .name("sunrise-lan-conn".into())
                     .spawn(move || {
                         WAITING.set(Some(counted.2));
-                        handle(stream, addr, counted);
+                        handle(stream, peer, counted);
                     });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1535,14 +1704,50 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: &AtomicBool) {
         }
     }
 }
-fn handle(stream: TcpStream, addr: SocketAddr, counted: Counted) {
+fn handle(stream: TcpStream, peer: EffectivePeer, counted: Counted) {
     let _ = stream.set_nonblocking(false);
     let shared = counted.0.clone();
-    if let Err(e) = conn::serve(stream, addr, shared, counted)
+    if let Err(e) = conn::serve(stream, peer, shared, counted)
         && std::env::var_os("SUNRISE_NET_DEBUG").is_some()
     {
-        log::warn!("[lan] {addr}: {e}");
+        log::warn!("[lan] {}: {e}", peer.raw_peer);
     }
+}
+
+/// Consumes the PROXY header from a trusted peer before the 0xFE peek and
+/// `Connection::from_stream`, then counts the forwarded client address.
+fn handle_proxied(
+    mut stream: TcpStream,
+    raw_peer: SocketAddr,
+    shared: Arc<Shared>,
+    header_wait: HeaderWait,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(proxy_protocol::HEADER_TIMEOUT));
+    let header = match proxy_protocol::read_header(&mut stream, shared.config.proxy_protocol) {
+        Ok(header) => header,
+        Err(e) => {
+            if std::env::var_os("SUNRISE_NET_DEBUG").is_some() {
+                log::warn!("[lan] {raw_peer}: {e}");
+            }
+            return;
+        }
+    };
+    drop(header_wait);
+    let _ = stream.set_read_timeout(None);
+    let (client, provenance) = match header {
+        proxy_protocol::ProxyHeader::Tcp { source, .. } => (source, PeerProvenance::ProxyProtocol),
+        proxy_protocol::ProxyHeader::Unknown => (raw_peer, PeerProvenance::Direct),
+    };
+    let peer = EffectivePeer::new(raw_peer, client, provenance);
+    let Some(counted) = shared.count_peer(peer) else {
+        drop(stream);
+        shared.turned_away();
+        return;
+    };
+    shared.wait(&counted, &stream);
+    WAITING.set(Some(counted.2));
+    handle(stream, peer, counted);
 }
 
 /// HttpUtil.getAvailablePort: a free local port.
@@ -1586,7 +1791,10 @@ mod tests {
     use super::conn::MEMORY_ADDRESS;
     use super::*;
     use crate::data_map_net::LocalDataMaps;
-    use std::{io::Read, time::Instant};
+    use std::{
+        io::{Read, Write},
+        time::Instant,
+    };
 
     /// A hook that answers an official reason; [`ORIGIN_ASKS`] counts the times it was asked.
     struct Origin(&'static str);
@@ -2027,5 +2235,346 @@ mod tests {
         assert!(shared.waiting.lock().unwrap().is_empty());
         drop((held, newcomer));
         assert_eq!(shared.connections.load(Ordering::Acquire), 0);
+    }
+
+    fn proxy_config(mode: sunrise_core::net::ProxyProtocol, trusted: &str) -> NetConfig {
+        NetConfig {
+            proxy_protocol: mode,
+            trusted_proxies: vec![sunrise_core::net::IpNet::parse(trusted).unwrap()],
+            ..NetConfig::loopback(0, "Proxy".into(), 8)
+        }
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "condition was not met in time");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn proxy_v1_uses_forwarded_address_and_preserves_legacy_ping() {
+        let config = proxy_config(sunrise_core::net::ProxyProtocol::V1V2, "127.0.0.0/8");
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", lan.port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"PROXY TCP4 203.0.113.7 10.0.0.1 51000 7000\r\n")
+            .unwrap();
+        wait_until(|| {
+            lan.shared
+                .by_address
+                .lock()
+                .unwrap()
+                .contains_key(&"203.0.113.7".parse::<IpAddr>().unwrap())
+        });
+        client.write_all(&[0xFE]).unwrap();
+        let mut response = [0u8; 2];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(response[0], 0xFF);
+        drop(client);
+        wait_until(|| lan.shared.connections.load(Ordering::Acquire) == 0);
+        assert_eq!(lan.shared.pending_proxy_headers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn proxy_v2_local_uses_real_peer_and_trailing_bytes_survive() {
+        let config = proxy_config(sunrise_core::net::ProxyProtocol::V1V2, "127.0.0.0/8");
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let mut payload = vec![203, 0, 113, 7, 10, 0, 0, 1];
+        payload.extend_from_slice(&51000u16.to_be_bytes());
+        payload.extend_from_slice(&7000u16.to_be_bytes());
+        let mut header = proxy_protocol::V2_SIGNATURE.to_vec();
+        header.extend_from_slice(&[0x20, 0x11]);
+        header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        header.extend_from_slice(&payload);
+        let mut client = TcpStream::connect(("127.0.0.1", lan.port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(&header).unwrap();
+        wait_until(|| {
+            lan.shared
+                .by_address
+                .lock()
+                .unwrap()
+                .contains_key(&"127.0.0.1".parse::<IpAddr>().unwrap())
+        });
+        let addresses = lan.shared.by_address.lock().unwrap();
+        assert!(!addresses.contains_key(&"203.0.113.7".parse::<IpAddr>().unwrap()));
+        drop(addresses);
+        client.write_all(&[0xFE]).unwrap();
+        let mut response = [0u8; 2];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(response[0], 0xFF);
+        drop(client);
+        wait_until(|| lan.shared.connections.load(Ordering::Acquire) == 0);
+    }
+
+    #[test]
+    fn ipv6_addresses_share_the_slash_64_bucket() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "V6".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let a = ip("2001:db8:1:2:aaaa::1");
+        let b = ip("2001:db8:1:2:bbbb::2");
+        let c = ip("2001:db8:1:3::1");
+        let one: Vec<Counted> = (0..PER_ADDRESS)
+            .map(|_| lan.shared.count(a).unwrap())
+            .collect();
+        assert!(lan.shared.count(a).is_none());
+        assert!(lan.shared.count(b).is_none());
+        assert!(lan.shared.count(c).is_some());
+        let mapped = ip("::ffff:203.0.113.7");
+        let v4 = ip("203.0.113.7");
+        let mapped_held: Vec<Counted> = (0..PER_ADDRESS)
+            .map(|_| lan.shared.count(mapped).unwrap())
+            .collect();
+        assert!(lan.shared.count(v4).is_none());
+        assert!(
+            lan.shared
+                .by_address
+                .lock()
+                .unwrap()
+                .contains_key(&ip("2001:db8:1:2::"))
+        );
+        drop((one, mapped_held));
+        assert!(lan.shared.by_address.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proxy_header_wait_is_provisional_and_make_room_closes_it() {
+        let config = proxy_config(sunrise_core::net::ProxyProtocol::V1, "127.0.0.0/8");
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        lan.shared.set_max_players(0);
+        let mut client = TcpStream::connect(("127.0.0.1", lan.port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        wait_until(|| lan.shared.pending_proxy_headers.load(Ordering::Acquire) == 1);
+        assert_eq!(lan.shared.connections.load(Ordering::Acquire), 0);
+        assert!(lan.shared.by_address.lock().unwrap().is_empty());
+        wait_until(|| !lan.shared.waiting.lock().unwrap().is_empty());
+        lan.shared.waiting.lock().unwrap()[0].since -= MAKE_ROOM_AFTER * 2;
+        let shared_peer = EffectivePeer::direct("127.0.0.1:1234".parse().unwrap());
+        let held: Vec<Counted> = (0..(lan.shared.max_players() + SPARE_CONNECTIONS))
+            .map(|_| lan.shared.count_peer(shared_peer).unwrap())
+            .collect();
+        let newcomer = lan.shared.count_peer(shared_peer).unwrap();
+        let mut byte = [0u8; 1];
+        let read = client.read(&mut byte);
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "header wait not closed: {read:?}"
+        );
+        wait_until(|| lan.shared.pending_proxy_headers.load(Ordering::Acquire) == 0);
+        assert!(lan.shared.waiting.lock().unwrap().is_empty());
+        drop((held, newcomer));
+        wait_until(|| lan.shared.connections.load(Ordering::Acquire) == 0);
+        assert!(lan.shared.by_address.lock().unwrap().is_empty());
+        assert!(lan.shared.waiting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proxy_v1_ipv6_forwarded_address_uses_slash_64_key() {
+        let config = proxy_config(sunrise_core::net::ProxyProtocol::V1V2, "127.0.0.0/8");
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", lan.port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"PROXY TCP6 2001:db8:1:2:abcd::1 2001:db8::2 51000 7000\r\n")
+            .unwrap();
+        let key = "2001:db8:1:2::".parse::<IpAddr>().unwrap();
+        wait_until(|| lan.shared.by_address.lock().unwrap().contains_key(&key));
+        assert!(
+            !lan.shared
+                .by_address
+                .lock()
+                .unwrap()
+                .contains_key(&"2001:db8:1:2:abcd::1".parse::<IpAddr>().unwrap())
+        );
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(client);
+        wait_until(|| {
+            lan.shared.connections.load(Ordering::Acquire) == 0
+                && lan.shared.pending_proxy_headers.load(Ordering::Acquire) == 0
+        });
+        assert!(lan.shared.by_address.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proxy_login_gate_and_log_use_effective_canonical_client_ip() {
+        use sunrise_protocol::{
+            connection::Connection,
+            crypto::offline_uuid,
+            packets::{handshake, login},
+        };
+        let seen = Arc::new(Mutex::new(Vec::<SocketAddr>::new()));
+        let seen_gate = seen.clone();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let into = lines.clone();
+        let config = NetConfig {
+            proxy_protocol: sunrise_core::net::ProxyProtocol::V1V2,
+            trusted_proxies: vec![sunrise_core::net::IpNet::parse("127.0.0.0/8").unwrap()],
+            gate: Some(Arc::new(move |stage, addr, _, _| {
+                if stage == LoginStage::Verification {
+                    seen_gate.lock().unwrap().push(addr);
+                    return Some(sunrise_protocol::text::translatable(
+                        "multiplayer.disconnect.banned",
+                        &[],
+                    ));
+                }
+                None
+            })),
+            log: Some(NetLog {
+                write: Arc::new(move |_, _, line| into.lock().unwrap().push(line.to_owned())),
+                lang: Arc::new(Default::default()),
+                log_ips: true,
+            }),
+            ..NetConfig::loopback(0, "Proxy login".into(), 8)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", lan.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"PROXY TCP6 ::ffff:203.0.113.7 ::1 51000 25565\r\n")
+            .unwrap();
+        let mut client = Connection::from_stream(stream).unwrap();
+        client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .send(
+                &handshake::Serverbound::Intention(handshake::Intention {
+                    protocol: sunrise_protocol::PROTOCOL_VERSION,
+                    host: "localhost".into(),
+                    port: lan.port,
+                    intent: handshake::LOGIN,
+                })
+                .encode(),
+            )
+            .unwrap();
+        client
+            .send(
+                &login::Serverbound::Hello(login::ServerHello {
+                    name: "Alex".into(),
+                    uuid: offline_uuid("Alex"),
+                })
+                .encode(),
+            )
+            .unwrap();
+        wait_until(|| !seen.lock().unwrap().is_empty());
+        assert_eq!(
+            seen.lock().unwrap()[0],
+            "203.0.113.7:51000".parse::<SocketAddr>().unwrap()
+        );
+        wait_until(|| {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("203.0.113.7:51000"))
+        });
+        let logged = lines.lock().unwrap().join("\n");
+        assert!(!logged.contains("127.0.0.1"), "{logged}");
+        drop(client);
+        wait_until(|| lan.shared.connections.load(Ordering::Acquire) == 0);
+    }
+
+    #[test]
+    fn proxy_off_never_parses_a_header() {
+        let config = NetConfig {
+            announce: false,
+            ..NetConfig::loopback(0, "Proxy off".into(), 8)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", lan.port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"PROXY TCP4 203.0.113.7 10.0.0.1 51000 7000\r\n\xFE")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = [0u8; 1];
+        let read = client.read(&mut response);
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "off mode parsed a PROXY header: {read:?}"
+        );
+        wait_until(|| lan.shared.connections.load(Ordering::Acquire) == 0);
+    }
+
+    #[test]
+    fn proxy_untrusted_peer_is_closed_unanswered_without_a_slot() {
+        let config = proxy_config(sunrise_core::net::ProxyProtocol::V1V2, "10.0.0.0/8");
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", lan.port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"PROXY TCP4 203.0.113.7 10.0.0.1 51000 7000\r\n")
+            .unwrap();
+        let mut response = [0u8; 1];
+        let read = client.read(&mut response);
+        assert!(
+            match &read {
+                Ok(n) => *n == 0,
+                Err(e) => !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ),
+            },
+            "untrusted peer was not closed: {read:?}"
+        );
+        assert_eq!(lan.shared.connections.load(Ordering::Acquire), 0);
+        assert_eq!(lan.shared.pending_proxy_headers.load(Ordering::Acquire), 0);
+        assert!(lan.shared.by_address.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proxy_header_wait_cap_and_cleanup_on_eof_and_bad_headers() {
+        let config = proxy_config(sunrise_core::net::ProxyProtocol::V1, "127.0.0.0/8");
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let waits: Vec<HeaderWait> = (0..MAX_PENDING_PROXY_HEADERS)
+            .map(|_| lan.shared.try_header_wait().unwrap())
+            .collect();
+        assert!(lan.shared.try_header_wait().is_none());
+        assert_eq!(
+            lan.shared.pending_proxy_headers.load(Ordering::Acquire),
+            MAX_PENDING_PROXY_HEADERS
+        );
+        drop(waits);
+        assert_eq!(lan.shared.pending_proxy_headers.load(Ordering::Acquire), 0);
+
+        for close_after in [
+            None,
+            Some(&b"PROXY TCP4 203.0.113.7 2001:db8::1 1 2\r\n"[..]),
+        ] {
+            let mut client = TcpStream::connect(("127.0.0.1", lan.port)).unwrap();
+            if let Some(bytes) = close_after {
+                client.write_all(bytes).unwrap();
+            }
+            client.shutdown(std::net::Shutdown::Both).unwrap();
+            drop(client);
+            wait_until(|| {
+                lan.shared.pending_proxy_headers.load(Ordering::Acquire) == 0
+                    && lan.shared.connections.load(Ordering::Acquire) == 0
+            });
+            assert!(lan.shared.by_address.lock().unwrap().is_empty());
+        }
     }
 }

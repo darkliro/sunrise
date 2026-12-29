@@ -184,23 +184,6 @@ struct Limits {
     refused: Duration,
 }
 
-/// What a connection is counted under: its IPv4 address (an IPv4-mapped IPv6 one as that), or an IPv6
-/// address's /64, which one home or host holds whole, so addresses rotated inside it don't get
-/// fresh places.
-fn limit_key(address: std::net::IpAddr) -> std::net::IpAddr {
-    use std::net::{IpAddr, Ipv6Addr};
-    match address {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => {
-                let s = v6.segments();
-                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-            }
-        },
-        v4 => v4,
-    }
-}
-
 /// Frees a connection's place when its thread ends.
 /// A connection's place: one of the [`Limits::clients`], and one of its address's [`PER_ADDRESS`].
 struct Place {
@@ -216,7 +199,7 @@ impl Place {
         address: std::net::IpAddr,
         clients: usize,
     ) -> Option<Self> {
-        let address = limit_key(address);
+        let address = sunrise_platform::net::address_limit_key(address);
         let mut per = per_address.lock().unwrap_or_else(|e| e.into_inner());
         let mine = per.entry(address).or_default();
         if *mine >= PER_ADDRESS {

@@ -1002,7 +1002,7 @@ pub mod audience_tests {
                 brand: String::new(),
                 sender: PlayerSender::new(tx, Arc::default()),
                 latency: Arc::default(),
-                address: ([127, 0, 0, 1], 1).into(),
+                peer: sunrise_sim::lan::EffectivePeer::direct(([127, 0, 0, 1], 1).into()),
                 expected: false,
             },
             1,

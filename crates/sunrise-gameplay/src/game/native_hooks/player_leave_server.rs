@@ -11,12 +11,9 @@ impl ServerGame<'_> {
         }
         // A held player was recorded as joined at its login: it leaves too.
         if self.common.is_dedicated_server() && (guest.joined() || guest.held) {
-            crate::game::dedicated::events::record(
-                "leave",
-                &guest.name,
-                guest.uuid,
-                serde_json::json!({ "reason": guest.left_reason }),
-            );
+            let mut fields = crate::game::dedicated::events::ip_fields(guest);
+            fields["reason"] = serde_json::json!(guest.left_reason);
+            crate::game::dedicated::events::record("leave", &guest.name, guest.uuid, fields);
             if guest.held && !guest.joined() {
                 // Never announced, so no "left the game" either.
                 crate::game::dedicated::log(

@@ -425,7 +425,7 @@ pub(crate) mod tests {
                     brand: "sunrise".into(),
                     sender: PlayerSender::new(tx, Arc::default()),
                     latency: Arc::default(),
-                    address: "127.0.0.1:1".parse().unwrap(),
+                    peer: sunrise_sim::lan::EffectivePeer::direct("127.0.0.1:1".parse().unwrap()),
                     expected: false,
                 },
                 14,

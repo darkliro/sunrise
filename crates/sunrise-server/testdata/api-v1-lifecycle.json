@@ -15,7 +15,9 @@
       "crashes": 2,
       "last_crash": "exit status: 1",
       "sample": {"t": 200, "tps": 20, "players": 2},
-      "update": null
+      "update": null,
+      "proxy_protocol": "off",
+      "trusted_proxies_count": 0
     }
   },
   {

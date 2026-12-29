@@ -89,7 +89,7 @@ pub(crate) fn scene<'a>(
                 brand: "unit".into(),
                 sender: PlayerSender::new(tx, Arc::default()),
                 latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:1".parse().unwrap(),
+                peer: sunrise_sim::lan::EffectivePeer::direct("127.0.0.1:1".parse().unwrap()),
                 expected: false,
             },
             guest_entity_id,

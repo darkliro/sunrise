@@ -54,7 +54,7 @@ pub const ROUTES: [Route; 32] = [
         method: "GET",
         path: "/api/v1/status",
         takes: "",
-        answers: "`phase`, `version`, `pid`, `uptime_seconds`, `engine_pid`, `engine_uptime_seconds`, `crashes`, `last_crash`, `sample` (TPS, MSPT, players, RAM, CPU), `update`",
+        answers: "`phase`, `version`, `pid`, `uptime_seconds`, `engine_pid`, `engine_uptime_seconds`, `crashes`, `last_crash`, `sample` (TPS, MSPT, players, RAM, CPU), `update`, `proxy_protocol`, `trusted_proxies_count`",
         what: "How the server does",
     },
     Route {
@@ -75,7 +75,7 @@ pub const ROUTES: [Route; 32] = [
         method: "GET",
         path: "/api/v1/events",
         takes: "`?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,death,log,phase` (all by default)",
-        answers: "with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON); otherwise `{\"next\": N, \"events\": [...]}`",
+        answers: "with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON), join/leave events with `client_ip` and `proxy_peer` when proxied; otherwise `{\"next\": N, \"events\": [...]}`",
         what: "Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat and deaths (the last 2000 kept)",
     },
     Route {
@@ -173,7 +173,7 @@ pub const ROUTES: [Route; 32] = [
         method: "GET",
         path: "/api/v1/players",
         takes: "",
-        answers: "`online` (name, uuid, address, ping_ms, dimension, position, op_level), `max_players`, `ops`, `whitelist` (`enabled`, `players`), `bans`, `ip_bans` (with reason, source, created, expires)",
+        answers: "`online` (name, uuid, address, client_ip, proxy_peer when proxied, ping_ms, dimension, position, op_level), `max_players`, `ops`, `whitelist` (`enabled`, `players`), `bans`, `ip_bans` (with reason, source, created, expires)",
         what: "Who is online, and vanilla's lists",
     },
     Route {
@@ -566,6 +566,18 @@ fn save_on(dir: &std::path::Path, game: Option<&mut engine::Control>) {
 
 fn status(shared: &Shared) -> Value {
     let state = shared.state.lock().unwrap();
+    let (proxy_protocol, trusted_proxies_count) =
+        Config::load(&shared.dir).map_or(("off", 0), |config| {
+            (
+                config.proxy.proxy_protocol.as_str(),
+                config
+                    .proxy
+                    .trusted_proxies
+                    .iter()
+                    .filter(|cidr| !cidr.trim().is_empty())
+                    .count(),
+            )
+        });
     json!({
         "phase": state.phase.name(),
         "version": crate::VERSION,
@@ -577,6 +589,8 @@ fn status(shared: &Shared) -> Value {
         "last_crash": state.last_crash,
         "sample": state.sample,
         "update": updates(shared),
+        "proxy_protocol": proxy_protocol,
+        "trusted_proxies_count": trusted_proxies_count,
     })
 }
 
@@ -1949,6 +1963,154 @@ mod tests {
             ),
             ("hard", 50, 25566, 7)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn status_reports_proxy_settings_without_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-server-api-proxy-status-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = crate::config::TEMPLATE
+            .replace("token = \"\"", "token = \"test-token-for-proxy-status\"")
+            .replace("online_mode = true", "online_mode = false")
+            .replace("proxy_protocol = \"off\"", "proxy_protocol = \"v1_v2\"")
+            .replace(
+                "trusted_proxies = []",
+                "trusted_proxies = [\"127.0.0.1/32\", \"10.0.0.0/8\"]",
+            );
+        std::fs::write(dir.join(crate::config::FILE), toml).unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Stopped);
+        let response = route(
+            &shared,
+            &Request {
+                method: "GET".into(),
+                path: "/api/v1/status".into(),
+                query: String::new(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let body: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["proxy_protocol"], "v1_v2");
+        assert_eq!(body["trusted_proxies_count"], 2);
+        for forbidden in ["test-token-for-proxy-status", "127.0.0.1/32", "10.0.0.0/8"] {
+            assert!(!response.body.contains(forbidden), "{forbidden}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ip_fields_are_auth_gated_on_status_players_and_events() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-server-api-ip-gating-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".sunrise")).unwrap();
+        let toml =
+            crate::config::TEMPLATE.replace("token = \"\"", "token = \"test-token-for-ip-gating\"");
+        std::fs::write(dir.join(crate::config::FILE), toml).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let control = sunrise_server_launch::control_path(&dir);
+        std::fs::create_dir_all(control.parent().unwrap()).unwrap();
+        std::fs::write(
+            &control,
+            json!({"port": port, "token": "test-control-token"}).to_string(),
+        )
+        .unwrap();
+        let player = json!({
+            "name": "Alex",
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "address": "203.0.113.7",
+            "client_ip": "203.0.113.7",
+            "proxy_peer": "127.0.0.1",
+            "ping_ms": 5,
+            "dimension": "minecraft:overworld",
+            "position": [0.0, 64.0, 0.0],
+            "pending_send_bytes": 0,
+        });
+        let status_reply = json!({"players": [player], "max_players": 20});
+        let mock = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "auth test-control-token");
+            writeln!(socket, "{{\"ok\":true}}").unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "server-status");
+            writeln!(socket, "{status_reply}").unwrap();
+        });
+
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Running);
+        shared.emit(
+            "join",
+            json!({
+                "name": "Alex",
+                "client_ip": "203.0.113.7",
+                "proxy_peer": "127.0.0.1",
+            }),
+        );
+        let endpoint = start(shared).unwrap();
+        let info: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(ENDPOINT)).unwrap()).unwrap();
+        let address: SocketAddr = info["address"].as_str().unwrap().parse().unwrap();
+        let token = info["token"].as_str().unwrap();
+        let host = address.to_string();
+        let call = |method: &str, path: &str, request_token: Option<&str>| {
+            wire_reply(address, method, path, &host, request_token, "")
+        };
+
+        for path in ["/api/v1/status", "/api/v1/players", "/api/v1/events"] {
+            for request_token in [None, Some("wrong")] {
+                let reply = call("GET", path, request_token);
+                assert_eq!(reply["status"], 401, "{path} {request_token:?}");
+                let text = reply.to_string();
+                for forbidden in ["203.0.113.7", "client_ip", "proxy_peer", "proxy_protocol"] {
+                    assert!(!text.contains(forbidden), "{path}: {forbidden}");
+                }
+            }
+        }
+
+        let status = call("GET", "/api/v1/status", Some(token));
+        assert_eq!(status["status"], 200);
+        assert_eq!(status["body"]["proxy_protocol"], "off");
+        assert_eq!(status["body"]["trusted_proxies_count"], 0);
+
+        let players = call("GET", "/api/v1/players", Some(token));
+        assert_eq!(players["status"], 200, "{players}");
+        assert_eq!(players["body"]["online"][0]["address"], "203.0.113.7");
+        assert_eq!(players["body"]["online"][0]["client_ip"], "203.0.113.7");
+        assert_eq!(players["body"]["online"][0]["proxy_peer"], "127.0.0.1");
+
+        let events = call("GET", "/api/v1/events", Some(token));
+        assert_eq!(events["status"], 200, "{events}");
+        let join = events["body"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["type"] == "join")
+            .unwrap();
+        assert_eq!(join["client_ip"], "203.0.113.7");
+        assert_eq!(join["proxy_peer"], "127.0.0.1");
+
+        drop(endpoint);
+        mock.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
