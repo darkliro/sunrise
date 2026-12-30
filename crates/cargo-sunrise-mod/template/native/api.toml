@@ -3,6 +3,8 @@ name = "mod-{id}"
 version = "0.1.0"
 edition = "2024"
 
+# Keep this mod standalone so Cargo does not pull it into a parent workspace;
+# delete `[workspace]` if you add this crate as a member of an existing Cargo workspace.
 [workspace]
 
 [dependencies]
