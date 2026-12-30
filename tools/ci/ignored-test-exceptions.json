@@ -272,6 +272,14 @@
     "rationale": "Existing separately supplied input SUNRISE_SEND_BENCH in tools/ci/ignored-tests/sync-38-resources.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. performance measurement; requires SUNRISE_SEND_BENCH=1 on an idle machine"
   },
   {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "lan::waypoints::tests::waypoints_send_benchmark",
+    "path": "crates/sunrise-sim/src/lan/waypoints.rs",
+    "reason": "performance measurement; requires SUNRISE_SEND_BENCH=1 on an idle machine",
+    "rationale": "Existing separately supplied input SUNRISE_SEND_BENCH in tools/ci/ignored-tests/sync-38-resources.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. performance measurement; requires SUNRISE_SEND_BENCH=1 on an idle machine"
+  },
+  {
     "package": "sunrise-gameplay",
     "target": "lib",
     "test": "dragon_contacts::parity::contact_transcript",

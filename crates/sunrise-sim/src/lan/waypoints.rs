@@ -126,10 +126,6 @@ impl Player {
     fn block(&self) -> [i32; 3] {
         self.position.map(|v| v.floor() as i32)
     }
-    fn chunk(&self) -> [i32; 2] {
-        let [x, _, z] = self.block();
-        [x >> 4, z >> 4]
-    }
     /// `Entity.distanceTo`.
     fn distance_to(&self, other: &Player) -> f32 {
         let d2: f64 = (0..3)
@@ -137,6 +133,95 @@ impl Player {
             .sum();
         d2.sqrt() as f32
     }
+}
+
+type Slot = u32;
+
+#[derive(Clone, Copy, Default)]
+struct Geometry {
+    block: [i32; 3],
+    chunk: [i32; 2],
+}
+
+impl Geometry {
+    fn of(p: &Player) -> Self {
+        let block = p.block();
+        let [x, _, z] = block;
+        Self {
+            block,
+            chunk: [x >> 4, z >> 4],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TickPlayer<'a> {
+    p: &'a Player,
+    geom: Geometry,
+}
+
+impl TickPlayer<'_> {
+    fn block(&self) -> [i32; 3] {
+        self.geom.block
+    }
+    fn chunk(&self) -> [i32; 2] {
+        self.geom.chunk
+    }
+}
+
+/// Dense slots for the UUIDs a manager has seen; slots of gone players are reused.
+#[derive(Default)]
+struct Slots {
+    uuid_of: Vec<Option<u128>>,
+    slot_of: HashMap<u128, Slot>,
+    free: Vec<Slot>,
+}
+
+impl Slots {
+    fn intern(&mut self, uuid: u128) -> Slot {
+        if let Some(&slot) = self.slot_of.get(&uuid) {
+            return slot;
+        }
+        let slot = match self.free.pop() {
+            Some(slot) => {
+                self.uuid_of[slot as usize] = Some(uuid);
+                slot
+            }
+            None => {
+                let slot = self.uuid_of.len() as Slot;
+                self.uuid_of.push(Some(uuid));
+                slot
+            }
+        };
+        self.slot_of.insert(uuid, slot);
+        slot
+    }
+    fn get(&self, uuid: u128) -> Option<Slot> {
+        self.slot_of.get(&uuid).copied()
+    }
+    fn uuid(&self, slot: Slot) -> u128 {
+        self.uuid_of[slot as usize].expect("live slot")
+    }
+    fn release(&mut self, uuid: u128) {
+        if let Some(slot) = self.slot_of.remove(&uuid) {
+            self.uuid_of[slot as usize] = None;
+            self.free.push(slot);
+        }
+    }
+    fn len(&self) -> usize {
+        self.uuid_of.len()
+    }
+}
+
+fn squared_distance(a: &Player, b: &Player) -> f64 {
+    let dx = a.position[0] - b.position[0];
+    let dy = a.position[1] - b.position[1];
+    let dz = a.position[2] - b.position[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn exact_distance(a: &Player, b: &Player) -> f32 {
+    a.distance_to(b)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,45 +247,72 @@ struct Memo {
     icon: Icon,
 }
 
-/// One receiver's connections, by source, in the order they were made: a remade
-/// connection keeps its place, a broken one leaves it. Found by source in one
-/// lookup: a crowd has a few hundred in each row, and every move visits them.
+struct Cell {
+    connection: Connection,
+    order_pos: u32,
+}
+
+/// One receiver's connections, by source slot, in the order they were made: a remade
+/// connection keeps its place, a broken one leaves it.
 #[derive(Default)]
 struct Row {
-    slots: Vec<Option<(u128, Connection)>>,
-    at: HashMap<u128, usize>,
+    cells: Vec<Option<Cell>>,
+    order: Vec<Option<Slot>>,
+    live: usize,
 }
 
 impl Row {
-    fn get_mut(&mut self, source: u128) -> Option<&mut Connection> {
-        let i = *self.at.get(&source)?;
-        self.slots[i].as_mut().map(|(_, c)| c)
+    fn get_mut(&mut self, source: Slot) -> Option<&mut Connection> {
+        self.cells
+            .get_mut(source as usize)?
+            .as_mut()
+            .map(|cell| &mut cell.connection)
     }
-    fn put(&mut self, source: u128, c: Connection) {
-        if let Some(slot) = self.get_mut(source) {
-            *slot = c;
+    fn put(&mut self, source: Slot, c: Connection) {
+        let i = source as usize;
+        if i >= self.cells.len() {
+            self.cells.resize_with(i + 1, || None);
+        }
+        if let Some(cell) = &mut self.cells[i] {
+            cell.connection = c;
             return;
         }
-        self.at.insert(source, self.slots.len());
-        self.slots.push(Some((source, c)));
+        let order_pos = self.order.len() as u32;
+        self.order.push(Some(source));
+        self.live += 1;
+        self.cells[i] = Some(Cell {
+            connection: c,
+            order_pos,
+        });
     }
-    fn take(&mut self, source: u128) -> Option<Connection> {
-        let i = self.at.remove(&source)?;
-        let c = self.slots[i].take().map(|(_, c)| c);
-        // The holes are skipped in order, and packed once they are most of the row.
-        if self.slots.len() > 16 && self.at.len() * 2 < self.slots.len() {
-            self.slots.retain(Option::is_some);
-            for (i, slot) in self.slots.iter().enumerate() {
-                if let Some((s, _)) = slot {
-                    self.at.insert(*s, i);
+    fn take(&mut self, source: Slot) -> Option<Connection> {
+        let cell = self.cells.get_mut(source as usize)?.take()?;
+        self.order[cell.order_pos as usize] = None;
+        self.live -= 1;
+        if self.order.len() > 16 && self.live * 2 < self.order.len() {
+            self.compact();
+        }
+        Some(cell.connection)
+    }
+    fn compact(&mut self) {
+        let mut write = 0;
+        for read in 0..self.order.len() {
+            if let Some(source) = self.order[read] {
+                self.order[write] = Some(source);
+                if let Some(cell) = &mut self.cells[source as usize] {
+                    cell.order_pos = write as u32;
                 }
+                write += 1;
             }
         }
-        c
+        self.order.truncate(write);
     }
     /// The sources, in the row's order.
-    fn sources(self) -> impl Iterator<Item = u128> {
-        self.slots.into_iter().flatten().map(|(s, _)| s)
+    fn sources<'a>(self, slots: &'a Slots) -> impl Iterator<Item = u128> + 'a {
+        self.order
+            .into_iter()
+            .flatten()
+            .map(move |slot| slots.uuid(slot))
     }
 }
 
@@ -214,25 +326,50 @@ pub struct Waypoints {
     waypoints: Vec<u128>,
     /// The receivers, in the order they joined.
     players: Vec<u128>,
-    /// Connections by receiver, then source.
-    connections: HashMap<u128, Row>,
+    /// Connections by receiver slot, then source slot.
+    connections: Vec<Option<Row>>,
     memo: HashMap<u128, Memo>,
     /// The `locator_bar` game rule as last seen.
     enabled: Option<bool>,
+    slots: Slots,
 }
 
-/// Reusable lookup maps and buffers for [`Waypoints::tick_level_into`].
+/// Reusable dense lookup arrays and buffers for [`Waypoints::tick_level_into`].
 #[derive(Default)]
 pub struct TickScratch {
-    players: HashMap<u128, usize>,
-    view: HashMap<u128, ([i32; 2], i32)>,
+    player_index: Vec<Option<u32>>,
+    geometry: Vec<Geometry>,
+    view: Vec<Option<([i32; 2], i32)>>,
     gone: Vec<u128>,
+}
+
+impl TickScratch {
+    fn prepare(&mut self, slots: &mut Slots, players: &[Player]) {
+        for p in players {
+            slots.intern(p.uuid);
+        }
+        let n = slots.len();
+        self.player_index.clear();
+        self.player_index.resize(n, None);
+        self.geometry.clear();
+        self.geometry.resize(n, Geometry::default());
+        self.view.clear();
+        self.view.resize(n, None);
+        self.gone.clear();
+        for (i, p) in players.iter().enumerate() {
+            let slot = slots.intern(p.uuid) as usize;
+            self.player_index[slot] = Some(i as u32);
+            self.geometry[slot] = Geometry::of(p);
+        }
+    }
 }
 
 /// What every row reads this tick: the players, read only.
 struct Shared<'a> {
     players: &'a [Player],
-    player_index: &'a HashMap<u128, usize>,
+    slots: &'a Slots,
+    player_index: &'a [Option<u32>],
+    geometry: &'a [Geometry],
     /// The connections of the players in other levels: one who just left this level is
     /// still told of the waypoints it loses (`removePlayer` disconnects them).
     away: &'a [(u128, u32)],
@@ -250,8 +387,24 @@ struct Receiving<'r> {
 }
 
 impl<'a> Shared<'a> {
-    fn player(&self, uuid: u128) -> Option<&'a Player> {
-        self.player_index.get(&uuid).map(|&i| &self.players[i])
+    fn player(&self, uuid: u128) -> Option<TickPlayer<'a>> {
+        let slot = self.slots.get(uuid)? as usize;
+        self.player_at_slot(slot)
+    }
+    fn player_at_slot(&self, slot: usize) -> Option<TickPlayer<'a>> {
+        let index = self.player_index.get(slot).copied().flatten()? as usize;
+        Some(TickPlayer {
+            p: &self.players[index],
+            geom: self.geometry[slot],
+        })
+    }
+    fn present(&self, uuid: u128) -> bool {
+        let Some(slot) = self.slots.get(uuid) else {
+            return false;
+        };
+        self.player_index
+            .get(slot as usize)
+            .is_some_and(Option::is_some)
     }
     fn send(
         &self,
@@ -262,7 +415,7 @@ impl<'a> Shared<'a> {
         icon: &Icon,
         target: WaypointTarget,
     ) {
-        let Some(conn) = self.player(receiver).and_then(|p| p.conn).or_else(|| {
+        let Some(conn) = self.player(receiver).and_then(|p| p.p.conn).or_else(|| {
             self.away
                 .iter()
                 .find(|(uuid, _)| *uuid == receiver)
@@ -308,41 +461,82 @@ impl<'a> Shared<'a> {
         dx * dx + dz * dz < i64::from(r) * i64::from(r)
     }
     /// `WaypointTransmitter.doesSourceIgnoreReceiver`.
-    fn ignores(&self, source: &Player, receiver: &Player) -> bool {
-        if receiver.spectator {
+    fn ignores(source: &TickPlayer, receiver: &TickPlayer) -> bool {
+        let (s, r) = (source.p, receiver.p);
+        if r.spectator {
             return false;
         }
-        if source.spectator {
+        if s.spectator {
             return true;
         }
-        let range = source.transmit_range.min(receiver.receive_range);
-        f64::from(source.distance_to(receiver)) >= range
+        let range = s.transmit_range.min(r.receive_range);
+        // Squared-distance fast path away from the f32 rounding band of the range.
+        if range.is_finite() && range >= 1.0e-3 {
+            let sq = squared_distance(s, r);
+            if sq.is_finite() {
+                let margin = range * 1.0e-4;
+                let lo = range - margin;
+                let hi = range + margin;
+                if lo > 0.0 {
+                    let lo_sq = lo * lo;
+                    let hi_sq = hi * hi;
+                    if hi_sq.is_finite() {
+                        if sq < lo_sq {
+                            return false;
+                        }
+                        if sq > hi_sq {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        f64::from(exact_distance(s, r)) >= range
     }
-    fn really_far(source: &Player, receiver: &Player) -> bool {
-        source.distance_to(receiver) > REALLY_FAR
+    fn really_far(source: &TickPlayer, receiver: &TickPlayer) -> bool {
+        let (s, r) = (source.p, receiver.p);
+        let sq = squared_distance(s, r);
+        if sq.is_finite() {
+            let threshold = f64::from(REALLY_FAR);
+            let margin = threshold * 1.0e-4;
+            let lo = threshold - margin;
+            let hi = threshold + margin;
+            if sq < lo * lo {
+                return false;
+            }
+            if sq > hi * hi {
+                return true;
+            }
+        }
+        exact_distance(s, r) > REALLY_FAR
     }
     /// `EntityAzimuthConnection`: the angle of the receiver seen from the source,
     /// `Mth.atan2` of the offset turned clockwise.
-    fn azimuth(source: &Player, receiver: &Player) -> f32 {
-        let d = [0, 1, 2].map(|k| receiver.position[k] - source.position[k]);
+    fn azimuth(source: &TickPlayer, receiver: &TickPlayer) -> f32 {
+        let d = [0, 1, 2].map(|k| receiver.p.position[k] - source.p.position[k]);
         sunrise_core::geometry::trig::atan2(d[0], -d[2]) as f32
     }
     /// The source and the receiver, if both are in the level this tick.
-    fn pair(&self, source: u128, receiver: u128) -> Option<(&Player, &Player)> {
+    fn pair(&self, source: u128, receiver: u128) -> Option<(TickPlayer<'a>, TickPlayer<'a>)> {
         Some((self.player(source)?, self.player(receiver)?))
     }
     /// `LivingEntity.makeWaypointConnectionWith`.
-    fn make(&self, view: View, (s, r): (&Player, &Player)) -> Option<Connection> {
-        if s.first_tick || self.fresh.contains(&s.uuid) || s.uuid == r.uuid || self.ignores(s, r) {
+    fn make(&self, view: View, (s, r): (TickPlayer<'a>, TickPlayer<'a>)) -> Option<Connection> {
+        let sp = s.p;
+        if sp.first_tick
+            || self.fresh.contains(&sp.uuid)
+            || sp.uuid == r.p.uuid
+            || Self::ignores(&s, &r)
+        {
             return None;
         }
         // Waypoint.Icon.cloneAndAssignStyle: the icon's colour, else the team's.
-        let mut icon = s.icon.clone();
+        let mut icon = sp.icon.clone();
         if icon.color.is_none() {
-            icon.color = s.team.as_ref().and_then(|t| t.1);
+            icon.color = sp.team.as_ref().and_then(|t| t.1);
         }
-        let kind = if Self::really_far(s, r) {
-            Kind::Azimuth(Self::azimuth(s, r))
+        let kind = if Self::really_far(&s, &r) {
+            Kind::Azimuth(Self::azimuth(&s, &r))
         } else if !Self::chunk_visible(view, s.chunk()) {
             Kind::Chunk(s.chunk())
         } else {
@@ -351,26 +545,30 @@ impl<'a> Shared<'a> {
         Some(Connection { kind, icon })
     }
     /// `Connection.isBroken` for each kind.
-    fn broken(&self, view: View, c: &Connection, (s, r): (&Player, &Player)) -> bool {
+    fn broken(&self, view: View, c: &Connection, (s, r): (TickPlayer<'a>, TickPlayer<'a>)) -> bool {
         match c.kind {
             Kind::Block(last) => {
                 let now = s.block();
-                (0..3).map(|k| (now[k] - last[k]).abs()).sum::<i32>() > 1 || self.ignores(s, r)
+                (0..3).map(|k| (now[k] - last[k]).abs()).sum::<i32>() > 1 || Self::ignores(&s, &r)
             }
             Kind::Chunk(last) => {
                 let now = s.chunk();
                 let moved = (now[0] - last[0]).abs().max((now[1] - last[1]).abs());
-                moved > 1 || self.ignores(s, r) || Self::chunk_visible(view, last)
+                moved > 1 || Self::ignores(&s, &r) || Self::chunk_visible(view, last)
             }
             Kind::Azimuth(_) => {
-                self.ignores(s, r)
+                Self::ignores(&s, &r)
                     || Self::chunk_visible(view, s.chunk())
-                    || !Self::really_far(s, r)
+                    || !Self::really_far(&s, &r)
             }
         }
     }
     /// `Connection.update`: the packet when the waypoint moved.
-    fn update(out: &mut Vec<(u32, C)>, c: &mut Connection, (s, r): (&Player, &Player)) {
+    fn update(
+        out: &mut Vec<(u32, C)>,
+        c: &mut Connection,
+        (s, r): (TickPlayer<'a>, TickPlayer<'a>),
+    ) {
         let target = match &mut c.kind {
             Kind::Block(last) => {
                 let now = s.block();
@@ -389,7 +587,7 @@ impl<'a> Shared<'a> {
                 WaypointTarget::Chunk(now)
             }
             Kind::Azimuth(last) => {
-                let now = Self::azimuth(s, r);
+                let now = Self::azimuth(&s, &r);
                 if (now - *last).abs() <= AZIMUTH_STEP {
                     return;
                 }
@@ -397,30 +595,37 @@ impl<'a> Shared<'a> {
                 WaypointTarget::Azimuth(now)
             }
         };
-        if let Some(conn) = r.conn {
+        if let Some(conn) = r.p.conn {
             out.push((
                 conn,
-                waypoint(s.uuid, waypoint_operation::UPDATE, &c.icon, target),
+                waypoint(s.p.uuid, waypoint_operation::UPDATE, &c.icon, target),
             ));
         }
     }
 
     /// `createConnection` on the receiver's row.
-    fn create_connection(&self, to: &mut Receiving, source: u128) {
+    fn create_connection(&self, to: &mut Receiving, source: u128, source_slot: Slot) {
+        let pair = self.pair(source, to.receiver);
+        self.create_connection_with_pair(to, source, source_slot, pair);
+    }
+    fn create_connection_with_pair(
+        &self,
+        to: &mut Receiving,
+        source: u128,
+        source_slot: Slot,
+        pair: Option<(TickPlayer<'a>, TickPlayer<'a>)>,
+    ) {
         let receiver = to.receiver;
         if receiver == source || !self.enabled {
             return;
         }
-        match self
-            .pair(source, receiver)
-            .and_then(|pair| self.make(to.view, pair))
-        {
+        match pair.and_then(|pair| self.make(to.view, pair)) {
             Some(c) => {
                 self.connect(to.out, receiver, source, &c);
-                to.row.put(source, c);
+                to.row.put(source_slot, c);
             }
             None => {
-                if to.row.take(source).is_some() {
+                if to.row.take(source_slot).is_some() {
                     self.disconnect(to.out, receiver, source);
                 }
             }
@@ -428,8 +633,9 @@ impl<'a> Shared<'a> {
     }
     /// The receiver's connection to the source updated in its place
     /// (`updateConnection`), or made if it has none (`createConnection`).
-    fn update_or_create(&self, to: &mut Receiving, source: u128) {
-        self.update_pair(to, source, self.pair(source, to.receiver));
+    fn update_or_create(&self, to: &mut Receiving, source: u128, source_slot: Slot) {
+        let pair = self.pair(source, to.receiver);
+        self.update_pair(to, source, source_slot, pair);
     }
     /// [`Self::update_or_create`] for a `pair` already looked up. Returns whether calling it again
     /// does nothing while the players and the receiver's view stay as they are.
@@ -437,17 +643,18 @@ impl<'a> Shared<'a> {
         &self,
         to: &mut Receiving,
         source: u128,
-        pair: Option<(&Player, &Player)>,
+        source_slot: Slot,
+        pair: Option<(TickPlayer<'a>, TickPlayer<'a>)>,
     ) -> bool {
         let receiver = to.receiver;
         if receiver == source || !self.enabled {
             return true;
         }
-        let c = match to.row.get_mut(source) {
+        let c = match to.row.get_mut(source_slot) {
             Some(c) => c,
             None => {
-                self.create_connection(to, source);
-                let Some(c) = to.row.get_mut(source) else {
+                self.create_connection_with_pair(to, source, source_slot, pair);
+                let Some(c) = to.row.get_mut(source_slot) else {
                     return true;
                 };
                 return Self::settled(to.view, c, pair);
@@ -468,14 +675,14 @@ impl<'a> Shared<'a> {
             }
             None => {
                 self.disconnect(to.out, receiver, source);
-                to.row.take(source);
+                to.row.take(source_slot);
                 true
             }
         }
     }
     /// Whether a connection just made or updated is neither broken nor moved by the same players and view:
     /// a chunk one is not while its source's chunk is out of view, nor an azimuth one.
-    fn settled(view: View, c: &Connection, pair: Option<(&Player, &Player)>) -> bool {
+    fn settled(view: View, c: &Connection, pair: Option<(TickPlayer<'a>, TickPlayer<'a>)>) -> bool {
         match c.kind {
             Kind::Block(_) => true,
             Kind::Chunk(at) => !Self::chunk_visible(view, at),
@@ -497,7 +704,7 @@ fn waypoint(source: u128, operation: i32, icon: &Icon, target: WaypointTarget) -
 /// One tick's players, the receivers' views, and the packets for their connections.
 struct Tick<'a> {
     s: Shared<'a>,
-    view: &'a mut HashMap<u128, ([i32; 2], i32)>,
+    view: &'a mut [Option<([i32; 2], i32)>],
     out: &'a mut Vec<(u32, C)>,
 }
 
@@ -526,25 +733,50 @@ const MOVES_BY_RECEIVER: usize = 8;
 const PARALLEL_CONNECTIONS: usize = 64 * 1024;
 
 impl Waypoints {
+    fn row_mut(&mut self, slot: Slot) -> &mut Row {
+        let i = slot as usize;
+        if i >= self.connections.len() {
+            self.connections.resize_with(i + 1, || None);
+        }
+        self.connections[i].get_or_insert_with(Row::default)
+    }
     /// The receiver's row, its view and the tick's packets.
     fn with_row(&mut self, t: &mut Tick, receiver: u128, f: impl FnOnce(&Shared, &mut Receiving)) {
+        let Some(slot) = t.s.slots.get(receiver) else {
+            return;
+        };
+        let view = t.view.get(slot as usize).copied().flatten();
+        let row = self.row_mut(slot);
         let mut to = Receiving {
             receiver,
-            view: t.view.get(&receiver).copied(),
-            row: self.connections.entry(receiver).or_default(),
+            view,
+            row,
             out: t.out,
         };
         f(&t.s, &mut to);
     }
-    fn take(&mut self, receiver: u128, source: u128) -> Option<Connection> {
-        self.connections.get_mut(&receiver)?.take(source)
+    fn take(&mut self, receiver: Slot, source: Slot) -> Option<Connection> {
+        self.connections
+            .get_mut(receiver as usize)?
+            .as_mut()?
+            .take(source)
     }
     /// `createConnection`.
     fn create_connection(&mut self, t: &mut Tick, receiver: u128, source: u128) {
-        self.with_row(t, receiver, |s, to| s.create_connection(to, source));
+        let Some(source_slot) = t.s.slots.get(source) else {
+            return;
+        };
+        self.with_row(t, receiver, |s, to| {
+            s.create_connection(to, source, source_slot)
+        });
     }
     fn update_or_create(&mut self, t: &mut Tick, receiver: u128, source: u128) {
-        self.with_row(t, receiver, |s, to| s.update_or_create(to, source));
+        let Some(source_slot) = t.s.slots.get(source) else {
+            return;
+        };
+        self.with_row(t, receiver, |s, to| {
+            s.update_or_create(to, source, source_slot)
+        });
     }
     /// `trackWaypoint`.
     fn track(&mut self, t: &mut Tick, source: u128) {
@@ -568,10 +800,16 @@ impl Waypoints {
     }
     /// `untrackWaypoint`.
     fn untrack(&mut self, t: &mut Tick, source: u128) {
-        for k in 0..self.players.len() {
-            let receiver = self.players[k];
-            if self.take(receiver, source).is_some() {
-                t.disconnect(receiver, source);
+        let source_slot = t.s.slots.get(source);
+        if let Some(source_slot) = source_slot {
+            for k in 0..self.players.len() {
+                let receiver = self.players[k];
+                let Some(receiver_slot) = t.s.slots.get(receiver) else {
+                    continue;
+                };
+                if self.take(receiver_slot, source_slot).is_some() {
+                    t.disconnect(receiver, source);
+                }
             }
         }
         self.waypoints.retain(|w| *w != source);
@@ -598,13 +836,21 @@ impl Waypoints {
     }
     /// `removePlayer`.
     fn remove_player(&mut self, t: &mut Tick, player: u128) {
-        for source in self
+        let Some(player_slot) = t.s.slots.get(player) else {
+            self.untrack(t, player);
+            self.players.retain(|p| *p != player);
+            return;
+        };
+        if let Some(row) = self
             .connections
-            .remove(&player)
-            .unwrap_or_default()
-            .sources()
+            .get_mut(player_slot as usize)
+            .and_then(Option::take)
         {
-            t.disconnect(player, source);
+            let s = &t.s;
+            let out = &mut *t.out;
+            for source in row.sources(s.slots) {
+                s.disconnect(out, player, source);
+            }
         }
         self.untrack(t, player);
         self.players.retain(|p| *p != player);
@@ -613,13 +859,19 @@ impl Waypoints {
     fn break_all(&mut self, t: &mut Tick) {
         for k in 0..self.players.len() {
             let receiver = self.players[k];
-            for source in self
+            let Some(receiver_slot) = t.s.slots.get(receiver) else {
+                continue;
+            };
+            if let Some(row) = self
                 .connections
-                .remove(&receiver)
-                .unwrap_or_default()
-                .sources()
+                .get_mut(receiver_slot as usize)
+                .and_then(Option::take)
             {
-                t.disconnect(receiver, source);
+                let s = &t.s;
+                let out = &mut *t.out;
+                for source in row.sources(s.slots) {
+                    s.disconnect(out, receiver, source);
+                }
             }
         }
         self.connections.clear();
@@ -639,33 +891,53 @@ impl Waypoints {
             return Vec::new();
         };
         memo.transmitting = transmitting;
-        let mut player_index = HashMap::default();
-        for (i, p) in players.iter().enumerate() {
-            player_index.insert(p.uuid, i);
+        let mut slots = std::mem::take(&mut self.slots);
+        for p in players {
+            slots.intern(p.uuid);
         }
-        let mut view = HashMap::default();
+        for &p in &self.players {
+            slots.intern(p);
+        }
+        for &w in &self.waypoints {
+            slots.intern(w);
+        }
+        let n = slots.len();
+        let mut player_index = vec![None; n];
+        let mut geometry = vec![Geometry::default(); n];
+        for (i, p) in players.iter().enumerate() {
+            let slot = slots.intern(p.uuid) as usize;
+            player_index[slot] = Some(i as u32);
+            geometry[slot] = Geometry::of(p);
+        }
+        let mut view = vec![None; n];
         for p in players {
             if let Some(memo) = self.memo.get(&p.uuid) {
-                view.insert(p.uuid, (memo.view_center, p.view_distance));
+                let slot = slots.intern(p.uuid) as usize;
+                view[slot] = Some((memo.view_center, p.view_distance));
             }
         }
         let mut out = Vec::new();
-        let mut t = Tick {
-            s: Shared {
-                players,
-                player_index: &player_index,
-                away: &[],
-                fresh: &[],
-                enabled: locator_bar,
-            },
-            view: &mut view,
-            out: &mut out,
-        };
-        if transmitting {
-            self.track(&mut t, source);
-        } else {
-            self.untrack(&mut t, source);
+        {
+            let mut t = Tick {
+                s: Shared {
+                    players,
+                    slots: &slots,
+                    player_index: &player_index,
+                    geometry: &geometry,
+                    away: &[],
+                    fresh: &[],
+                    enabled: locator_bar,
+                },
+                view: &mut view,
+                out: &mut out,
+            };
+            if transmitting {
+                self.track(&mut t, source);
+            } else {
+                self.untrack(&mut t, source);
+            }
         }
+        self.slots = slots;
         out
     }
 
@@ -764,134 +1036,163 @@ impl Waypoints {
         scratch: &mut TickScratch,
         out: &mut Vec<(u32, C)>,
     ) {
-        scratch.players.clear();
-        for (i, p) in players.iter().enumerate() {
-            scratch.players.insert(p.uuid, i);
+        let mut slots = std::mem::take(&mut self.slots);
+        for &p in &self.players {
+            slots.intern(p);
         }
-        scratch.view.clear();
-        scratch.gone.clear();
-        let mut t = Tick {
-            s: Shared {
-                players,
-                player_index: &scratch.players,
-                away,
-                fresh: respawned,
-                enabled: locator_bar,
-            },
-            view: &mut scratch.view,
-            out,
-        };
-        // Vanilla reads the rule when it connects; changing it breaks or remakes
-        // every connection (MinecraftServer.onGameRuleChanged).
-        let was = self.enabled.replace(locator_bar);
-        for (uuid, memo) in &self.memo {
-            if let Some(p) = t.s.player(*uuid) {
-                t.view.insert(*uuid, (memo.view_center, p.view_distance));
+        for &w in &self.waypoints {
+            slots.intern(w);
+        }
+        scratch.prepare(&mut slots, players);
+        {
+            let mut t = Tick {
+                s: Shared {
+                    players,
+                    slots: &slots,
+                    player_index: &scratch.player_index,
+                    geometry: &scratch.geometry,
+                    away,
+                    fresh: respawned,
+                    enabled: locator_bar,
+                },
+                view: &mut scratch.view,
+                out,
+            };
+            // Vanilla reads the rule when it connects; changing it breaks or remakes
+            // every connection (MinecraftServer.onGameRuleChanged).
+            let was = self.enabled.replace(locator_bar);
+            for (uuid, memo) in &self.memo {
+                if let Some(p) = t.s.player(*uuid) {
+                    let slot = t.s.slots.get(*uuid).expect("memo has a slot") as usize;
+                    t.view[slot] = Some((memo.view_center, p.p.view_distance));
+                }
+            }
+            // Players who left, and the ServerPlayer a respawn replaced.
+            scratch.gone.extend(
+                self.players
+                    .iter()
+                    .copied()
+                    .filter(|uuid| !t.s.present(*uuid) || respawned.contains(uuid)),
+            );
+            for &uuid in &scratch.gone {
+                self.remove_player(&mut t, uuid);
+                self.memo.remove(&uuid);
+            }
+            if was == Some(true) && !locator_bar {
+                self.break_all(&mut t);
+            }
+            // Players who joined (PlayerList.placeNewPlayer: addPlayer).
+            for p in players {
+                if self.memo.contains_key(&p.uuid) {
+                    continue;
+                }
+                let center = Geometry::of(p).chunk;
+                let slot = t.s.slots.get(p.uuid).expect("player has a slot") as usize;
+                t.view[slot] = Some((center, p.view_distance));
+                let transmitting = p.transmitting;
+                self.memo.insert(
+                    p.uuid,
+                    Memo {
+                        position: p.position,
+                        view_center: center,
+                        transmitting,
+                        team: p.team.clone(),
+                        icon: p.icon.clone(),
+                    },
+                );
+                if p.receive_range > 0.0 {
+                    self.add_player(&mut t, p.uuid, transmitting);
+                } else if transmitting {
+                    self.track(&mut t, p.uuid);
+                }
+            }
+            if was == Some(false) && locator_bar {
+                for k in 0..self.players.len() {
+                    let player = self.players[k];
+                    self.update_player(&mut t, player);
+                }
+            }
+            // Nobody hid, showed or changed team or icon: the moves alone, worked out by receiver.
+            if players.len() >= by_receiver
+                && players.iter().all(|p| {
+                    let memo = &self.memo[&p.uuid];
+                    p.transmitting == memo.transmitting
+                        && p.team == memo.team
+                        && p.icon == memo.icon
+                })
+            {
+                self.moves_by_receiver(&mut t, players);
+            } else {
+                for p in players {
+                    let memo = &self.memo[&p.uuid];
+                    // Entity.setPosRaw, then ServerChunkCache.move.
+                    if memo.position != p.position {
+                        let center = Geometry::of(p).chunk;
+                        let moved_view = memo.view_center != center;
+                        let transmitting = memo.transmitting;
+                        self.memo.get_mut(&p.uuid).unwrap().position = p.position;
+                        if !p.first_tick {
+                            if transmitting {
+                                self.update_waypoint(&mut t, p.uuid);
+                            }
+                            if p.receive_range > 0.0 {
+                                self.update_player(&mut t, p.uuid);
+                            }
+                        }
+                        if moved_view {
+                            self.memo.get_mut(&p.uuid).unwrap().view_center = center;
+                            let slot = t.s.slots.get(p.uuid).expect("player has a slot") as usize;
+                            t.view[slot] = Some((center, p.view_distance));
+                        }
+                        if p.receive_range > 0.0 {
+                            self.update_player(&mut t, p.uuid);
+                        }
+                    }
+                    // LivingEntity.onAttributeUpdated(WAYPOINT_TRANSMIT_RANGE).
+                    let transmitting = p.transmitting;
+                    if transmitting != self.memo[&p.uuid].transmitting {
+                        self.memo.get_mut(&p.uuid).unwrap().transmitting = transmitting;
+                        if transmitting {
+                            self.track(&mut t, p.uuid);
+                        } else {
+                            self.untrack(&mut t, p.uuid);
+                        }
+                    }
+                    // ServerScoreboard: a team joined, left or recoloured remakes the connections.
+                    if p.team != self.memo[&p.uuid].team {
+                        self.memo.get_mut(&p.uuid).unwrap().team = p.team.clone();
+                        for k in 0..self.players.len() {
+                            let receiver = self.players[k];
+                            self.create_connection(&mut t, receiver, p.uuid);
+                        }
+                    }
+                    // `WaypointCommand.mutateIcon`: a changed icon is untracked, then
+                    // tracked again, whatever the transmit range.
+                    if p.icon != self.memo[&p.uuid].icon {
+                        self.memo.get_mut(&p.uuid).unwrap().icon = p.icon.clone();
+                        self.untrack(&mut t, p.uuid);
+                        self.track(&mut t, p.uuid);
+                    }
+                }
             }
         }
-        // Players who left, and the ServerPlayer a respawn replaced.
-        scratch.gone.extend(
-            self.players
-                .iter()
-                .copied()
-                .filter(|uuid| !t.s.player_index.contains_key(uuid) || respawned.contains(uuid)),
-        );
         for &uuid in &scratch.gone {
-            self.remove_player(&mut t, uuid);
-            self.memo.remove(&uuid);
-        }
-        if was == Some(true) && !locator_bar {
-            self.break_all(&mut t);
-        }
-        // Players who joined (PlayerList.placeNewPlayer: addPlayer).
-        for p in players {
-            if self.memo.contains_key(&p.uuid) {
+            if self.memo.contains_key(&uuid) {
                 continue;
             }
-            let center = p.chunk();
-            t.view.insert(p.uuid, (center, p.view_distance));
-            let transmitting = p.transmitting;
-            self.memo.insert(
-                p.uuid,
-                Memo {
-                    position: p.position,
-                    view_center: center,
-                    transmitting,
-                    team: p.team.clone(),
-                    icon: p.icon.clone(),
-                },
-            );
-            if p.receive_range > 0.0 {
-                self.add_player(&mut t, p.uuid, transmitting);
-            } else if transmitting {
-                self.track(&mut t, p.uuid);
+            let Some(slot) = slots.get(uuid) else {
+                continue;
+            };
+            let referenced = self
+                .connections
+                .iter()
+                .flatten()
+                .any(|row| row.cells.get(slot as usize).is_some_and(|c| c.is_some()));
+            if !referenced {
+                slots.release(uuid);
             }
         }
-        if was == Some(false) && locator_bar {
-            for k in 0..self.players.len() {
-                let player = self.players[k];
-                self.update_player(&mut t, player);
-            }
-        }
-        // Nobody hid, showed or changed team or icon: the moves alone, worked out by receiver.
-        if players.len() >= by_receiver
-            && players.iter().all(|p| {
-                let memo = &self.memo[&p.uuid];
-                p.transmitting == memo.transmitting && p.team == memo.team && p.icon == memo.icon
-            })
-        {
-            self.moves_by_receiver(&mut t, players);
-            return;
-        }
-        for p in players {
-            let memo = &self.memo[&p.uuid];
-            // Entity.setPosRaw, then ServerChunkCache.move.
-            if memo.position != p.position {
-                let moved_view = memo.view_center != p.chunk();
-                let transmitting = memo.transmitting;
-                self.memo.get_mut(&p.uuid).unwrap().position = p.position;
-                if !p.first_tick {
-                    if transmitting {
-                        self.update_waypoint(&mut t, p.uuid);
-                    }
-                    if p.receive_range > 0.0 {
-                        self.update_player(&mut t, p.uuid);
-                    }
-                }
-                if moved_view {
-                    self.memo.get_mut(&p.uuid).unwrap().view_center = p.chunk();
-                    t.view.insert(p.uuid, (p.chunk(), p.view_distance));
-                }
-                if p.receive_range > 0.0 {
-                    self.update_player(&mut t, p.uuid);
-                }
-            }
-            // LivingEntity.onAttributeUpdated(WAYPOINT_TRANSMIT_RANGE).
-            let transmitting = p.transmitting;
-            if transmitting != self.memo[&p.uuid].transmitting {
-                self.memo.get_mut(&p.uuid).unwrap().transmitting = transmitting;
-                if transmitting {
-                    self.track(&mut t, p.uuid);
-                } else {
-                    self.untrack(&mut t, p.uuid);
-                }
-            }
-            // ServerScoreboard: a team joined, left or recoloured remakes the connections.
-            if p.team != self.memo[&p.uuid].team {
-                self.memo.get_mut(&p.uuid).unwrap().team = p.team.clone();
-                for k in 0..self.players.len() {
-                    let receiver = self.players[k];
-                    self.create_connection(&mut t, receiver, p.uuid);
-                }
-            }
-            // `WaypointCommand.mutateIcon`: a changed icon is untracked, then
-            // tracked again, whatever the transmit range.
-            if p.icon != self.memo[&p.uuid].icon {
-                self.memo.get_mut(&p.uuid).unwrap().icon = p.icon.clone();
-                self.untrack(&mut t, p.uuid);
-                self.track(&mut t, p.uuid);
-            }
-        }
+        self.slots = slots;
     }
 
     /// The moves loop of [`Self::tick_with_into`] when nobody hid, showed or changed team or icon, row by
@@ -910,9 +1211,10 @@ impl Waypoints {
                 continue;
             }
             memo.position = player.position;
-            let moved_view = memo.view_center != player.chunk();
+            let chunk = Geometry::of(player).chunk;
+            let moved_view = memo.view_center != chunk;
             if moved_view {
-                memo.view_center = player.chunk();
+                memo.view_center = chunk;
             }
             moves.push(Move {
                 uuid: player.uuid,
@@ -922,7 +1224,7 @@ impl Waypoints {
                     .then(|| self.waypoints.iter().position(|w| *w == player.uuid))
                     .flatten(),
                 receives: player.receive_range > 0.0,
-                new_view: moved_view.then(|| (player.chunk(), player.view_distance)),
+                new_view: moved_view.then_some((chunk, player.view_distance)),
             });
         }
         if moves.is_empty() {
@@ -932,6 +1234,7 @@ impl Waypoints {
         // listed as receivers (`updatePlayer` runs on their own row all the same).
         struct Job {
             receiver: u128,
+            slot: Slot,
             listed: bool,
             view: View,
             row: Row,
@@ -947,18 +1250,33 @@ impl Waypoints {
                     .filter(|m| m.receives && !self.players.contains(&m.uuid))
                     .map(|m| (m.uuid, false)),
             )
-            .map(|(receiver, listed)| Job {
-                receiver,
-                listed,
-                view: t.view.get(&receiver).copied(),
-                row: self.connections.remove(&receiver).unwrap_or_default(),
-                out: Vec::new(),
+            .map(|(receiver, listed)| {
+                let slot = t.s.slots.get(receiver).expect("receiver has a slot");
+                Job {
+                    receiver,
+                    slot,
+                    listed,
+                    view: t.view.get(slot as usize).copied().flatten(),
+                    row: self
+                        .connections
+                        .get_mut(slot as usize)
+                        .and_then(Option::take)
+                        .unwrap_or_default(),
+                    out: Vec::new(),
+                }
             })
             .collect();
         let (s, moves) = (&t.s, &moves);
-        let sources: Vec<_> = self.waypoints.iter().map(|&w| (w, s.player(w))).collect();
+        let sources: Vec<_> = self
+            .waypoints
+            .iter()
+            .map(|&w| {
+                let slot = s.slots.get(w).expect("waypoint has a slot");
+                (w, slot, s.player_at_slot(slot as usize))
+            })
+            .collect();
         let work = |job: &mut Job, settled: &mut Vec<bool>, out: &mut Vec<(u32, C)>| {
-            let receiver = s.player(job.receiver);
+            let receiver = s.player_at_slot(job.slot as usize);
             settled.clear();
             settled.resize(sources.len(), false);
             let mut to = Receiving {
@@ -969,8 +1287,8 @@ impl Waypoints {
             };
             let update = |to: &mut Receiving, settled: &mut [bool], at: usize| {
                 if !settled[at] {
-                    let (source, player) = sources[at];
-                    settled[at] = s.update_pair(to, source, player.zip(receiver));
+                    let (source, slot, player) = sources[at];
+                    settled[at] = s.update_pair(to, source, slot, player.zip(receiver));
                 }
             };
             for m in moves {
@@ -1018,7 +1336,11 @@ impl Waypoints {
         }
         for job in jobs {
             t.out.extend(job.out);
-            self.connections.insert(job.receiver, job.row);
+            let i = job.slot as usize;
+            if i >= self.connections.len() {
+                self.connections.resize_with(i + 1, || None);
+            }
+            self.connections[i] = Some(job.row);
         }
     }
 }
@@ -1531,5 +1853,332 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn row_keeps_insertion_order_and_packs_holes() {
+        let mut slots = Slots::default();
+        let sources: Vec<Slot> = (0..24).map(|i| slots.intern(i as u128 + 1)).collect();
+        let mut row = Row::default();
+        let make = |tag: u8| Connection {
+            kind: Kind::Block([i32::from(tag), 64, 0]),
+            icon: Icon::default(),
+        };
+        for (i, &slot) in sources.iter().enumerate() {
+            row.put(slot, make(i as u8));
+        }
+        // Remaking in place keeps the original position.
+        row.put(sources[5], make(99));
+        assert_eq!(
+            row.order.iter().flatten().copied().collect::<Vec<_>>(),
+            sources
+        );
+        assert_eq!(
+            row.get_mut(sources[5]).unwrap().kind,
+            Kind::Block([99, 64, 0])
+        );
+
+        // Removing past the hole threshold packs the row and preserves survivor order.
+        for &slot in &sources[..13] {
+            assert!(row.take(slot).is_some());
+        }
+        assert_eq!(row.live, 11);
+        assert_eq!(row.order.len(), 11, "holes were packed");
+        let expected: Vec<(Slot, u8)> = sources
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(13)
+            .map(|(i, slot)| (slot, i as u8))
+            .collect();
+        assert_eq!(
+            row.order.iter().flatten().copied().collect::<Vec<_>>(),
+            expected.iter().map(|&(slot, _)| slot).collect::<Vec<_>>()
+        );
+        for &(slot, tag) in &expected {
+            assert_eq!(
+                row.get_mut(slot).unwrap().kind,
+                Kind::Block([i32::from(tag), 64, 0])
+            );
+        }
+
+        // A reused slot appends at the end and removal keeps skipping tombstones.
+        row.put(sources[0], make(42));
+        assert_eq!(row.order.last().copied().flatten(), Some(sources[0]));
+        for &(slot, _) in &expected {
+            assert!(row.take(slot).is_some());
+        }
+        assert!(row.take(sources[0]).is_some());
+        assert_eq!(row.live, 0);
+        assert!(row.take(sources[0]).is_none());
+        assert_eq!(row.sources(&slots).count(), 0);
+    }
+
+    #[test]
+    fn slots_release_and_reuse_slots() {
+        let mut slots = Slots::default();
+        let a = slots.intern(11);
+        let b = slots.intern(22);
+        assert_ne!(a, b);
+        slots.release(11);
+        assert_eq!(slots.get(11), None);
+        assert_eq!(slots.intern(33), a, "the freed slot is reused first");
+        assert_eq!(slots.uuid(a), 33);
+        assert_eq!(slots.len(), 2);
+    }
+
+    #[test]
+    fn distance_boundaries_follow_f32_semantics() {
+        let mut cases = Vec::new();
+        let deltas = [
+            -0.02, -1.0e-3, -1.0e-4, -1.0e-5, -1.0e-6, -1.0e-7, 0.0, 1.0e-7, 1.0e-6, 1.0e-5,
+            1.0e-4, 1.0e-3, 0.02,
+        ];
+        for center in [1.0_f64, 10.0, 64.0, 100.0, 332.0] {
+            for &delta in &deltas {
+                cases.push((center, center + delta, 0.0, 0.0));
+            }
+        }
+        for &delta in &deltas {
+            cases.push((PLAYER_RANGE, 332.0 + delta, 0.0, 0.0));
+            let diagonal = (332.0 + delta) / 2.0_f64.sqrt();
+            cases.push((PLAYER_RANGE, diagonal, diagonal, 0.0));
+        }
+        for (range, distance, y, z) in cases {
+            let mut a = player(1, 10, [0.0, 64.0, 0.0]);
+            let mut b = player(2, 20, [distance, 64.0 + y, z]);
+            a.transmit_range = range;
+            a.receive_range = range;
+            b.transmit_range = range;
+            b.receive_range = range;
+            let mut w = Waypoints::default();
+            let out = w.tick(&[a, b], &[], true);
+            let d = (distance * distance + y * y + z * z).sqrt() as f32;
+            let ignored = f64::from(d) >= range;
+            if ignored {
+                assert!(out.is_empty(), "range {range}, distance {distance}");
+                continue;
+            }
+            assert_eq!(
+                to(&out, 10)[0].0,
+                waypoint_operation::TRACK,
+                "range {range}, distance {distance}"
+            );
+            assert_eq!(
+                to(&out, 20)[0].0,
+                waypoint_operation::TRACK,
+                "range {range}, distance {distance}"
+            );
+            assert_eq!(
+                matches!(to(&out, 10)[0].1, WaypointTarget::Azimuth(_)),
+                d > REALLY_FAR,
+                "really-far boundary at distance {distance}"
+            );
+        }
+    }
+
+    #[test]
+    fn mass_spectator_and_level_change_disconnect_correctly() {
+        let n = 24usize;
+        let mut w = Waypoints::default();
+        let mut players: Vec<Player> = (0..n)
+            .map(|i| {
+                let mut p = player(
+                    i as u128 + 1,
+                    i as u32,
+                    [(i % 6) as f64 + 0.5, 64.0, (i / 6) as f64 + 0.5],
+                );
+                p.view_distance = 4;
+                p
+            })
+            .collect();
+        w.tick(&players, &[], true);
+        assert!(w.tick(&players, &[], true).is_empty());
+
+        // Half switch to spectator and move within their block: non-spectator receivers lose them.
+        for p in players.iter_mut().step_by(2) {
+            p.spectator = true;
+            p.position[0] += 0.25;
+        }
+        let out = w.tick(&players, &[], true);
+        let spectators = n / 2;
+        assert_eq!(out.len(), spectators * spectators);
+        for (conn, packet) in &out {
+            let C::TrackedWaypoint(packet) = packet else {
+                panic!("unexpected packet");
+            };
+            assert_eq!(packet.operation, waypoint_operation::UNTRACK);
+            assert_eq!(packet.target, WaypointTarget::Empty);
+            assert!(!players[*conn as usize].spectator);
+        }
+        assert!(w.tick(&players, &[], true).is_empty());
+
+        // Everyone changes level in one tick: each row disconnects all of its sources.
+        let held: usize = w.connections.iter().flatten().map(|row| row.live).sum();
+        let away: Vec<(u128, u32)> = players.iter().map(|p| (p.uuid, p.conn.unwrap())).collect();
+        let out = w.tick_level(&[], &away, &[], true);
+        assert_eq!(out.len(), held);
+        for (_, packet) in &out {
+            let C::TrackedWaypoint(packet) = packet else {
+                panic!("unexpected packet");
+            };
+            assert_eq!(packet.operation, waypoint_operation::UNTRACK);
+            assert_eq!(packet.target, WaypointTarget::Empty);
+        }
+        assert!(w.connections.iter().all(Option::is_none));
+        assert_eq!(w.players.len(), 0);
+        assert_eq!(w.waypoints.len(), 0);
+
+        // Rejoining rebuilds every connection once nobody is a spectator.
+        for p in &mut players {
+            p.spectator = false;
+        }
+        let out = w.tick(&players, &[], true);
+        assert_eq!(out.len(), n * (n - 1));
+        assert!(out.iter().all(|(_, p)| matches!(
+            p,
+            C::TrackedWaypoint(packet) if packet.operation == waypoint_operation::TRACK
+        )));
+    }
+
+    fn median(values: &mut [u64]) -> u64 {
+        values.sort_unstable();
+        values[values.len() / 2]
+    }
+
+    fn benchmark_players(count: usize, spread: bool) -> Vec<Player> {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        (0..count)
+            .map(|i| {
+                let position = if spread {
+                    [next(320) as f64 - 160.0, 64.0, next(320) as f64 - 160.0]
+                } else {
+                    [(i % 16) as f64 + 0.5, 64.0, (i / 16) as f64 + 0.5]
+                };
+                let mut p = player(i as u128 + 1, i as u32, position);
+                p.view_distance = 4;
+                p
+            })
+            .collect()
+    }
+
+    fn advance_bench(players: &mut [Player], _tick: usize, _spread: bool) {
+        for (i, p) in players.iter_mut().enumerate() {
+            let speed = 0.25 + (i % 4) as f64 * 0.0625;
+            p.position[0] += if i % 2 == 0 { speed } else { -speed };
+        }
+    }
+
+    fn report_bench(name: &str, packets: usize, mut samples: Vec<u64>, round_medians: Vec<u64>) {
+        let per_round_median = median(&mut round_medians.clone());
+        let mut spread_rounds = round_medians.clone();
+        spread_rounds.sort_unstable();
+        let median_ns = median(&mut samples);
+        println!(
+            "WAYPOINTS_BENCH {}",
+            serde_json::json!({
+                "case": name,
+                "implementation": "after",
+                "median_ns_per_tick": median_ns,
+                "round_median_ns": per_round_median,
+                "round_min_ns": spread_rounds[0],
+                "round_max_ns": spread_rounds[spread_rounds.len() - 1],
+                "round_medians_ns": round_medians,
+                "packets": packets,
+            })
+        );
+    }
+
+    #[test]
+    #[ignore = "performance measurement; requires SUNRISE_SEND_BENCH=1 on an idle machine"]
+    fn waypoints_send_benchmark() {
+        if std::env::var("SUNRISE_SEND_BENCH").as_deref() != Ok("1") {
+            eprintln!("Not measuring: explicitly set SUNRISE_SEND_BENCH=1 on an idle machine.");
+            return;
+        }
+        use std::time::Instant;
+        for (name, count, spread) in [
+            ("crowded-100", 100usize, false),
+            ("crowded-200", 200, false),
+            ("crowded-250", 250, false),
+            ("spread-250", 250, true),
+        ] {
+            let mut round_medians = Vec::new();
+            let mut all_samples = Vec::new();
+            let mut packets = 0usize;
+            for _round in 0..7 {
+                let mut players = benchmark_players(count, spread);
+                let mut w = Waypoints::default();
+                let mut scratch = TickScratch::default();
+                let mut out = Vec::new();
+                let mut samples = Vec::with_capacity(20);
+                for tick in 0..10 {
+                    advance_bench(&mut players, tick, spread);
+                    out.clear();
+                    w.tick_level_into(&players, &[], &[], true, &mut scratch, &mut out);
+                    let _ = std::hint::black_box(out.len());
+                }
+                for tick in 10..30 {
+                    advance_bench(&mut players, tick, spread);
+                    out.clear();
+                    let started = Instant::now();
+                    w.tick_level_into(&players, &[], &[], true, &mut scratch, &mut out);
+                    samples.push(started.elapsed().as_nanos() as u64);
+                    packets += out.len();
+                    let _ = std::hint::black_box(out.len());
+                }
+                assert!(packets > 0, "the scene must send packets");
+                round_medians.push(median(&mut samples));
+                all_samples.extend(samples);
+            }
+            report_bench(name, packets / 7 / 20, all_samples, round_medians);
+        }
+        for (name, spectator) in [("mass-spectator-250", true), ("mass-leave-250", false)] {
+            let mut round_medians = Vec::new();
+            let mut all_samples = Vec::new();
+            let mut packets = 0usize;
+            for _round in 0..21 {
+                let mut players = benchmark_players(250, false);
+                let mut w = Waypoints::default();
+                let mut scratch = TickScratch::default();
+                let mut out = Vec::new();
+                for tick in 0..10 {
+                    advance_bench(&mut players, tick, false);
+                    out.clear();
+                    w.tick_level_into(&players, &[], &[], true, &mut scratch, &mut out);
+                }
+                if spectator {
+                    advance_bench(&mut players, 10, false);
+                    for p in players.iter_mut().step_by(2) {
+                        p.spectator = true;
+                    }
+                }
+                let away: Vec<(u128, u32)> = if spectator {
+                    Vec::new()
+                } else {
+                    players.iter().map(|p| (p.uuid, p.conn.unwrap())).collect()
+                };
+                out.clear();
+                let started = Instant::now();
+                if spectator {
+                    w.tick_level_into(&players, &[], &[], true, &mut scratch, &mut out);
+                } else {
+                    w.tick_level_into(&[], &away, &[], true, &mut scratch, &mut out);
+                }
+                let elapsed = started.elapsed().as_nanos() as u64;
+                assert!(!out.is_empty(), "the transition must send packets");
+                packets += out.len();
+                let _ = std::hint::black_box(out.len());
+                round_medians.push(elapsed);
+                all_samples.push(elapsed);
+            }
+            report_bench(name, packets / 21, all_samples, round_medians);
+        }
     }
 }
