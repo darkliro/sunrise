@@ -407,10 +407,20 @@ fn choices_refuse_a_world_already_open_in_another_session() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     let lock = super::super::SessionLock::acquire(dir).unwrap();
-    assert!(choose_with(dir, &mods(&[]), &[], true, true).is_err());
+    assert!(choose(dir, true, true).is_err());
     assert!(!path(dir).exists());
     drop(lock);
-    assert!(choose_with(dir, &mods(&[]), &[], true, true).is_ok());
+    assert!(choose(dir, true, true).is_ok());
+}
+
+#[test]
+fn choose_under_lock_runs_while_the_caller_holds_the_lock() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let lock = super::super::SessionLock::acquire(dir).unwrap();
+    choose_under_lock(dir, true, true).unwrap();
+    drop(lock);
+    assert!(choose_under_lock(dir, true, true).is_ok());
 }
 
 fn at_mut<'a>(tag: &'a mut Tag, path: &[&str]) -> &'a mut Tag {

@@ -685,7 +685,6 @@ fn fix_world_files_deferred(
             .unwrap_or_else(|| Tag::Compound(Compound::new()));
         from = data_version(&data, -1);
         let _ = fs::remove_file(base.join("level.dat_old"));
-        let _ = fs::remove_file(base.join("session.lock"));
     }
     update(Ty::Level, &mut data, from, CURRENT);
     add_versions(&mut data);

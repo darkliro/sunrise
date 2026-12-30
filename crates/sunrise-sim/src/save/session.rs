@@ -1,6 +1,6 @@
 use super::*;
 
-/// `DirectoryLock`: `session.lock` holds "\u{2603}" (UTF-16BE) under an exclusive
+/// `DirectoryLock`: `session.lock` holds "\u{2603}" (UTF-8) under an exclusive
 /// file lock for as long as the world is open, so two instances cannot share it.
 pub struct SessionLock(pub(super) fs::File, PathBuf);
 impl Drop for SessionLock {
@@ -20,11 +20,14 @@ impl SessionLock {
             .create(true)
             .truncate(false)
             .open(world.join("session.lock"))?;
-        file.try_lock()
-            .map_err(|_| format!("{} is already open in another instance", world.display()))?;
-        file.set_len(0)?;
-        file.write_all(&[0x26, 0x03])?;
-        file.flush()?;
+        file.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => {
+                format!("{} is already open in another instance", world.display())
+            }
+            fs::TryLockError::Error(e) => e.to_string(),
+        })?;
+        file.write_all(b"\xE2\x98\x83")?;
+        file.sync_all()?;
         Ok(Self(file, world.to_path_buf()))
     }
     /// The world directory this lock holds.
@@ -32,24 +35,24 @@ impl SessionLock {
         &self.1
     }
     /// `DirectoryLock.isLocked`: another copy holds the world's `session.lock`.
-    /// A world without the file is not locked; one whose file may not be opened
-    /// is.
-    pub fn is_locked(world: &Path) -> bool {
+    pub fn is_locked(world: &Path) -> Result<bool> {
         let file = match fs::OpenOptions::new()
             .write(true)
             .open(world.join("session.lock"))
         {
             Ok(file) => file,
-            Err(e) => return e.kind() == std::io::ErrorKind::PermissionDenied,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(true),
+            Err(e) => return Err(e.into()),
         };
         match file.try_lock() {
-            Err(fs::TryLockError::WouldBlock) => true,
-            Err(_) => false,
-            // Take the probe's own lock back at once, as `SessionLock` does on drop.
             Ok(()) => {
+                // Take the probe's own lock back at once, as `SessionLock` does on drop.
                 let _ = file.unlock();
-                false
+                Ok(false)
             }
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
         }
     }
 }
@@ -68,6 +71,14 @@ pub fn upgrade_older_world(world: &Path) -> Result<()> {
 }
 /// [`upgrade_older_world`] reporting to `progress`, which `FileFixerProgressScreen` reads.
 pub fn upgrade_older_world_with(
+    world: &Path,
+    progress: &sunrise_world::datafix::progress::UpgradeProgress,
+) -> Result<()> {
+    let _lock = SessionLock::acquire(world)?;
+    upgrade_older_world_with_under_lock(world, progress)
+}
+/// [`upgrade_older_world_with`] under a lock its caller already holds.
+pub fn upgrade_older_world_with_under_lock(
     world: &Path,
     progress: &sunrise_world::datafix::progress::UpgradeProgress,
 ) -> Result<()> {

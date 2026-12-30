@@ -1236,6 +1236,22 @@ fn older_worlds_are_upgraded_on_opening() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
+fn session_lock_blocks_old_world_upgrade_and_leaves_it_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("level.dat");
+    let old = Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(3955))]))]);
+    super::write_dat(&path, old).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let held = super::SessionLock::acquire(dir.path()).unwrap();
+    assert!(super::upgrade_older_world(dir.path()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(held);
+    super::upgrade_older_world(dir.path()).unwrap();
+    let version =
+        super::read_dat(&path).and_then(|r| super::number(r.get("Data")?.get("DataVersion")));
+    assert_eq!(version, Some(i64::from(super::DATA_VERSION)));
+}
+#[test]
 fn region_files_kept_open_stay_under_vanillas_cache_size() {
     let open_fds = || std::fs::read_dir("/dev/fd").map_or(0, |d| d.count());
     let dir = std::env::temp_dir().join(format!("sunrise-save-fds-{}", std::process::id()));
@@ -1481,14 +1497,17 @@ fn an_async_io_failure_retires_the_pending_snapshot_without_retrying_it() {
 #[test]
 fn session_lock_is_exclusive() {
     let dir = std::env::temp_dir().join(format!("sunrise-lock-{}", std::process::id()));
+    assert_eq!(super::SessionLock::is_locked(&dir).unwrap(), false);
     let first = super::SessionLock::acquire(&dir).expect("first lock");
+    assert_eq!(super::SessionLock::is_locked(&dir).unwrap(), true);
     assert!(super::SessionLock::acquire(&dir).is_err());
     drop(first);
+    assert_eq!(super::SessionLock::is_locked(&dir).unwrap(), false);
     // Windows refuses a read through another handle while the file is
     // locked, so the bytes are read once the lock is released.
     assert_eq!(
         std::fs::read(dir.join("session.lock")).unwrap(),
-        [0x26, 0x03]
+        b"\xE2\x98\x83"
     );
     assert!(super::SessionLock::acquire(&dir).is_ok());
     let _ = std::fs::remove_dir_all(&dir);

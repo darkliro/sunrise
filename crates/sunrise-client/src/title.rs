@@ -439,6 +439,8 @@ pub struct Title {
     restore_after_backup: bool,
     /// The running `WorldUpgrader` of `Mode::Optimize`.
     optimize: Option<WorldUpgrader>,
+    /// Held until `optimize` finishes; declared after it so it drops second.
+    optimize_lock: Option<crate::save::SessionLock>,
     /// The Erase Cached Data box as last drawn: x, y, width, height.
     erase_check: Cell<[f32; 4]>,
     /// The folder to open next, once that backup has finished.
@@ -855,6 +857,7 @@ impl Title {
             optimize_after_backup: None,
             restore_after_backup: false,
             optimize: None,
+            optimize_lock: None,
             erase_check: Cell::new([0.0; 4]),
             open_request: None,
             connect_request: None,
@@ -1615,6 +1618,14 @@ impl Title {
     /// older DataVersion is what converts it whole.
     fn begin_optimize(&mut self, world: WorldEntry, erase_cache: bool) {
         let dir = self.saves.join(&world.folder);
+        let lock = match crate::save::SessionLock::acquire(&dir) {
+            Ok(lock) => lock,
+            Err(_) => {
+                eprintln!("Failed to load datapacks, can't optimize world");
+                self.set_mode(Mode::Main);
+                return;
+            }
+        };
         // `getUnfixedDataTagWithFallback`: level.dat_old stands in for a level.dat that does not read.
         crate::save::fall_back_to_level_dat_old(&dir);
         if crate::save::needs_file_fixes(&dir)
@@ -1626,6 +1637,7 @@ impl Title {
         }
         let levels = world_upgrader::world_dimensions(&dir);
         self.optimize = Some(WorldUpgrader::new(&dir, levels, erase_cache, false));
+        self.optimize_lock = Some(lock);
         self.set_mode(Mode::Optimize { world });
     }
     /// `OptimizeWorldScreen.tick`: a finished upgrader ends the screen with `true`.
@@ -1657,6 +1669,7 @@ impl Title {
                 }
             }
         }
+        self.optimize_lock = None;
         self.return_to_list(Some(&folder));
     }
     /// `OptimizeWorldScreen.extractRenderState`.

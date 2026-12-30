@@ -114,7 +114,10 @@ fn prepare_level_data(
         .into());
     }
     if role.is_dedicated_server() && save_root.join("level.dat").exists() {
-        super::dedicated::biome_regions::choose(save_root, &game_dir.join("server.toml"))?;
+        super::dedicated::biome_regions::choose_under_lock(
+            save_root,
+            &game_dir.join("server.toml"),
+        )?;
     }
     Ok(())
 }
@@ -196,6 +199,7 @@ impl WorldRequest {
             create
         });
         let create = create.as_ref();
+        let lock = sunrise_sim::save::SessionLock::acquire(&save_root)?;
         prepare_level_data(
             options.execution_role,
             &save_root,
@@ -205,11 +209,9 @@ impl WorldRequest {
                 .as_deref()
                 .unwrap_or(std::path::Path::new(".")),
         )?;
-        sunrise_sim::save::upgrade_older_world_with(&save_root, upgrade)?;
+        sunrise_sim::save::upgrade_older_world_with_under_lock(&save_root, upgrade)?;
         sunrise_sim::save::migrate_legacy(&save_root)?;
-        let session = super::world_session::PreparedSession::open(
-            sunrise_sim::save::SessionLock::acquire(&save_root)?,
-        )?;
+        let session = super::world_session::PreparedSession::open(lock)?;
         sunrise_sim::save::migrate_sunrise_generated_structures(&save_root)?;
         // RandomSequences: the world's data/minecraft/random_sequences.dat.
         let rand_sequences = super::trading::read_random_sequences_bound(session.root())?;

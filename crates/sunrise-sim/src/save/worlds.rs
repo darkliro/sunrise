@@ -133,7 +133,7 @@ pub fn list_worlds(saves: &Path) -> Vec<WorldEntry> {
                 version: data.get("Version").and_then(|v| v.get("Name"))
                     .and_then(|v| match v { sunrise_core::nbt::Tag::String(s) => Some(s.to_string_lossy()), _ => None })
                     .unwrap_or_else(|| lang::get_or("selectWorld.versionUnknown", "Unknown")),
-                locked: crate::save::SessionLock::is_locked(&path),
+                locked: crate::save::SessionLock::is_locked(&path).unwrap_or(false),
                 corrupted: false,
                 incompatible: crate::save::incompatible_version(&path),
                 file_fixing: crate::save::needs_file_fixes(&path),

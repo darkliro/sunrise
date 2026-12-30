@@ -17,18 +17,22 @@ fn parse(text: &str) -> Result<Settings, String> {
     }
 }
 
-/// Records `server.toml`'s choices in `world`'s biome regions before it opens. A section that
-/// does not read stops the start.
-pub(in crate::game::server_side) fn choose(
+fn settings(config: &std::path::Path) -> sunrise_game_data::Result<Settings> {
+    match std::fs::read_to_string(config) {
+        Ok(text) => parse(&text).map_err(|e| format!("server.toml: {e}").into()),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(why) => Err(format!("server.toml: {why}").into()),
+    }
+}
+
+/// Records `server.toml`'s choices in `world`'s biome regions before it opens, under the
+/// caller's lock. A section that does not read stops the start.
+pub(in crate::game::server_side) fn choose_under_lock(
     world: &std::path::Path,
     config: &std::path::Path,
 ) -> sunrise_game_data::Result<()> {
-    let settings = match std::fs::read_to_string(config) {
-        Ok(text) => parse(&text).map_err(|e| format!("server.toml: {e}"))?,
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Settings::default(),
-        Err(why) => return Err(format!("server.toml: {why}").into()),
-    };
-    sunrise_sim::save::biome_regions::choose(
+    let settings = settings(config)?;
+    sunrise_sim::save::biome_regions::choose_under_lock(
         world,
         settings.missing == Missing::Vanilla,
         settings.adopt_installed,
