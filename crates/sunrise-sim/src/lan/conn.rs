@@ -1029,6 +1029,13 @@ impl PlayerSender {
         outbox.test_framed_through(published)
     }
 
+    #[cfg(any(test, feature = "test-payload-probe"))]
+    pub(crate) fn test_clear_queued(&self) {
+        if let To::Pool(outbox, _) = &self.to {
+            outbox.test_clear_queued();
+        }
+    }
+
     fn queue_body(&self, body: Body, close_on_full: bool) -> bool {
         if matches!(self.to, To::Disabled) {
             return false;

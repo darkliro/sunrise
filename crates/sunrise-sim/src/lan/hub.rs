@@ -5,7 +5,7 @@
 //! turns what they send into events for the gameplay code. It runs on the
 //! game thread inside the tick, only when the world is open to the network.
 use super::{
-    ActorIdentity, BodyPartsRef, GuestRead, Lan, ModePartsRef, NetEvent, PlayerBodies,
+    ActorIdentity, Body, BodyPartsRef, GuestRead, Lan, ModePartsRef, NetEvent, PlayerBodies,
     PlayerPartsRef, PlayerProgress, PlayerRecords, PlayerSlab, ProgressParts, ProgressPartsRef,
     abilities::PlayerAbilities,
     bodies::{BodyPose, BodyResolution},
@@ -50,6 +50,33 @@ use {
         world_movement::in_range_of_ground,
     },
 };
+
+/// One encoded packet fanning out: owned for a lone receiver, shared once for several.
+pub(in crate::lan) struct FanoutBody {
+    body: Option<Body>,
+}
+
+impl FanoutBody {
+    pub(in crate::lan) fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            body: Some(Body::Owned(bytes)),
+        }
+    }
+
+    pub(in crate::lan) fn next(&mut self, more: bool) -> Body {
+        if !more {
+            return self.body.take().expect("fanout body");
+        }
+        let body = self.body.take().expect("fanout body");
+        let body = match body {
+            Body::Owned(bytes) => Body::shared(bytes),
+            other => other,
+        };
+        let copy = body.clone();
+        self.body = Some(body);
+        copy
+    }
+}
 
 /// GameEvent types (ClientboundGameEventPacket).
 pub mod advancements;
@@ -1819,14 +1846,17 @@ impl Hub {
         );
     }
     fn broadcast_to<'g>(&self, packet: &C, guests: impl IntoIterator<Item = &'g Guest>) {
-        let mut body = None;
-        for g in guests {
-            if let C::RemoveEntities(p) = packet {
+        if let C::RemoveEntities(p) = packet {
+            for g in guests {
                 self.send_ordered_removal(g, &p.ids);
-            } else {
-                g.sender
-                    .send(body.get_or_insert_with(|| packet.encode()).clone());
             }
+            return;
+        }
+        let mut body = None;
+        let mut guests = guests.into_iter().peekable();
+        while let Some(g) = guests.next() {
+            let body = body.get_or_insert_with(|| FanoutBody::new(packet.encode()));
+            g.sender.send_body(body.next(guests.peek().is_some()));
         }
     }
     /// MinecraftServer.onGameRuleChanged: every player is told when
@@ -2004,36 +2034,40 @@ impl Hub {
     /// `PlayerList.broadcastAll(packet, dimension)`, for any level.
     pub fn broadcast_in_level(&self, dimension: &str, packet: &C) {
         let mut body = None;
-        for g in self
+        let mut recipients = self
             .guests
             .simulation_iter()
             .filter(|g| g.watches_level(dimension))
-        {
-            g.sender
-                .send(body.get_or_insert_with(|| packet.encode()).clone());
+            .peekable();
+        while let Some(g) = recipients.next() {
+            let body = body.get_or_insert_with(|| FanoutBody::new(packet.encode()));
+            g.sender.send_body(body.next(recipients.peek().is_some()));
         }
     }
     /// `DedicatedServer.sendLowDiskSpaceWarning`: the players with
     /// `PermissionLevel.ADMINS` (3) or more get `ClientboundLowDiskSpaceWarningPacket`.
     pub fn send_low_disk_space_warning(&self, players: &impl PlayerRecords) {
-        let body = C::LowDiskSpaceWarning(sunrise_protocol::packets::Empty).encode();
-        for g in self
+        let mut body =
+            FanoutBody::new(C::LowDiskSpaceWarning(sunrise_protocol::packets::Empty).encode());
+        let mut recipients = self
             .guests
             .iter()
             .filter(|g| g.placed && permission_of(g, players) >= 3)
-        {
-            g.sender.send(body.clone());
+            .peekable();
+        while let Some(g) = recipients.next() {
+            g.sender.send_body(body.next(recipients.peek().is_some()));
         }
     }
     pub fn broadcast_except(&self, conn: u32, packet: &C) {
         let mut body = None;
-        for g in self
+        let mut recipients = self
             .guests
             .simulation_iter()
             .filter(|g| g.placed && g.conn != conn && g.participates_online())
-        {
-            g.sender
-                .send(body.get_or_insert_with(|| packet.encode()).clone());
+            .peekable();
+        while let Some(g) = recipients.next() {
+            let body = body.get_or_insert_with(|| FanoutBody::new(packet.encode()));
+            g.sender.send_body(body.next(recipients.peek().is_some()));
         }
     }
 
@@ -2399,19 +2433,22 @@ impl Hub {
         // a native mod hides it from). A held player is not announced, and
         // not placed.
         if !held {
-            let joined = C::SystemChat(play::SystemChat {
-                content: self.joined_line(uuid, &name),
-                overlay: false,
-            })
-            .encode();
-            for g in self
+            let mut joined = FanoutBody::new(
+                C::SystemChat(play::SystemChat {
+                    content: self.joined_line(uuid, &name),
+                    overlay: false,
+                })
+                .encode(),
+            );
+            let mut recipients = self
                 .guests
                 .iter()
                 .filter(|g| g.placed && g.conn != conn && g.participates_online())
-            {
-                if self.sees(permission_of(g, &*players), uuid) {
-                    g.sender.send(joined.clone());
-                }
+                .filter(|g| self.sees(permission_of(g, &*players), uuid))
+                .map(|g| &g.sender)
+                .peekable();
+            while let Some(sender) = recipients.next() {
+                sender.send_body(joined.next(recipients.peek().is_some()));
             }
             self.guests.update(i, |guest| guest.placed = true);
             self.record_guest_joined(i, players);
@@ -2465,15 +2502,32 @@ impl Hub {
             // A held player is shown the entities around it, so it must know the players
             // who join meanwhile, or its client drops their entity (`ClientPacketListener`
             // adds a player only with its list entry).
+            let recipients: Vec<usize> = self
+                .guests
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| {
+                    (g.placed || g.held)
+                        && g.participates_online()
+                        && !level.is_some_and(|l| permission_of(g, &*players) < l)
+                })
+                .map(|(i, _)| i)
+                .collect();
             self.guests.update_all(|g| {
-                if (g.placed || g.held) && g.participates_online() {
-                    if level.is_some_and(|l| permission_of(g, &*players) < l) {
-                        g.tab_hidden.insert(uuid);
-                    } else {
-                        g.sender.send(newcomer.clone());
-                    }
+                if (g.placed || g.held)
+                    && g.participates_online()
+                    && level.is_some_and(|l| permission_of(g, &*players) < l)
+                {
+                    g.tab_hidden.insert(uuid);
                 }
             });
+            let mut recipients = recipients.into_iter().peekable();
+            let mut newcomer = FanoutBody::new(newcomer);
+            while let Some(i) = recipients.next() {
+                let more = recipients.peek().is_some();
+                self.guests
+                    .update(i, |g| g.sender.send_body(newcomer.next(more)));
+            }
         }
         self.send_level_info(i, ctx, true, None);
         // ServerLevel.addNewPlayer: the chunk tracking starts at the player.
@@ -2620,19 +2674,22 @@ impl Hub {
             (g.name.clone(), g.uuid, game_mode_of(g, &*players), g.conn)
         };
         if announce {
-            let joined = C::SystemChat(play::SystemChat {
-                content: self.joined_line(uuid, &name),
-                overlay: false,
-            })
-            .encode();
-            for g in self
+            let mut joined = FanoutBody::new(
+                C::SystemChat(play::SystemChat {
+                    content: self.joined_line(uuid, &name),
+                    overlay: false,
+                })
+                .encode(),
+            );
+            let mut recipients = self
                 .guests
                 .iter()
                 .filter(|g| g.placed && g.participates_online() && g.conn != conn)
-            {
-                if self.sees(permission_of(g, &*players), uuid) {
-                    g.sender.send(joined.clone());
-                }
+                .filter(|g| self.sees(permission_of(g, &*players), uuid))
+                .map(|g| &g.sender)
+                .peekable();
+            while let Some(sender) = recipients.next() {
+                sender.send_body(joined.next(recipients.peek().is_some()));
             }
         }
         let body = self.body_of(i, players);
@@ -2653,15 +2710,32 @@ impl Hub {
         })
         .encode();
         let level = self.hidden.get(&uuid).copied();
+        let recipients: Vec<usize> = self
+            .guests
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                g.participates_online()
+                    && (g.placed || g.held)
+                    && !level.is_some_and(|l| permission_of(g, &*players) < l)
+            })
+            .map(|(i, _)| i)
+            .collect();
         self.guests.update_all(|g| {
-            if g.participates_online() && (g.placed || g.held) {
-                if level.is_some_and(|l| permission_of(g, &*players) < l) {
-                    g.tab_hidden.insert(uuid);
-                } else {
-                    g.sender.send(newcomer.clone());
-                }
+            if g.participates_online()
+                && (g.placed || g.held)
+                && level.is_some_and(|l| permission_of(g, &*players) < l)
+            {
+                g.tab_hidden.insert(uuid);
             }
         });
+        let mut recipients = recipients.into_iter().peekable();
+        let mut newcomer = FanoutBody::new(newcomer);
+        while let Some(i) = recipients.next() {
+            let more = recipients.peek().is_some();
+            self.guests
+                .update(i, |g| g.sender.send_body(newcomer.next(more)));
+        }
     }
 
     /// The guest index of the player `uuid` placed from the hand-over `id` (its import or
@@ -4860,6 +4934,8 @@ pub(super) mod tests {
     mod displace_tests;
     mod effect_meta_tests;
     mod entity_move_check_tests;
+    mod fanout_send_bench;
+    mod fanout_tests;
     mod first_tick_recipe_tests;
     mod keep_alive_owner_tests;
     mod live_player_limit_tests;

@@ -224,6 +224,10 @@ impl Outbox {
     pub(super) fn queued(&self) -> usize {
         self.queue().bodies.len()
     }
+    #[cfg(any(test, feature = "test-payload-probe"))]
+    pub(super) fn test_clear_queued(&self) {
+        self.queue().bodies.clear();
+    }
     #[cfg(feature = "test-support")]
     pub(super) fn test_published(&self) -> usize {
         self.queue().test_published

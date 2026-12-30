@@ -2,7 +2,7 @@
 //! level events, animations and block containers with their clicks.
 use super::{
     GuestRead, GuestView, PlayerBodies, PlayerKey, PlayerProgress, PlayerRecords,
-    hub::{Hub, levels::HubLevelId},
+    hub::{FanoutBody, Hub, levels::HubLevelId},
     menu::{self, BlockOpeners, Menu, NativeMenuEvent, Rules, Slots, View},
     player_parts::NO_RECORD,
 };
@@ -131,9 +131,14 @@ impl Hub {
 
     /// One packet to each snapshotted connection, encoded once.
     pub fn send_to_each(&self, conns: &[u32], packet: &C) {
-        let body = packet.encode();
-        for g in conns.iter().filter_map(|c| self.guest(*c)) {
-            g.sender.send(body.clone());
+        let mut body = FanoutBody::new(packet.encode());
+        let mut recipients = conns
+            .iter()
+            .filter_map(|c| self.guest(*c))
+            .map(|g| &g.sender)
+            .peekable();
+        while let Some(sender) = recipients.next() {
+            sender.send_body(body.next(recipients.peek().is_some()));
         }
     }
 
@@ -150,13 +155,15 @@ impl Hub {
     /// `ChunkMap.sendToTrackingPlayers`: send to every placed guest that
     /// tracks the entity `id`, and wrapped to the clients viewing the level that do.
     pub fn send_to_tracking(&self, level: HubLevelId, id: i32, packet: &C) {
-        let body = packet.encode();
-        for g in self
+        let mut body = FanoutBody::new(packet.encode());
+        let mut recipients = self
             .guests
             .iter()
             .filter(|g| self.here(level, g) && g.tracker.is_tracking(id))
-        {
-            g.sender.send(body.clone());
+            .map(|g| &g.sender)
+            .peekable();
+        while let Some(sender) = recipients.next() {
+            sender.send_body(body.next(recipients.peek().is_some()));
         }
         self.send_view_trackers(level, id, packet);
     }
@@ -164,13 +171,15 @@ impl Hub {
     /// `ServerChunkCache.sendToTrackingPlayersAndSelf`: send to every placed
     /// guest that tracks the entity `id`, and to the guest whose entity it is.
     pub fn send_to_tracking_and_self(&self, level: HubLevelId, id: i32, packet: &C) {
-        let body = packet.encode();
-        for g in self
+        let mut body = FanoutBody::new(packet.encode());
+        let mut recipients = self
             .guests
             .iter()
             .filter(|g| self.here(level, g) && (g.entity_id == id || g.tracker.is_tracking(id)))
-        {
-            g.sender.send(body.clone());
+            .map(|g| &g.sender)
+            .peekable();
+        while let Some(sender) = recipients.next() {
+            sender.send_body(body.next(recipients.peek().is_some()));
         }
         self.send_view_trackers(level, id, packet);
     }
@@ -186,20 +195,23 @@ impl Hub {
         except: Option<u32>,
         players: &impl PlayerBodies,
     ) {
-        let body = packet.encode();
-        for g in self
+        let mut body = FanoutBody::new(packet.encode());
+        let mut recipients = self
             .guests
             .iter()
             .filter(|g| self.here(level, g) && Some(g.conn) != except)
-        {
-            let position = players
-                .body_view(g.player)
-                .expect(NO_RECORD)
-                .body
-                .position();
-            if within_range(at, position, range) {
-                g.sender.send(body.clone());
-            }
+            .filter(|g| {
+                let position = players
+                    .body_view(g.player)
+                    .expect(NO_RECORD)
+                    .body
+                    .position();
+                within_range(at, position, range)
+            })
+            .map(|g| &g.sender)
+            .peekable();
+        while let Some(sender) = recipients.next() {
+            sender.send_body(body.next(recipients.peek().is_some()));
         }
     }
 

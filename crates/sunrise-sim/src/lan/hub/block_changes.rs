@@ -1,9 +1,10 @@
 //! `ChunkHolder.broadcastChanges`: the light and blocks that changed in a level, to the players
 //! sent those chunks, and, wrapped with the level, to the players whose client views it
 //! (`viewed_levels`).
-use super::{Hub, levels::HubLevelId};
+use super::{FanoutBody, Hub, levels::HubLevelId};
 use crate::chunk::{Chunk, ConnectionCell};
 use crate::fast_hash::FxHashSet;
+use crate::lan::Body;
 use crate::lan::viewed_levels::send::Runs;
 use crate::world::{ChunkResend, World};
 use std::collections::BTreeMap;
@@ -39,6 +40,20 @@ pub(in crate::lan) fn group_bundle(
     groups: Vec<Vec<u8>>,
 ) -> impl Iterator<Item = Vec<u8>> {
     let delimiter = (!groups.is_empty()).then(|| C::BundleDelimiter(Empty).encode());
+    delimiter
+        .clone()
+        .into_iter()
+        .chain([body])
+        .chain(groups)
+        .chain(delimiter)
+}
+
+/// [`group_bundle`] for a body and groups already owned or shared by a fanout.
+pub(in crate::lan) fn group_bundle_bodies(
+    body: Body,
+    groups: Vec<Body>,
+) -> impl Iterator<Item = Body> {
+    let delimiter = (!groups.is_empty()).then(|| Body::from(C::BundleDelimiter(Empty).encode()));
     delimiter
         .clone()
         .into_iter()
@@ -196,60 +211,100 @@ impl Hub {
     /// Plain holders take the original body, with the same scoped run if needed.
     /// For a refused scoped resend, forget the stale column and let the view's
     /// usual requeue pick it up. Do not publish just one half of a pair.
-    fn send_to_holders_grouped(
+    pub(super) fn send_to_holders_grouped(
         &mut self,
         level: HubLevelId,
         holders: &[(usize, Option<Level>)],
-        body: &[u8],
-        groups: &[Vec<u8>],
+        body: Vec<u8>,
+        groups: Vec<Vec<u8>>,
         resend: Option<(i32, i32)>,
     ) {
         let dimension = self.row(level).key.id();
         for &(i, wrap) in holders {
+            let Some(wrap) = wrap else { continue };
             self.guests.update(i, |guest| {
                 let groups = if guest.negotiated_connection_groups() {
-                    groups
+                    &groups[..]
                 } else {
                     &[]
                 };
-                if let Some(wrap) = wrap {
-                    let mut runs = Runs::new(wrap);
-                    if runs.push_grouped(body, groups) {
-                        if groups.is_empty() {
-                            guest.sender.send_many(runs.finish());
-                        } else {
-                            guest.sender.send_batch(runs.finish());
-                        }
-                    } else if let Some(key @ (x, z)) = resend
-                        && let Some(view) = guest.viewed.views.get_mut(dimension)
-                    {
-                        view.sent.remove(&key);
-                        view.linger.remove(&key);
-                        view.dirty = true;
-                        let mut runs = Runs::new(wrap);
-                        runs.push(
-                            &C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [x, z] }).encode(),
-                        );
+                let mut runs = Runs::new(wrap);
+                if runs.push_grouped(&body, groups) {
+                    if groups.is_empty() {
                         guest.sender.send_many(runs.finish());
+                    } else {
+                        guest.sender.send_batch(runs.finish());
                     }
-                } else if groups.is_empty() {
-                    guest.sender.send(body.to_vec());
-                } else {
-                    guest
-                        .sender
-                        .send_batch(group_bundle(body.to_vec(), groups.to_vec()));
+                } else if let Some(key @ (x, z)) = resend
+                    && let Some(view) = guest.viewed.views.get_mut(dimension)
+                {
+                    view.sent.remove(&key);
+                    view.linger.remove(&key);
+                    view.dirty = true;
+                    let mut runs = Runs::new(wrap);
+                    runs.push(
+                        &C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [x, z] }).encode(),
+                    );
+                    guest.sender.send_many(runs.finish());
                 }
+            });
+        }
+        let grouped = !groups.is_empty();
+        let plain: Vec<(usize, bool)> = holders
+            .iter()
+            .filter(|&&(_, wrap)| wrap.is_none())
+            .map(|&(i, _)| (i, grouped && self.guests[i].negotiated_connection_groups()))
+            .collect();
+        if plain.is_empty() {
+            return;
+        }
+        let mut any_grouped = false;
+        let mut plain: Vec<(usize, bool, bool)> = plain
+            .into_iter()
+            .rev()
+            .map(|(i, grouped)| {
+                let more_groups = any_grouped;
+                any_grouped |= grouped;
+                (i, grouped, more_groups)
+            })
+            .collect();
+        plain.reverse();
+        let mut body_fan = FanoutBody::new(body);
+        let mut group_fans: Vec<FanoutBody> = groups.into_iter().map(FanoutBody::new).collect();
+        let mut delimiter_fan =
+            any_grouped.then(|| FanoutBody::new(C::BundleDelimiter(Empty).encode()));
+        let mut recipients = plain.into_iter().peekable();
+        while let Some((i, grouped, more_groups)) = recipients.next() {
+            let more_body = recipients.peek().is_some();
+            let body = body_fan.next(more_body);
+            self.guests.update(i, |guest| {
+                if !grouped {
+                    guest.sender.send_body(body);
+                    return;
+                }
+                let mut packets = Vec::with_capacity(group_fans.len() + 3);
+                if let Some(fan) = delimiter_fan.as_mut() {
+                    packets.push(fan.next(true));
+                }
+                packets.push(body);
+                for fan in &mut group_fans {
+                    packets.push(fan.next(more_groups));
+                }
+                if let Some(fan) = delimiter_fan.as_mut() {
+                    packets.push(fan.next(more_groups));
+                }
+                guest.sender.send_batch(packets);
             });
         }
     }
 
-    fn send_to_holders(
+    pub(super) fn send_to_holders(
         &mut self,
         level: HubLevelId,
         holders: &[(usize, Option<Level>)],
-        body: &[u8],
+        body: Vec<u8>,
     ) {
-        self.send_to_holders_grouped(level, holders, body, &[], None);
+        self.send_to_holders_grouped(level, holders, body, Vec::new(), None);
     }
 
     /// `ChunkHolder.broadcastChanges`' light part: the light sections that
@@ -282,7 +337,7 @@ impl Hub {
                 continue;
             };
             let body = self.encoder.light_update(shape, chunk, sections);
-            self.send_to_holders(level, &viewers, &body);
+            self.send_to_holders(level, &viewers, body);
         }
     }
 
@@ -379,7 +434,7 @@ impl Hub {
                     } else {
                         Vec::new()
                     };
-                self.send_to_holders_grouped(level, &holders, &body, &groups, Some(key));
+                self.send_to_holders_grouped(level, &holders, body, groups, Some(key));
                 // An explicit resend can omit a still-held column outside the current view.
                 // Do not discard ordinary updates unless all of their holders were covered.
                 if is_bulk
@@ -479,7 +534,7 @@ impl Hub {
                         .map(|(x, y, z)| entry([x, y, z], world.connection_cell(x, y, z)))
                         .collect(),
                 });
-                self.send_to_holders_grouped(level, &holders, &body, &[groups], None);
+                self.send_to_holders_grouped(level, &holders, body, vec![groups], None);
             }
         }
         if let Some(log) = &mut world.connection_group_log {
@@ -544,7 +599,13 @@ impl Hub {
                         entries,
                     })
                 });
-                self.send_to_holders_grouped(level, &holders, &body, groups.as_slice(), None);
+                self.send_to_holders_grouped(
+                    level,
+                    &holders,
+                    body,
+                    groups.into_iter().collect(),
+                    None,
+                );
                 self.send_block_entities(level, world, &holders, &positions);
             }
         });
@@ -585,7 +646,7 @@ impl Hub {
             })
             .try_encode()
             {
-                Ok(body) => self.send_to_holders(level, holders, &body),
+                Ok(body) => self.send_to_holders(level, holders, body),
                 Err(error) => log::warn!(
                     "[lan] block entity update at ({x}, {y}, {z}) could not be encoded: {error}"
                 ),

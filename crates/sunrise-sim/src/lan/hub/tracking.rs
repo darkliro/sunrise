@@ -531,19 +531,37 @@ impl Hub {
         self.broadcast_watching(&C::RemoveEntities(play::RemoveEntities {
             ids: vec![g.entity_id],
         }));
-        let left = C::SystemChat(play::SystemChat {
-            content: yellow_names(
-                "multiplayer.player.left",
-                vec![self.player_display_name(g.uuid, &g.name)],
-            ),
-            overlay: false,
-        })
-        .encode();
+        let mut left = FanoutBody::new(
+            C::SystemChat(play::SystemChat {
+                content: yellow_names(
+                    "multiplayer.player.left",
+                    vec![self.player_display_name(g.uuid, &g.name)],
+                ),
+                overlay: false,
+            })
+            .encode(),
+        );
+        let recipients: Vec<usize> = if g.quiet_leave {
+            Vec::new()
+        } else {
+            self.guests
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.placed && !o.tab_hidden.contains(&g.uuid))
+                .map(|(i, _)| i)
+                .collect()
+        };
         self.guests.update_all(|o| {
-            if o.placed && !o.tab_hidden.remove(&g.uuid) && !g.quiet_leave {
-                o.sender.send(left.clone());
+            if o.placed {
+                o.tab_hidden.remove(&g.uuid);
             }
         });
+        let mut recipients = recipients.into_iter().peekable();
+        while let Some(i) = recipients.next() {
+            let more = recipients.peek().is_some();
+            self.guests
+                .update(i, |o| o.sender.send_body(left.next(more)));
+        }
         g
     }
 
@@ -628,13 +646,14 @@ impl Hub {
         let sync = self.row(level).sync;
         // MinecraftServer.tickServer: game time every 20 ticks (no clocks); clock changes arrive through `announce_clock_changes`.
         if self.ticks.is_multiple_of(20) {
-            let body = super::clock_sync::game_time_body(ctx.game_time);
-            for g in self
+            let mut body = FanoutBody::new(super::clock_sync::game_time_body(ctx.game_time));
+            let mut recipients = self
                 .guests
                 .simulation_iter()
                 .filter(|g| g.watches_level(dimension))
-            {
-                g.sender.send(body.clone());
+                .peekable();
+            while let Some(g) = recipients.next() {
+                g.sender.send_body(body.next(recipients.peek().is_some()));
             }
         }
         self.sync_ticking(ctx.tick_rate, ctx.tick_frozen, ctx.tick_steps);
@@ -809,11 +828,15 @@ impl Hub {
             .bodies_with(shape, &columns.chunks, world, &|x, z| {
                 streaming.and_then(|s| s.proto_sections(x, z))
             });
-        let mut encoded: Vec<Option<Vec<u8>>> = encoded_results
+        let mut encoded: Vec<Option<Body>> = encoded_results
             .into_iter()
             .enumerate()
             .map(|(j, result)| match result {
-                Ok(body) => Some(body),
+                Ok(body) => Some(if columns.uses[j] > 1 {
+                    Body::shared(body)
+                } else {
+                    Body::Owned(body)
+                }),
                 Err(error) => {
                     let chunk = columns.chunks[j];
                     log::warn!(
@@ -870,7 +893,10 @@ impl Hub {
                         } else {
                             encoded[j].as_ref().expect("valid chunk body").clone()
                         };
-                        block_changes::group_bundle(body, groups)
+                        block_changes::group_bundle_bodies(
+                            body,
+                            groups.into_iter().map(Body::from).collect(),
+                        )
                     });
                     if grouped {
                         g.sender.send_batch(bodies);
