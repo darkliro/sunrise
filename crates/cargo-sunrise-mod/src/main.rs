@@ -1655,6 +1655,11 @@ mod tests {
             !api.contains("git") && !api.contains("[package.metadata.sunrise]"),
             "{api}"
         );
+        assert_eq!(
+            api.lines().filter(|line| *line == "[workspace]").count(),
+            1,
+            "{api}"
+        );
         assert_eq!(sdk_fetch::pin(&path).unwrap(), commit);
         // No rows: the package still carries the SDK's revision for readers that require it.
         let rev = "fedcba9876543210fedcba9876543210fedcba98";
