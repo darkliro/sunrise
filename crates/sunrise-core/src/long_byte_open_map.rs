@@ -1,6 +1,13 @@
 //! fastutil 8.5.18 `Long2ByteOpenHashMap`: `DistanceManager`'s natural-spawn chunk map, ported bit for bit.
 use crate::long_open_set::{DEFAULT_INITIAL_SIZE, array_size, max_fill, mix_long};
 
+/// One key a backward-shift removal moved to another table slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotMove {
+    pub from: usize,
+    pub to: usize,
+}
+
 /// `it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap` with the default load factor.
 #[derive(Clone, Debug)]
 pub struct Long2ByteOpenHashMap {
@@ -92,44 +99,74 @@ impl Long2ByteOpenHashMap {
 
     /// `put(long, byte)`: the previous value, or the default return value for a new key.
     pub fn put(&mut self, key: i64, value: i8) -> i8 {
-        if key == 0 {
+        self.put_tracked(key, value).0
+    }
+
+    /// `put`, returning the key's final non-zero slot and whether the table rehashed.
+    pub fn put_tracked(&mut self, key: i64, value: i8) -> (i8, Option<usize>, bool) {
+        let slot = if key == 0 {
             if self.contains_null {
-                return std::mem::replace(&mut self.null_value, value);
+                return (std::mem::replace(&mut self.null_value, value), None, false);
             }
             self.contains_null = true;
             self.null_value = value;
+            None
         } else {
             let pos = self.slot(key);
             if self.keys[pos] == key {
-                return std::mem::replace(&mut self.values[pos], value);
+                return (
+                    std::mem::replace(&mut self.values[pos], value),
+                    Some(pos),
+                    false,
+                );
             }
             self.keys[pos] = key;
             self.values[pos] = value;
-        }
+            Some(pos)
+        };
         let before = self.size;
         self.size += 1;
         if before >= self.max_fill {
             self.rehash(array_size(self.size + 1));
+            (self.default_return, None, true)
+        } else {
+            (self.default_return, slot, false)
         }
-        self.default_return
     }
 
     /// `remove(long)`: the removed value, or the default return value when absent.
     pub fn remove(&mut self, key: i64) -> i8 {
-        let old = if key == 0 {
+        self.remove_inner(key, None).0
+    }
+
+    /// `remove`, reporting the removed key's slot, shifted keys, and whether the table rehashed.
+    pub fn remove_tracked(
+        &mut self,
+        key: i64,
+        moves: &mut Vec<SlotMove>,
+    ) -> (i8, Option<usize>, bool) {
+        self.remove_inner(key, Some(moves))
+    }
+
+    fn remove_inner(
+        &mut self,
+        key: i64,
+        moves: Option<&mut Vec<SlotMove>>,
+    ) -> (i8, Option<usize>, bool) {
+        let (old, slot) = if key == 0 {
             if !self.contains_null {
-                return self.default_return;
+                return (self.default_return, None, false);
             }
             self.contains_null = false;
-            self.null_value
+            (self.null_value, None)
         } else {
             let pos = self.slot(key);
             if self.keys[pos] != key {
-                return self.default_return;
+                return (self.default_return, None, false);
             }
             let old = self.values[pos];
-            self.shift_keys(pos);
-            old
+            self.shift_keys(pos, moves);
+            (old, Some(pos))
         };
         self.size -= 1;
         if self.keys.len() > self.min_n
@@ -137,8 +174,34 @@ impl Long2ByteOpenHashMap {
             && self.keys.len() > DEFAULT_INITIAL_SIZE
         {
             self.rehash(self.keys.len() / 2);
+            (old, slot, true)
+        } else {
+            (old, slot, false)
         }
-        old
+    }
+
+    /// The table slot of a present non-zero key.
+    pub fn slot_of(&self, key: i64) -> Option<usize> {
+        if key == 0 {
+            return None;
+        }
+        let pos = self.slot(key);
+        (self.keys[pos] == key).then_some(pos)
+    }
+
+    /// The entry stored at `slot`, or `None` when the slot is empty.
+    pub fn key_value_at(&self, slot: usize) -> Option<(i64, i8)> {
+        let key = self.keys[slot];
+        (key != 0).then_some((key, self.values[slot]))
+    }
+
+    /// Visits each present non-zero entry with its table slot, in slot order.
+    pub fn for_each_slot(&self, mut visit: impl FnMut(usize, i64, i8)) {
+        for (slot, (&key, &value)) in self.keys.iter().zip(&self.values).enumerate() {
+            if key != 0 {
+                visit(slot, key, value);
+            }
+        }
     }
 
     /// Empties the map and keeps the table length, as `clear()` does.
@@ -185,7 +248,7 @@ impl Long2ByteOpenHashMap {
         self.max_fill = max_fill(new_n);
     }
 
-    fn shift_keys(&mut self, mut pos: usize) {
+    fn shift_keys(&mut self, mut pos: usize, mut moves: Option<&mut Vec<SlotMove>>) {
         loop {
             let last = pos;
             pos = (last + 1) & self.mask;
@@ -204,6 +267,12 @@ impl Long2ByteOpenHashMap {
                 if movable {
                     self.keys[last] = current;
                     self.values[last] = self.values[pos];
+                    if let Some(moves) = moves.as_mut() {
+                        moves.push(SlotMove {
+                            from: pos,
+                            to: last,
+                        });
+                    }
                     break;
                 }
                 pos = (pos + 1) & self.mask;

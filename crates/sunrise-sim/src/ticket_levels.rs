@@ -34,10 +34,10 @@
 //!
 //! Whoever the players are (the local player, LAN guests, a dedicated
 //! server's players), they count the same.
-use crate::fast_hash::FxHashMap;
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use sunrise_core::long_byte_open_map::Long2ByteOpenHashMap;
+use sunrise_core::long_byte_open_map::{Long2ByteOpenHashMap, SlotMove};
 use sunrise_core::position::{ChunkPos, SectionPos};
 
 /// `ChunkLevel`'s levels.
@@ -172,7 +172,7 @@ impl ViewedTicket {
 pub struct Levels(
     Option<Arc<Map>>,
     Option<(i32, i32, i32, i32)>,
-    Option<Arc<[(i32, i32)]>>,
+    Option<Arc<Vec<(i32, i32)>>>,
     u64,
 );
 
@@ -187,6 +187,7 @@ fn next_revision() -> u64 {
 /// small (players near each other, the usual case), sparse 16×16 tiles otherwise.
 /// Every block entity, mob and ticking chunk asks each tick. Tiling also avoids
 /// hashing every chunk when a player crossing a chunk boundary rebuilds the map.
+#[derive(Clone)]
 enum Map {
     Grid {
         x0: i32,
@@ -226,7 +227,7 @@ impl Map {
         }
     }
     #[cfg(test)]
-    fn random_tick_keys(&self) -> Arc<[(i32, i32)]> {
+    fn random_tick_keys(&self) -> Arc<Vec<(i32, i32)>> {
         let mut raw = Vec::new();
         match self {
             Self::Grid {
@@ -272,7 +273,7 @@ impl Map {
         for (x, z) in raw {
             ordered.add(ChunkPos::new(x, z).pack());
         }
-        Arc::from(
+        Arc::new(
             ordered
                 .iter()
                 .map(|packed| {
@@ -375,51 +376,122 @@ fn level_changes(old: Option<&Map>, new: Option<&Map>) -> Vec<LevelChange> {
 
 type Tile = Box<[(u8, u8); 256]>;
 
+#[derive(Clone, Copy)]
+struct TicketArea {
+    center: (i32, i32),
+    radius: i32,
+    kind: TicketAreaKind,
+}
+
+#[derive(Clone, Copy)]
+enum TicketAreaKind {
+    Player { view: i32, player_sim: i32 },
+    Forced,
+    Portal { base: i32 },
+    Spawn { radius: i32 },
+    Dragon,
+    Viewed(ViewedTicket),
+}
+
+impl TicketArea {
+    fn level(self, d: i32) -> (i32, i32) {
+        match self.kind {
+            TicketAreaKind::Player { view, player_sim } => (
+                i32::from(ENTITY_TICKING) + (d - view).max(0),
+                player_sim + d,
+            ),
+            TicketAreaKind::Forced => {
+                let level = i32::from(ENTITY_TICKING) + d;
+                (level, level)
+            }
+            TicketAreaKind::Portal { base } => {
+                let level = base + d;
+                (level, level)
+            }
+            TicketAreaKind::Spawn { radius } => (i32::from(FULL) - radius + d, i32::from(UNLOADED)),
+            TicketAreaKind::Dragon => {
+                let level = ARENA_LEVEL + d;
+                (level, level)
+            }
+            TicketAreaKind::Viewed(t) => t.level(d),
+        }
+    }
+}
+
+fn for_each_ticket_area(s: &Sources, recording: bool, mut visit: impl FnMut(TicketArea)) {
+    let (view, player_sim, reach) = reach(s, recording);
+    for &center in &s.players {
+        visit(TicketArea {
+            center,
+            radius: reach,
+            kind: TicketAreaKind::Player { view, player_sim },
+        });
+    }
+    for &center in &s.forced {
+        visit(TicketArea {
+            center,
+            radius: 1 + i32::from(recording),
+            kind: TicketAreaKind::Forced,
+        });
+    }
+    for &(center, base) in &s.portal {
+        visit(TicketArea {
+            center,
+            radius: ticket_radius(base, recording),
+            kind: TicketAreaKind::Portal { base },
+        });
+    }
+    for &(center, radius) in &s.spawn {
+        visit(TicketArea {
+            center,
+            radius: radius + GENERATION_HALO,
+            kind: TicketAreaKind::Spawn { radius },
+        });
+    }
+    if let Some(center) = s.dragon {
+        visit(TicketArea {
+            center,
+            radius: ARENA_RADIUS,
+            kind: TicketAreaKind::Dragon,
+        });
+    }
+    for &t in &s.viewed {
+        visit(TicketArea {
+            center: t.center,
+            radius: t.reach(recording),
+            kind: TicketAreaKind::Viewed(t),
+        });
+    }
+}
+
+fn map_box(s: &Sources, recording: bool) -> Option<(i64, i64, i64, i64)> {
+    let mut bounds: Option<(i64, i64, i64, i64)> = None;
+    for_each_ticket_area(s, recording, |area| {
+        let ((cx, cz), r) = (area.center, area.radius);
+        let (lo_x, lo_z, hi_x, hi_z) = (
+            i64::from(cx) - i64::from(r),
+            i64::from(cz) - i64::from(r),
+            i64::from(cx) + i64::from(r),
+            i64::from(cz) + i64::from(r),
+        );
+        bounds = Some(match bounds {
+            None => (lo_x, lo_z, hi_x, hi_z),
+            Some((a, b, c, d)) => (lo_x.min(a), lo_z.min(b), hi_x.max(c), hi_z.max(d)),
+        });
+    });
+    bounds
+}
+
 /// Sparse tiles keep each nearby run of levels contiguous. Construction hashes
 /// once per intersecting tile rather than once per chunk of every ticket.
+#[derive(Clone)]
 struct Tiled(FxHashMap<(i32, i32), Tile>);
 impl Tiled {
     /// The same levels as the grid, for tickets too far apart for one.
     fn new(s: &Sources, recording: bool) -> Self {
         // LOOKUP
         let mut map = Self(FxHashMap::default());
-        let (view, sim, reach) = reach(s, recording);
-        for &p in &s.players {
-            map.add(p, reach, i32::from(ENTITY_TICKING), view, sim);
-        }
-        for &p in &s.forced {
-            map.add(
-                p,
-                1 + i32::from(recording),
-                i32::from(ENTITY_TICKING),
-                0,
-                i32::from(ENTITY_TICKING),
-            );
-        }
-        for &(p, level) in &s.portal {
-            map.add(p, ticket_radius(level, recording), level, 0, level);
-        }
-        for &(center, radius) in &s.spawn {
-            map.add(
-                center,
-                radius + GENERATION_HALO,
-                i32::from(FULL) - radius,
-                0,
-                i32::from(UNLOADED),
-            );
-        }
-        if let Some(arena) = s.dragon {
-            map.add(
-                arena,
-                ARENA_RADIUS - i32::from(!recording),
-                ARENA_LEVEL,
-                0,
-                ARENA_LEVEL,
-            );
-        }
-        for t in &s.viewed {
-            map.add_with(t.center, t.reach(recording), |d| t.level(d));
-        }
+        for_each_ticket_area(s, recording, |area| map.add_area(area));
         map
     }
     fn get(&self, x: i32, z: i32) -> (u8, u8) {
@@ -427,17 +499,17 @@ impl Tiled {
             .get(&(x >> 4, z >> 4))
             .map_or(NONE, |tile| tile[((z & 15) * 16 + (x & 15)) as usize])
     }
-    /// Lower each cell to the minimum of its level and the source plus distance;
-    /// loading stays flat within the view distance.
-    fn add(&mut self, p: (i32, i32), r: i32, loading: i32, flat: i32, sim: i32) {
-        self.add_with(p, r, |d| (loading + (d - flat).max(0), sim + d));
+    fn add_area(&mut self, area: TicketArea) {
+        self.add_area_within(area, None);
     }
-    /// Lower each cell within `r` of `(px, pz)` to the minimum of its levels and `level` at its
-    /// distance.
-    fn add_with(&mut self, (px, pz): (i32, i32), r: i32, level: impl Fn(i32) -> (i32, i32)) {
+    fn add_area_within(&mut self, area: TicketArea, limit: Option<&FxHashSet<(i32, i32)>>) {
+        let ((px, pz), r) = (area.center, area.radius);
         let (x0, z0, x1, z1) = (px - r, pz - r, px + r, pz + r);
         for tz in z0 >> 4..=z1 >> 4 {
             for tx in x0 >> 4..=x1 >> 4 {
+                if limit.is_some_and(|limit| !limit.contains(&(tx, tz))) {
+                    continue;
+                }
                 let tile = self
                     .0
                     .entry((tx, tz))
@@ -445,7 +517,7 @@ impl Tiled {
                 let (bx, bz) = (tx * 16, tz * 16);
                 for z in z0.max(bz)..=z1.min(bz + 15) {
                     for x in x0.max(bx)..=x1.min(bx + 15) {
-                        let (loading, sim) = level((x - px).abs().max((z - pz).abs()));
+                        let (loading, sim) = area.level((x - px).abs().max((z - pz).abs()));
                         let e = &mut tile[((z - bz) * 16 + (x - bx)) as usize];
                         e.0 = e.0.min(loading.min(i32::from(NONE.0)) as u8);
                         e.1 = e.1.min(sim.min(i32::from(NONE.1)) as u8);
@@ -493,7 +565,7 @@ impl Levels {
     }
     /// Random-ticking chunk coordinates in `SimulationChunkTracker` fastutil order, or `None` without tickets.
     pub fn random_tick_keys(&self) -> Option<&[(i32, i32)]> {
-        self.2.as_deref()
+        self.2.as_deref().map(Vec::as_slice)
     }
     /// The loading track has `FullChunkStatus.ENTITY_TICKING`, independently
     /// of whether the simulation tracker also permits entities to tick.
@@ -937,6 +1009,17 @@ impl ChunkGraph {
         chunks: &mut Long2ByteOpenHashMap,
         source_level: &F,
     ) {
+        self.run_all_updates_with(chunks, source_level, |chunks, node, level, max_level| {
+            set_chunk_level(chunks, node, level, max_level);
+        });
+    }
+
+    fn run_all_updates_with<F: Fn(i64) -> i32>(
+        &mut self,
+        chunks: &mut Long2ByteOpenHashMap,
+        source_level: &F,
+        mut apply: impl FnMut(&mut Long2ByteOpenHashMap, i64, i32, i32),
+    ) {
         let max_level = self.level_count - 1;
         while !self.priority_queue.is_empty() {
             let node = self.priority_queue.remove_first();
@@ -946,14 +1029,14 @@ impl ChunkGraph {
                 .remove(&node)
                 .map_or(NO_COMPUTED_LEVEL, i32::from);
             if computed < level {
-                set_chunk_level(chunks, node, computed, max_level);
+                apply(chunks, node, computed, max_level);
                 let read = GraphRead {
                     chunks,
                     source_level,
                 };
                 self.check_neighbors_after_update(&read, node, computed, true);
             } else if computed > level {
-                set_chunk_level(chunks, node, max_level, max_level);
+                apply(chunks, node, max_level, max_level);
                 if computed != max_level {
                     let prio = self.calculate_priority(max_level, computed);
                     self.priority_queue.enqueue(node, prio);
@@ -1103,6 +1186,129 @@ impl NaturalSpawnChunks {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ActiveTickSlots {
+    bits: Vec<u64>,
+    zero: bool,
+}
+
+impl ActiveTickSlots {
+    fn set(&mut self, slot: usize, on: bool) {
+        let word = slot >> 6;
+        if word >= self.bits.len() {
+            if !on {
+                return;
+            }
+            self.bits.resize(word + 1, 0);
+        }
+        let mask = 1u64 << (slot & 63);
+        if on {
+            self.bits[word] |= mask;
+        } else {
+            self.bits[word] &= !mask;
+        }
+    }
+
+    fn get(&self, slot: usize) -> bool {
+        self.bits
+            .get(slot >> 6)
+            .is_some_and(|word| word & (1u64 << (slot & 63)) != 0)
+    }
+
+    fn move_slot(&mut self, from: usize, to: usize) {
+        let on = self.get(from);
+        self.set(from, false);
+        self.set(to, on);
+    }
+
+    fn rebuild(&mut self, chunks: &Long2ByteOpenHashMap, map: &Map) {
+        self.bits.clear();
+        self.bits.resize(chunks.capacity().div_ceil(64), 0);
+        self.zero = chunk_key_active(0, chunks.get(0), map);
+        chunks.for_each_slot(|slot, key, level| {
+            if chunk_key_active(key, level, map) {
+                self.set(slot, true);
+            }
+        });
+    }
+
+    fn sync_key(&mut self, chunks: &Long2ByteOpenHashMap, map: &Map, key: i64) {
+        let active = chunk_key_active(key, chunks.get(key), map);
+        if key == 0 {
+            self.zero = active;
+        } else if let Some(slot) = chunks.slot_of(key) {
+            self.set(slot, active);
+        }
+    }
+
+    fn push_coords(&self, chunks: &Long2ByteOpenHashMap, out: &mut Vec<(i32, i32)>) {
+        if self.zero {
+            out.push((0, 0));
+        }
+        for word_idx in (0..self.bits.len()).rev() {
+            let mut word = self.bits[word_idx];
+            while word != 0 {
+                let bit = 63 - word.leading_zeros() as usize;
+                let slot = word_idx * 64 + bit;
+                word &= !(1u64 << bit);
+                if slot < chunks.capacity()
+                    && let Some((key, _)) = chunks.key_value_at(slot)
+                {
+                    let pos = ChunkPos::unpack(key);
+                    out.push((pos.x, pos.z));
+                }
+            }
+        }
+    }
+}
+
+fn chunk_key_active(node: i64, level: i8, map: &Map) -> bool {
+    if level > ENTITY_TICKING as i8 {
+        return false;
+    }
+    let pos = ChunkPos::unpack(node);
+    map.get(pos.x, pos.z).0 <= BLOCK_TICKING
+}
+
+fn set_chunk_level_tracked(
+    chunks: &mut Long2ByteOpenHashMap,
+    tick_keys: &mut ActiveTickSlots,
+    map: &Map,
+    node: i64,
+    level: i32,
+    max_level: i32,
+    moves: &mut Vec<SlotMove>,
+) {
+    if level >= max_level {
+        moves.clear();
+        let (_, removed, rehashed) = chunks.remove_tracked(node, moves);
+        if rehashed {
+            tick_keys.rebuild(chunks, map);
+            return;
+        }
+        if node == 0 {
+            tick_keys.zero = false;
+        } else if let Some(slot) = removed {
+            tick_keys.set(slot, false);
+        }
+        for &SlotMove { from, to } in moves.iter() {
+            tick_keys.move_slot(from, to);
+        }
+    } else {
+        let (_, slot, rehashed) = chunks.put_tracked(node, level as i8);
+        if rehashed {
+            tick_keys.rebuild(chunks, map);
+            return;
+        }
+        let active = chunk_key_active(node, level as i8, map);
+        if node == 0 {
+            tick_keys.zero = active;
+        } else if let Some(slot) = slot {
+            tick_keys.set(slot, active);
+        }
+    }
+}
+
 /// The ticket types that simulate (`TicketType.doesSimulate`); a viewed area (#3716) is Sunrise's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SimKind {
@@ -1138,6 +1344,7 @@ struct SimulationChunkTracker {
     tickets: FxHashMap<i64, Vec<SimTicket>>,
     // ORDER: SimulationChunkTracker.chunks
     chunks: Long2ByteOpenHashMap,
+    tick_keys: ActiveTickSlots,
 }
 
 impl Default for SimulationChunkTracker {
@@ -1149,6 +1356,7 @@ impl Default for SimulationChunkTracker {
             graph: ChunkGraph::new(i32::from(FULL) + 1),
             tickets: FxHashMap::default(),
             chunks,
+            tick_keys: ActiveTickSlots::default(),
         }
     }
 }
@@ -1215,23 +1423,39 @@ impl SimulationChunkTracker {
         self.update(key, level, false);
     }
 
-    fn run_all_updates(&mut self) {
-        let tickets = &self.tickets;
-        let source = |node: i64| lowest_sim_level(tickets.get(&node));
-        self.graph.run_all_updates(&mut self.chunks, &source);
+    fn on_map_threshold_changes(&mut self, map: &Map, keys: &[i64]) {
+        for &key in keys {
+            self.tick_keys.sync_key(&self.chunks, map, key);
+        }
     }
 
-    fn random_tick_keys(&self, map: &Map) -> Arc<[(i32, i32)]> {
-        let mut keys = Vec::new();
-        for (packed, level) in self.chunks.iter() {
-            if level <= ENTITY_TICKING as i8 {
-                let pos = ChunkPos::unpack(packed);
-                if map.get(pos.x, pos.z).0 <= BLOCK_TICKING {
-                    keys.push((pos.x, pos.z));
-                }
-            }
+    fn run_all_updates(&mut self, map: &Map, track: bool) {
+        let tickets = &self.tickets;
+        let source = |node: i64| lowest_sim_level(tickets.get(&node));
+        if track {
+            let Self {
+                graph,
+                chunks,
+                tick_keys,
+                ..
+            } = self;
+            let mut moves = Vec::new();
+            graph.run_all_updates_with(chunks, &source, |chunks, node, level, max_level| {
+                set_chunk_level_tracked(chunks, tick_keys, map, node, level, max_level, &mut moves);
+            });
+        } else {
+            self.graph.run_all_updates(&mut self.chunks, &source);
+            self.tick_keys.rebuild(&self.chunks, map);
         }
-        Arc::from(keys)
+    }
+
+    fn random_tick_keys(&self, reuse: Option<Arc<Vec<(i32, i32)>>>) -> Arc<Vec<(i32, i32)>> {
+        let mut keys = reuse
+            .and_then(|keys| Arc::try_unwrap(keys).ok())
+            .unwrap_or_default();
+        keys.clear();
+        self.tick_keys.push_coords(&self.chunks, &mut keys);
+        Arc::new(keys)
     }
 }
 
@@ -1429,15 +1653,49 @@ impl ChunkTickets {
         if levels_unchanged && seats == self.sim_inputs.players && self.section_queue.is_empty() {
             return;
         }
+        let mut recorded_changes = None;
         let levels = match (sources.as_ref(), arrived) {
             (Some(s), Some(arrived)) => {
-                let (map, revision) = match &self.levels.0 {
-                    Some(map) if levels_unchanged => (map.clone(), self.levels.3),
-                    _ => (Arc::new(compute(s, self.recording)), next_revision()),
+                let old_map = self.levels.0.take();
+                let old_revision = self.levels.3;
+                let mut track_sim = false;
+                let mut eligibility = None;
+                let (map, revision) = if levels_unchanged {
+                    track_sim = true;
+                    (old_map.expect("unchanged levels have a map"), old_revision)
+                } else {
+                    let plan = match (old_map.as_ref(), self.sources.as_ref()) {
+                        (Some(old_map), Some(old_sources)) => {
+                            plan_incremental(old_map, old_sources, s, self.recording)
+                        }
+                        _ => None,
+                    };
+                    if let Some(plan) = plan {
+                        let mut map = old_map.expect("planned incremental map");
+                        let result =
+                            apply_incremental(Arc::make_mut(&mut map), s, plan, self.recording);
+                        if self.recording {
+                            recorded_changes = Some(result.changes);
+                        }
+                        eligibility = Some(result.eligibility);
+                        track_sim = true;
+                        (map, next_revision())
+                    } else {
+                        let new_map = compute(s, self.recording);
+                        if self.recording {
+                            recorded_changes =
+                                Some(level_changes(old_map.as_deref(), Some(&new_map)));
+                        }
+                        (Arc::new(new_map), next_revision())
+                    }
                 };
                 self.apply_sim_inputs(&arrived, seats);
-                self.sim_tracker.run_all_updates();
-                let keys = self.sim_tracker.random_tick_keys(&map);
+                if let Some(eligibility) = eligibility {
+                    self.sim_tracker
+                        .on_map_threshold_changes(&map, &eligibility);
+                }
+                self.sim_tracker.run_all_updates(&map, track_sim);
+                let keys = self.sim_tracker.random_tick_keys(self.levels.2.take());
                 // Tickets with no random tick of their own still get an empty box, not `None`.
                 Levels(
                     Some(map),
@@ -1447,6 +1705,9 @@ impl ChunkTickets {
                 )
             }
             _ => {
+                if self.recording && !levels_unchanged {
+                    recorded_changes = Some(level_changes(self.levels.0.as_deref(), None));
+                }
                 self.sim_tracker.reset();
                 self.natural_spawn = NaturalSpawnChunks::new();
                 self.sim_inputs = SimInputs::default();
@@ -1454,9 +1715,11 @@ impl ChunkTickets {
                 Levels(None, None, None, 0)
             }
         };
-        if self.recording && !levels_unchanged {
-            self.changes
-                .extend(level_changes(self.levels.0.as_deref(), levels.0.as_deref()));
+        if self.recording
+            && !levels_unchanged
+            && let Some(changes) = recorded_changes
+        {
+            self.changes.extend(changes);
         }
         self.levels = levels;
         self.sources = sources;
@@ -1908,37 +2171,13 @@ fn reach(s: &Sources, recording: bool) -> (i32, i32, i32) {
     (view, player_sim, reach)
 }
 
+fn lower_cell(cell: &mut (u8, u8), loading: i32, sim: i32) {
+    cell.0 = cell.0.min(loading.min(i32::from(NONE.0)) as u8);
+    cell.1 = cell.1.min(sim.min(i32::from(NONE.1)) as u8);
+}
+
 fn compute(s: &Sources, recording: bool) -> Map {
-    let (view, player_sim, reach) = reach(s, recording);
-    let boxes = s
-        .players
-        .iter()
-        .map(|&p| (p, reach))
-        .chain(s.forced.iter().map(|&f| (f, 1 + i32::from(recording))))
-        .chain(
-            s.portal
-                .iter()
-                .map(|&(p, level)| (p, ticket_radius(level, recording))),
-        )
-        .chain(
-            s.spawn
-                .iter()
-                .map(|&(center, radius)| (center, radius + GENERATION_HALO)),
-        )
-        .chain(s.dragon.map(|arena| (arena, ARENA_RADIUS)))
-        .chain(s.viewed.iter().map(|t| (t.center, t.reach(recording))));
-    let Some((x0, z0, x1, z1)) = boxes.fold(None, |b, ((x, z), r)| {
-        let (lo_x, lo_z, hi_x, hi_z) = (
-            i64::from(x) - i64::from(r),
-            i64::from(z) - i64::from(r),
-            i64::from(x) + i64::from(r),
-            i64::from(z) + i64::from(r),
-        );
-        Some(match b {
-            None => (lo_x, lo_z, hi_x, hi_z),
-            Some((a, b, c, d)) => (lo_x.min(a), lo_z.min(b), hi_x.max(c), hi_z.max(d)),
-        })
-    }) else {
+    let Some((x0, z0, x1, z1)) = map_box(s, recording) else {
         return Map::Tiled(Tiled(FxHashMap::default()));
     };
     let (width, depth) = ((x1 - x0 + 1) as u64, (z1 - z0 + 1) as u64);
@@ -1949,72 +2188,288 @@ fn compute(s: &Sources, recording: bool) -> Map {
     let mut cells = vec![NONE; (width * depth) as usize].into_boxed_slice();
     let mut lower = |x: i32, z: i32, loading: i32, sim: i32| {
         let i = ((z - z0) as u32 * width + (x - x0) as u32) as usize;
-        let e = &mut cells[i];
-        e.0 = e.0.min(loading.min(i32::from(NONE.0)) as u8);
-        e.1 = e.1.min(sim.min(i32::from(NONE.1)) as u8);
+        lower_cell(&mut cells[i], loading, sim);
     };
-    for &(px, pz) in &s.players {
-        for dz in -reach..=reach {
-            for dx in -reach..=reach {
+    for_each_ticket_area(s, recording, |area| {
+        let ((px, pz), r) = (area.center, area.radius);
+        for dz in -r..=r {
+            for dx in -r..=r {
                 let d = dx.abs().max(dz.abs());
-                lower(
-                    px + dx,
-                    pz + dz,
-                    i32::from(ENTITY_TICKING) + (d - view).max(0),
-                    player_sim + d,
-                );
+                let (loading, sim) = area.level(d);
+                lower(px + dx, pz + dz, loading, sim);
             }
         }
-    }
-    for &(fx, fz) in &s.forced {
-        for dz in -(1 + i32::from(recording))..=1 + i32::from(recording) {
-            for dx in -(1 + i32::from(recording))..=1 + i32::from(recording) {
-                let level = i32::from(ENTITY_TICKING) + dx.abs().max(dz.abs());
-                lower(fx + dx, fz + dz, level, level);
-            }
-        }
-    }
-    for &((cx, cz), base) in &s.portal {
-        let r = ticket_radius(base, recording);
-        for dz in -r..=r {
-            for dx in -r..=r {
-                let level = base + dx.abs().max(dz.abs());
-                lower(cx + dx, cz + dz, level, level);
-            }
-        }
-    }
-    for &((cx, cz), radius) in &s.spawn {
-        let reach = radius + GENERATION_HALO;
-        for dz in -reach..=reach {
-            for dx in -reach..=reach {
-                let level = i32::from(FULL) - radius + dx.abs().max(dz.abs());
-                lower(cx + dx, cz + dz, level, i32::from(UNLOADED));
-            }
-        }
-    }
-    if let Some((ax, az)) = s.dragon {
-        for dz in -ARENA_RADIUS..=ARENA_RADIUS {
-            for dx in -ARENA_RADIUS..=ARENA_RADIUS {
-                let level = ARENA_LEVEL + dx.abs().max(dz.abs());
-                lower(ax + dx, az + dz, level, level);
-            }
-        }
-    }
-    for t in &s.viewed {
-        let ((cx, cz), r) = (t.center, t.reach(recording));
-        for dz in -r..=r {
-            for dx in -r..=r {
-                let (loading, sim) = t.level(dx.abs().max(dz.abs()));
-                lower(cx + dx, cz + dz, loading, sim);
-            }
-        }
-    }
+    });
     Map::Grid {
         x0,
         z0,
         width,
         depth,
         cells,
+    }
+}
+
+fn only_players_changed(old: &Sources, new: &Sources) -> bool {
+    old.forced == new.forced
+        && old.portal == new.portal
+        && old.spawn == new.spawn
+        && old.dragon == new.dragon
+        && old.viewed == new.viewed
+        && old.view_distance == new.view_distance
+        && old.simulation_distance == new.simulation_distance
+        && old.players != new.players
+}
+
+fn player_diff(old: &[(i32, i32)], new: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut changed = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        match (old.get(i), new.get(j)) {
+            (Some(a), Some(b)) if a == b => {
+                i += 1;
+                j += 1;
+            }
+            (Some(a), Some(b)) if a < b => {
+                changed.push(*a);
+                i += 1;
+            }
+            (Some(_), Some(b)) => {
+                changed.push(*b);
+                j += 1;
+            }
+            (Some(a), None) => {
+                changed.push(*a);
+                i += 1;
+            }
+            (None, Some(b)) => {
+                changed.push(*b);
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    changed
+}
+
+enum IncrementalPlan {
+    Tiled {
+        affected: FxHashSet<(i32, i32)>,
+    },
+    Grid {
+        marked: Vec<bool>,
+        indices: Vec<usize>,
+    },
+}
+
+struct IncrementalResult {
+    eligibility: Vec<i64>,
+    changes: Vec<LevelChange>,
+}
+
+fn plan_incremental(
+    map: &Map,
+    old: &Sources,
+    new: &Sources,
+    recording: bool,
+) -> Option<IncrementalPlan> {
+    if !only_players_changed(old, new) {
+        return None;
+    }
+    let (x0, z0, x1, z1) = map_box(new, recording)?;
+    let (width, depth) = ((x1 - x0 + 1) as u64, (z1 - z0 + 1) as u64);
+    let changed = player_diff(&old.players, &new.players);
+    if changed.is_empty() {
+        return None;
+    }
+    if width * depth > GRID_CELLS {
+        let Map::Tiled(_) = map else {
+            return None;
+        };
+        let reach = reach(new, recording).2;
+        let mut affected = FxHashSet::default();
+        for &(px, pz) in &changed {
+            let (lx, lz, hx, hz) = (px - reach, pz - reach, px + reach, pz + reach);
+            for tz in lz >> 4..=hz >> 4 {
+                for tx in lx >> 4..=hx >> 4 {
+                    affected.insert((tx, tz));
+                }
+            }
+        }
+        Some(IncrementalPlan::Tiled { affected })
+    } else {
+        let Map::Grid {
+            x0: gx0,
+            z0: gz0,
+            width: gw,
+            depth: gd,
+            ..
+        } = map
+        else {
+            return None;
+        };
+        if i64::from(*gx0) != x0
+            || i64::from(*gz0) != z0
+            || u64::from(*gw) != width
+            || u64::from(*gd) != depth
+        {
+            return None;
+        }
+        let reach = reach(new, recording).2;
+        let w = *gw as usize;
+        let mut marked = vec![false; w * *gd as usize];
+        let mut indices = Vec::new();
+        for &(px, pz) in &changed {
+            for dz in -reach..=reach {
+                for dx in -reach..=reach {
+                    let x = i64::from(px) + i64::from(dx);
+                    let z = i64::from(pz) + i64::from(dz);
+                    let left = i64::from(*gx0);
+                    let top = i64::from(*gz0);
+                    if x >= left
+                        && x < left + i64::from(*gw)
+                        && z >= top
+                        && z < top + i64::from(*gd)
+                    {
+                        let idx = (z - top) as usize * w + (x - left) as usize;
+                        if !marked[idx] {
+                            marked[idx] = true;
+                            indices.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+        Some(IncrementalPlan::Grid { marked, indices })
+    }
+}
+
+fn apply_incremental(
+    map: &mut Map,
+    new_sources: &Sources,
+    plan: IncrementalPlan,
+    recording: bool,
+) -> IncrementalResult {
+    match plan {
+        IncrementalPlan::Tiled { affected } => {
+            let Map::Tiled(Tiled(tiles)) = map else {
+                unreachable!();
+            };
+            let mut old_tiles = FxHashMap::default();
+            for &key in &affected {
+                let loads = tiles.get(&key).map_or([NONE.0; 256], |tile| {
+                    let mut loads = [NONE.0; 256];
+                    for (dst, &(loading, _)) in loads.iter_mut().zip(tile.iter()) {
+                        *dst = loading;
+                    }
+                    loads
+                });
+                tiles.remove(&key);
+                old_tiles.insert(key, loads);
+            }
+            let mut tiled = Tiled(std::mem::take(tiles));
+            for_each_ticket_area(new_sources, recording, |area| {
+                tiled.add_area_within(area, Some(&affected));
+            });
+            *tiles = tiled.0;
+            let mut eligibility = Vec::new();
+            let mut changes = Vec::new();
+            for (key, old_loads) in old_tiles {
+                let (tx, tz) = key;
+                let tile = tiles.get(&key);
+                for (i, &old_loading) in old_loads.iter().enumerate() {
+                    let new_loading = tile.map_or(NONE.0, |tile| tile[i].0);
+                    let x = tx * 16 + (i as i32 & 15);
+                    let z = tz * 16 + (i as i32 >> 4);
+                    if (old_loading <= BLOCK_TICKING) != (new_loading <= BLOCK_TICKING) {
+                        eligibility.push(ChunkPos::new(x, z).pack());
+                    }
+                    if recording {
+                        let old = old_loading.min(UNLOADED);
+                        let new = new_loading.min(UNLOADED);
+                        if old != new {
+                            changes.push(LevelChange {
+                                chunk: (x, z),
+                                old,
+                                new,
+                            });
+                        }
+                    }
+                }
+            }
+            changes.sort_unstable_by_key(|change| change.chunk);
+            IncrementalResult {
+                eligibility,
+                changes,
+            }
+        }
+        IncrementalPlan::Grid { marked, indices } => {
+            let Map::Grid {
+                x0,
+                z0,
+                width,
+                depth,
+                cells,
+            } = map
+            else {
+                unreachable!();
+            };
+            let w = *width as usize;
+            let mut old_loads = Vec::with_capacity(indices.len());
+            for &idx in &indices {
+                old_loads.push(cells[idx].0);
+                cells[idx] = NONE;
+            }
+            for_each_ticket_area(new_sources, recording, |area| {
+                let ((px, pz), r) = (area.center, area.radius);
+                let x_lo = (i64::from(px) - i64::from(r)).max(i64::from(*x0));
+                let x_hi =
+                    (i64::from(px) + i64::from(r)).min(i64::from(*x0) + i64::from(*width) - 1);
+                let z_lo = (i64::from(pz) - i64::from(r)).max(i64::from(*z0));
+                let z_hi =
+                    (i64::from(pz) + i64::from(r)).min(i64::from(*z0) + i64::from(*depth) - 1);
+                if x_lo > x_hi || z_lo > z_hi {
+                    return;
+                }
+                for zz in z_lo..=z_hi {
+                    for xx in x_lo..=x_hi {
+                        let idx =
+                            (zz - i64::from(*z0)) as usize * w + (xx - i64::from(*x0)) as usize;
+                        if !marked[idx] {
+                            continue;
+                        }
+                        let d = (xx - i64::from(px)).abs().max((zz - i64::from(pz)).abs()) as i32;
+                        let (loading, sim) = area.level(d);
+                        lower_cell(&mut cells[idx], loading, sim);
+                    }
+                }
+            });
+            let mut eligibility = Vec::new();
+            let mut changes = Vec::new();
+            for (&idx, &old_loading) in indices.iter().zip(&old_loads) {
+                let new_loading = cells[idx].0;
+                let x = x0.wrapping_add((idx % w) as i32);
+                let z = z0.wrapping_add((idx / w) as i32);
+                if (old_loading <= BLOCK_TICKING) != (new_loading <= BLOCK_TICKING) {
+                    eligibility.push(ChunkPos::new(x, z).pack());
+                }
+                if recording {
+                    let old = old_loading.min(UNLOADED);
+                    let new = new_loading.min(UNLOADED);
+                    if old != new {
+                        changes.push(LevelChange {
+                            chunk: (x, z),
+                            old,
+                            new,
+                        });
+                    }
+                }
+            }
+            changes.sort_unstable_by_key(|change| change.chunk);
+            IncrementalResult {
+                eligibility,
+                changes,
+            }
+        }
     }
 }
 
@@ -2757,6 +3212,207 @@ mod tests {
             ];
             for (old, new) in &stored {
                 assert_eq!(level_changes(Some(old), Some(new)), expected, "case {case}");
+            }
+        }
+    }
+
+    fn assert_maps_match(actual: &Map, expected: &Map, context: &str) {
+        match (actual, expected) {
+            (
+                Map::Grid {
+                    x0: ax,
+                    z0: az,
+                    width: aw,
+                    depth: ad,
+                    cells: ac,
+                },
+                Map::Grid {
+                    x0: ex,
+                    z0: ez,
+                    width: ew,
+                    depth: ed,
+                    cells: ec,
+                },
+            ) => {
+                assert_eq!(
+                    (ax, az, aw, ad),
+                    (ex, ez, ew, ed),
+                    "{context}: grid geometry"
+                );
+                assert_eq!(ac, ec, "{context}: grid cells");
+            }
+            (Map::Tiled(actual), Map::Tiled(expected)) => {
+                assert_eq!(actual.0.len(), expected.0.len(), "{context}: tile count");
+                for (key, tile) in &actual.0 {
+                    assert_eq!(Some(tile), expected.0.get(key), "{context}: tile {key:?}");
+                }
+            }
+            #[cfg(test)]
+            (Map::Sparse(actual), Map::Sparse(expected)) => assert_eq!(actual, expected),
+            _ => panic!("{context}: map variant mismatch"),
+        }
+    }
+
+    #[test]
+    fn incremental_updates_match_fresh_compute_and_tick_key_order() {
+        let mut seed = 0x6a09_e667_f3bc_c909u64;
+        let mut next = |n: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % (2 * n as u64 + 1)) as i32 - n
+        };
+        let normalize = |mut s: Sources, tickets: &ChunkTickets| {
+            s.players.sort_unstable();
+            s.players.dedup();
+            s.forced.sort_unstable();
+            s.viewed.sort_unstable();
+            s.viewed.dedup();
+            s.portal = tickets
+                .portal_tickets()
+                .iter()
+                .map(|t| (t.chunk, t.level))
+                .collect();
+            s.portal.sort_unstable();
+            s.spawn = tickets.spawn_areas().collect();
+            s
+        };
+        for case in 0..24 {
+            let recording = case % 2 == 0;
+            let mode = case % 4;
+            let view = 3 + (case % 3) as i32;
+            let sim = 2 + ((case / 2) % 4) as i32;
+            let base = Sources {
+                players: match mode {
+                    0 => vec![(-6, -6), (6, 6), (next(2), next(2))],
+                    1 => vec![(0, 0), (2, 1), (1000, -1000), (next(1), 2)],
+                    2 => vec![(0, 0), (2, 0), (4, 1)],
+                    _ => vec![(0, 0), (1500, 1500), (1, 2)],
+                },
+                forced: vec![(2, -3)],
+                portal: Vec::new(),
+                spawn: Vec::new(),
+                dragon: (case % 3 == 0).then_some((1, 1)),
+                viewed: if case % 4 == 1 {
+                    vec![ViewedTicket {
+                        center: (-1, 1),
+                        radius: 1,
+                        ticking: true,
+                    }]
+                } else if case % 4 == 2 {
+                    vec![ViewedTicket {
+                        center: (0, -2),
+                        radius: 1,
+                        ticking: false,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                view_distance: view,
+                simulation_distance: sim,
+            };
+            let mut steps = Vec::new();
+            for step in 0..5 {
+                let mut s = base.clone();
+                match mode {
+                    0 => {
+                        s.players[2].0 += if step % 2 == 0 { 1 } else { -1 };
+                        s.players[2].1 += if step % 3 == 0 { -1 } else { 1 };
+                    }
+                    1 => {
+                        let p = step % 2;
+                        s.players[p].0 += 1;
+                        s.players[p].1 -= if step % 2 == 0 { 1 } else { 0 };
+                    }
+                    2 => {
+                        s.players[0] = match step {
+                            0 => (1000, 1000),
+                            1 => (998, 1001),
+                            2 => (1, 0),
+                            3 => (3, -1),
+                            _ => (2, 1),
+                        };
+                    }
+                    _ => {
+                        s.players[1] = match step {
+                            0 => (3, 1),
+                            1 => (4, 1),
+                            2 => (1600, -1600),
+                            3 => (2, -1),
+                            _ => (1500, 1500),
+                        };
+                    }
+                }
+                if step == 4 {
+                    s.forced.push((-2, 2));
+                }
+                steps.push(s);
+            }
+            let mut tickets = if case % 2 == 1 {
+                ChunkTickets::with_saved_portal(vec![PortalTicket {
+                    chunk: (1, -1),
+                    level: [30, 28, 32][case % 3],
+                    ticks_left: 20,
+                }])
+            } else {
+                ChunkTickets::default()
+            };
+            if case % 3 == 0 {
+                let _ = tickets.hold_spawn(None, (3, -2), SpawnTicketKind::Player);
+            }
+            if recording {
+                tickets.record_changes(true);
+            }
+            let mut previous_sources: Option<Sources> = None;
+            for (step, s) in steps.into_iter().enumerate() {
+                let before = tickets.levels();
+                let expected_sources = normalize(s.clone(), &tickets);
+                tickets.update(Some(s));
+                let levels = tickets.levels();
+                let map = levels.0.as_ref().expect("ticketed update has a map");
+                let expected_map = compute(&expected_sources, recording);
+                let context = format!("case {case} step {step} mode {mode}");
+                assert_maps_match(map, &expected_map, &context);
+                assert_eq!(
+                    levels.random_tick_bounds(),
+                    random_bounds(&expected_sources),
+                    "{context}: random bounds"
+                );
+                let mut reference_keys = Vec::new();
+                for (packed, level) in tickets.sim_tracker.chunks.iter() {
+                    if level <= ENTITY_TICKING as i8 {
+                        let pos = ChunkPos::unpack(packed);
+                        if map.get(pos.x, pos.z).0 <= BLOCK_TICKING {
+                            reference_keys.push((pos.x, pos.z));
+                        }
+                    }
+                }
+                assert_eq!(
+                    levels.random_tick_keys().unwrap(),
+                    reference_keys.as_slice(),
+                    "{context}: random tick keys"
+                );
+                if recording {
+                    let changes = tickets.take_changes();
+                    let expected_changes = level_changes(before.0.as_deref(), levels.0.as_deref());
+                    assert_eq!(changes, expected_changes, "{context}: reported changes");
+                }
+                if let Some(previous) = &previous_sources {
+                    if previous == &expected_sources {
+                        assert_eq!(
+                            levels.revision(),
+                            before.revision(),
+                            "{context}: unchanged sources keep revision"
+                        );
+                    } else {
+                        assert_ne!(
+                            levels.revision(),
+                            before.revision(),
+                            "{context}: changed sources take a new revision"
+                        );
+                    }
+                }
+                previous_sources = Some(expected_sources);
             }
         }
     }
