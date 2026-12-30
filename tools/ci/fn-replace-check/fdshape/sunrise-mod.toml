@@ -32,13 +32,13 @@ ordinal = 0
 helper = "src/mixins/knockback.rs"
 bindings = [{ name = "value", ty = "f64", value = "$value" }]
 
-# The save path has the sign editor's borrowed-call shape and a slot in either SDK role.
+# A call directly beneath `&`, with a slot in either SDK role.
 [[native.mixin]]
 id = "borrowed_text_component"
 kind = "WRAP_OPERATION"
-target = "sunrise_gameplay::game::server_side::persist::display::write_text_display"
+target = "sunrise_gameplay_common::game::remote::remote_text"
 selector = "tag_to_json"
-require = 2
+require = 1
 ordinal = 0
 helper = "src/mixins/borrowed_text.rs"
 bindings = [
