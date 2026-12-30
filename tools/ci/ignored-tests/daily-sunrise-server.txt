@@ -1,7 +1,6 @@
 # The daily tests of sunrise-server: each is #[ignore = "daily"] in its source and runs once a day in the daily run,
 # where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted; tools/ci/move_to_daily.py writes them.
 sunrise-server admin::tests::mods_use_runtime_inventory_and_report_unavailability lib daily network
-sunrise-server api::tests::a_backup_whose_flush_fails_turns_saving_back_on lib daily network
 sunrise-server api::tests::a_token_and_a_port_from_server_toml lib daily network
 sunrise-server api::tests::auth_and_command_replies_match_api_v1_goldens lib daily network
 sunrise-server api::tests::backup_replies_match_api_v1_goldens lib daily network

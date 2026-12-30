@@ -432,6 +432,65 @@ pub(in crate::game) fn dimension_rel(id: &str, tail: &str) -> sunrise_sim::save:
     rel(&format!("{}/{tail}", dir.to_string_lossy()))
 }
 
+fn remove_snapshot(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_snapshot(from: &std::path::Path, to: &std::path::Path, root: bool) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+        entries.push(entry.map_err(|e| format!("{}: {e}", from.display()))?);
+    }
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| format!("{}: file name is not UTF-8", path.display()))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if kind.is_symlink() {
+            return Err(format!("{}: refusing symbolic link", path.display()));
+        }
+        let dest = to.join(&name);
+        if kind.is_dir() {
+            copy_snapshot(&path, &dest, false)?;
+        } else if kind.is_file() {
+            if root && name == "session.lock" {
+                continue;
+            }
+            std::fs::copy(&path, &dest).map_err(|e| format!("{}: {e}", path.display()))?;
+        } else {
+            return Err(format!("{}: refusing special file", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Copies a world tree into a backup snapshot stage, skipping only the root `session.lock`.
+pub(in crate::game) fn snapshot_world(
+    world: &std::path::Path,
+    stage: &std::path::Path,
+) -> Result<(), String> {
+    remove_snapshot(stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    if let Some(parent) = stage.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let result = copy_snapshot(world, stage, true);
+    if result.is_err() {
+        let _ = remove_snapshot(stage);
+    }
+    result
+}
+
 impl crate::game::ServerGame<'_> {
     /// Runs `f` on the open world's directory under one admission; `None` when no world is open.
     pub(in crate::game) fn with_world_dir<T>(
@@ -738,6 +797,36 @@ mod tests {
 
         assert!(session.release().is_err());
         assert!(SessionLock::acquire(dir.path()).is_err());
+    }
+
+    #[test]
+    fn snapshot_skips_the_root_lock_keeps_nested_ones_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path().join("world");
+        let nested = world.join("dimensions/minecraft/the_nether");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(world.join("level.dat"), b"level").unwrap();
+        std::fs::write(world.join("session.lock"), b"root").unwrap();
+        std::fs::write(nested.join("session.lock"), b"nested").unwrap();
+        let stage = dir.path().join(".sunrise/backup-snapshot");
+        snapshot_world(&world, &stage).unwrap();
+        assert_eq!(std::fs::read(stage.join("level.dat")).unwrap(), b"level");
+        assert!(!stage.join("session.lock").exists());
+        assert_eq!(
+            std::fs::read(stage.join("dimensions/minecraft/the_nether/session.lock")).unwrap(),
+            b"nested"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.txt");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, world.join("link")).unwrap();
+            let error = snapshot_world(&world, &stage).unwrap_err();
+            assert!(error.contains("symbolic link"), "{error}");
+            assert!(!stage.exists());
+            assert_eq!(std::fs::read(&outside).unwrap(), b"secret");
+        }
     }
 
     #[test]

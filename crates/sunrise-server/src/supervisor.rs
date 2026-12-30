@@ -398,9 +398,12 @@ pub fn run(dir: &Path) -> Result<(), String> {
 fn apply_queued(shared: &Shared, dir: &Path, config: &Config) -> Option<Watch> {
     let restore = shared.restore.lock().unwrap().take();
     if let Some((name, dimension)) = restore {
-        let done = match &dimension {
-            Some(d) => backup::restore_dimension(dir, config, &name, d),
-            None => backup::restore(dir, config, &name),
+        let done = {
+            let _one = shared.backing_up.lock().unwrap();
+            match &dimension {
+                Some(d) => backup::restore_dimension(dir, config, &name, d),
+                None => backup::restore(dir, config, &name),
+            }
         };
         let name = match &dimension {
             Some(d) => format!("{name} ({d})"),
@@ -432,6 +435,7 @@ fn switch(
     to: &str,
     timeout: Duration,
 ) -> Option<Watch> {
+    let _one = shared.backing_up.lock().unwrap();
     // `Instant + Duration` panics past its range: this runs after nothing is switched yet.
     let timeout = timeout.min(crate::api::MAX_UPDATE_TIMEOUT);
     let Some(install) = shared.install.as_ref() else {
@@ -506,6 +510,7 @@ fn came_up(shared: &Shared, w: &Watch) {
 /// Undoes a switch whose game never came up: `current` back on the release before, and the world as it
 /// was just before the switch (the one the new game left is kept in backups/).
 fn roll_back(shared: &Shared, dir: &Path, config: &Config, w: &Watch, reason: &str) {
+    let _one = shared.backing_up.lock().unwrap();
     note(
         shared,
         "ERROR",

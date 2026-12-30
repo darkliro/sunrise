@@ -513,7 +513,7 @@ impl Shared {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// A backup while the server runs: the game saves everything and stops writing while the zip is made.
+    /// A backup while the server runs: the game saves everything and freezes a snapshot the zip reads.
     pub fn back_up(&self, file_name: &str) -> Result<PathBuf, String> {
         let _one = self.backing_up.lock().unwrap();
         let config = Config::load(&self.dir)?;
@@ -529,40 +529,28 @@ impl Shared {
             }
         };
         if let Some(game) = game.as_mut() {
-            let saved = game.ask("console save-off").and_then(|_| {
-                // A big world's flush can take longer than an ordinary reply.
-                game.set_reply_timeout(FLUSH_TIMEOUT)?;
-                let flushed = game.ask("console save-all flush");
-                let _ = game.set_reply_timeout(engine::REPLY_TIMEOUT);
-                flushed
-            });
-            if let Err(e) = saved {
-                // Saving may be off already (a save-off whose reply was lost counts): it goes back
-                // on, or the game would run without autosaving until the next backup.
-                save_on(&self.dir, None);
-                return Err(format!("the game didn't save: {e}"));
+            let stage = backup::Stage::new(&self.dir)?;
+            game.set_reply_timeout(SNAPSHOT_TIMEOUT)
+                .map_err(|e| format!("the game didn't save: {e}"))?;
+            let reply = game
+                .ask("backup-snapshot")
+                .map_err(|e| format!("the game didn't save: {e}"))?;
+            if let Some(error) = reply.get("error").and_then(Value::as_str) {
+                return Err(format!("the game didn't save: {error}"));
             }
+            if reply["ok"] != true {
+                return Err(format!("the game didn't save: unexpected reply {reply}"));
+            }
+            return backup::create_staged(&self.dir, &config, file_name, stage.path());
         }
-        let result = backup::create(&self.dir, &config, file_name);
-        if let Some(game) = game.as_mut() {
-            save_on(&self.dir, Some(game));
-        }
-        result
+        backup::create(&self.dir, &config, file_name)
     }
 }
 
-/// How long a backup waits for the game's `save-all flush`.
+/// How long a big world's save can take.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Saving back on after a backup: over `game` when it is still in step, else (or when that
-/// fails) over a connection of its own, since a reply that timed out leaves the old one out of
-/// step.
-fn save_on(dir: &std::path::Path, game: Option<&mut engine::Control>) {
-    let sent = game.is_some_and(|g| g.ask("console save-on").is_ok());
-    if !sent {
-        let _ = engine::Control::connect(dir).and_then(|mut g| g.ask("console save-on"));
-    }
-}
+/// How long a backup waits for the game's snapshot request.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(FLUSH_TIMEOUT.as_secs() + 60);
 
 fn status(shared: &Shared) -> Value {
     let state = shared.state.lock().unwrap();
@@ -1386,59 +1374,101 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    #[test]
-    #[ignore = "daily"]
-    fn a_backup_whose_flush_fails_turns_saving_back_on() {
-        let dir = std::env::temp_dir().join(format!("sunrise-server-flush-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".sunrise")).unwrap();
-        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
-        // A game that answers everything but drops the connection on the flush, as a reply that
-        // timed out leaves it.
+    fn fake_backup_server(
+        dir: &Path,
+        on_snapshot: impl FnMut(&Path) -> Value + Send + 'static,
+    ) -> Arc<Mutex<Vec<String>>> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::fs::write(
-            sunrise_server_launch::control_path(&dir),
+            sunrise_server_launch::control_path(dir),
             json!({"port": port, "token": "t"}).to_string(),
         )
         .unwrap();
         let asked = Arc::new(Mutex::new(Vec::<String>::new()));
         let heard = asked.clone();
+        let root = dir.to_path_buf();
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-                let mut writer = stream;
-                let mut line = String::new();
-                while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
-                    let asked = line.trim().to_owned();
-                    line.clear();
-                    heard.lock().unwrap().push(asked.clone());
-                    if asked == "console save-all flush" {
-                        break;
-                    }
+            let mut on_snapshot = on_snapshot;
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
+                let request = line.trim().to_owned();
+                line.clear();
+                if request.starts_with("auth ") {
                     let _ = std::io::Write::write_all(&mut writer, b"{\"ok\":true}\n");
+                    continue;
                 }
+                heard.lock().unwrap().push(request.clone());
+                let reply = if request == "backup-snapshot" {
+                    on_snapshot(&root)
+                } else {
+                    json!({"error": format!("unexpected request {request}")})
+                };
+                let _ = std::io::Write::write_all(&mut writer, format!("{reply}\n").as_bytes());
             }
+        });
+        asked
+    }
+
+    fn backup_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-server-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".sunrise")).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        std::fs::write(dir.join("world/level.dat"), b"before").unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_running_backup_zips_the_frozen_snapshot_without_toggling_saving() {
+        let dir = backup_dir("backup-snapshot");
+        let asked = fake_backup_server(&dir, |root| {
+            let stage = backup::snapshot_path(root);
+            std::fs::create_dir_all(&stage).unwrap();
+            std::fs::write(stage.join("level.dat"), b"before").unwrap();
+            std::fs::write(root.join("world/level.dat"), b"after").unwrap();
+            json!({ "ok": true })
+        });
+        let shared = Shared::new(&dir);
+        shared.set_phase(Phase::Running);
+        let path = shared.back_up("test.zip").unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["backup-snapshot"]);
+        assert!(!backup::snapshot_path(&dir).exists());
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("world/level.dat").unwrap(), &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"before");
+        assert_eq!(
+            std::fs::read(dir.join("world/level.dat")).unwrap(),
+            b"after"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_snapshot_writes_no_backup_and_cleans_the_stage() {
+        let dir = backup_dir("backup-failed-snapshot");
+        let asked = fake_backup_server(&dir, |root| {
+            let stage = backup::snapshot_path(root);
+            std::fs::create_dir_all(&stage).unwrap();
+            std::fs::write(stage.join("partial"), b"x").unwrap();
+            json!({ "error": "disk full" })
         });
         let shared = Shared::new(&dir);
         shared.set_phase(Phase::Running);
         let said = shared.back_up("test.zip").unwrap_err();
-        assert!(said.contains("didn't save"), "{said}");
-        let asked = asked.lock().unwrap().clone();
-        let commands: Vec<&str> = asked
-            .iter()
-            .filter(|l| !l.starts_with("auth "))
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            commands,
-            [
-                "console save-off",
-                "console save-all flush",
-                "console save-on"
-            ],
-            "saving goes back on, over a connection of its own"
-        );
+        assert!(said.contains("disk full"), "{said}");
+        assert_eq!(*asked.lock().unwrap(), ["backup-snapshot"]);
+        assert!(!backup::snapshot_path(&dir).exists());
+        assert!(backup::list(&dir).is_empty());
+        assert!(!dir.join("backups/test.zip").exists());
+        assert!(!dir.join("backups/test.zip.part").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -7,6 +7,7 @@
 //! `player-expect <uuid> [seconds]`, `player-drop <uuid>`, `player-export <uuid> [freeze]`,
 //! `player-release <uuid> ...`, `player-import <uuid> <json>` and `player-confirm <uuid> ...` are a proxy's,
 //! for a player it moves between two servers, and `transfer-status` the counts it reads first (transfer.rs).
+//! `backup-snapshot` saves the world and copies it to `.sunrise/backup-snapshot` on the tick thread.
 use super::{ServerState, capture_log};
 use crate::game::ServerGame;
 use serde_json::{Value, json};
@@ -70,6 +71,10 @@ impl ServerGame<'_> {
             let reply: sunrise_sim::lan::arrivals::Reply = match line.split_once(' ') {
                 _ if line == "server-status" => self.server_status(lp, state).into(),
                 _ if line == "server-mods" => server_mods().into(),
+                _ if line == "backup-snapshot" => match self.backup_snapshot(lp) {
+                    Ok(()) => json!({ "ok": true }).into(),
+                    Err(error) => json!({ "error": error }).into(),
+                },
                 // A proxy reading whether it may send players here (transfer.rs).
                 _ if line == "transfer-status" => self.transfer_status().into(),
                 Some(("server-events", since)) => {
@@ -106,6 +111,31 @@ impl ServerGame<'_> {
                 _ => json!({ "error": format!("unknown request {:?}", request.line) }).into(),
             };
             let _ = request.reply.send(reply.into_text());
+        }
+    }
+
+    /// Saves the world and copies it into the backup snapshot stage while the tick thread is quiescent.
+    fn backup_snapshot(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> Result<(), String> {
+        self.save_game(lp)
+            .map_err(|e| format!("save failed: {e}"))?;
+        let endpoint = self
+            .common
+            .control
+            .as_ref()
+            .map(|control| control.path())
+            .ok_or_else(|| "the control endpoint is not open".to_owned())?;
+        let stage = endpoint
+            .parent()
+            .ok_or_else(|| "the control endpoint has no folder".to_owned())?
+            .join("backup-snapshot");
+        match self.with_world_dir(|world| {
+            crate::game::server_side::world_session::snapshot_world(world, &stage)
+        }) {
+            Some(result) => result,
+            None => Err("no world is open".to_owned()),
         }
     }
 

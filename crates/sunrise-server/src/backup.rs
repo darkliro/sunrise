@@ -1,7 +1,7 @@
 //! Backups and restore (docs/server.md, section 7). A backup is one zip in `backups/`: the world folder and
-//! the server's settings and lists. On a running server the game first saves everything and stops writing
-//! (`save-off`, `save-all`), and writes again once the zip is done (`save-on`), so players stay online.
-//! A restore puts the backup's world in place of the current one, which is moved aside, never deleted.
+//! the server's settings and lists. On a running server the game saves everything and copies the world to a
+//! snapshot stage on its tick thread, while the supervisor zips that frozen stage. A restore puts the
+//! backup's world in place of the current one, which is moved aside, never deleted.
 
 use std::{
     fs::File,
@@ -13,6 +13,8 @@ use sunrise_server_launch::config::Config;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 pub const DIR: &str = "backups";
+/// The world snapshot the game writes for a running backup.
+pub const SNAPSHOT: &str = ".sunrise/backup-snapshot";
 /// The settings and lists a backup holds beside the world.
 const FILES: [&str; 6] = [
     "server.toml",
@@ -67,53 +69,136 @@ fn stamped(time: SystemTime, name: &str) -> Result<String, String> {
     Ok(format!("{}-{name}.zip", stamp(time)))
 }
 
-/// Adds a folder to the zip, under `prefix`, skipping the game's session lock.
-fn add_dir(zip: &mut ZipWriter<BufWriter<File>>, dir: &Path, prefix: &str) -> Result<(), String> {
+/// The snapshot stage for a running backup.
+pub fn snapshot_path(dir: &Path) -> PathBuf {
+    dir.join(SNAPSHOT)
+}
+
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes any old snapshot stage and removes the stage on drop.
+pub struct Stage {
+    path: PathBuf,
+}
+
+impl Stage {
+    pub fn new(dir: &Path) -> Result<Self, String> {
+        let path = snapshot_path(dir);
+        remove_path(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = remove_path(&self.path);
+    }
+}
+
+/// Adds a folder to the zip, under `prefix`, skipping only the root game's session lock.
+fn add_dir(
+    zip: &mut ZipWriter<BufWriter<File>>,
+    dir: &Path,
+    prefix: &str,
+    root: bool,
+) -> Result<(), String> {
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .large_file(true);
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .flatten()
-        .collect();
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        entries.push(entry.map_err(|e| format!("{}: {e}", dir.display()))?);
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| format!("{}: file name is not UTF-8", path.display()))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if kind.is_symlink() {
+            return Err(format!("{}: refusing symbolic link", path.display()));
+        }
         let inner = format!("{prefix}/{name}");
-        if path.is_dir() {
-            add_dir(zip, &path, &inner)?;
-        } else if name != "session.lock" {
+        if kind.is_dir() {
+            add_dir(zip, &path, &inner, false)?;
+        } else if kind.is_file() {
+            if root && name == "session.lock" {
+                continue;
+            }
             zip.start_file(inner.as_str(), options)
                 .map_err(|e| e.to_string())?;
             let mut file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             std::io::copy(&mut file, zip).map_err(|e| format!("{}: {e}", path.display()))?;
+        } else {
+            return Err(format!("{}: refusing special file", path.display()));
         }
     }
     Ok(())
 }
 
-/// Zips the world and the settings into `backups/<file_name>`. The zip is written under a temporary name
-/// and renamed when complete, so a backup that looks finished is one. Existing finished or partial
-/// backups with this name are left intact. The output directory must resolve outside the world.
-pub fn create(dir: &Path, config: &Config, file_name: &str) -> Result<PathBuf, String> {
+fn read_setting(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => std::fs::read(&path)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{}: refusing symbolic link", path.display()))
+        }
+        Ok(_) => Err(format!("{}: refusing special file", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn create_zip(
+    dir: &Path,
+    config: &Config,
+    file_name: &str,
+    source: Option<&Path>,
+) -> Result<PathBuf, String> {
     let backups = dir.join(DIR);
     std::fs::create_dir_all(&backups).map_err(|e| format!("{}: {e}", backups.display()))?;
-    let world = dir.join(&config.world.name);
-    if world.is_dir() {
-        let source = world
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", world.display()))?;
-        let destination = backups
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", backups.display()))?;
-        if destination.starts_with(&source) {
-            return Err(format!(
-                "{} must be outside the world {}",
-                backups.display(),
-                world.display()
-            ));
+    let destination = backups
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", backups.display()))?;
+    let live_world = dir.join(&config.world.name);
+    for protected in [Some(live_world.as_path()), source].into_iter().flatten() {
+        if protected.is_dir() {
+            let canonical = protected
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", protected.display()))?;
+            if destination.starts_with(&canonical) {
+                return Err(format!(
+                    "{} must be outside the world {}",
+                    backups.display(),
+                    protected.display()
+                ));
+            }
         }
+    }
+    if let Some(source) = source
+        && !source.is_dir()
+    {
+        return Err(format!(
+            "{}: the world snapshot is missing",
+            source.display()
+        ));
     }
     let path = backups.join(file_name);
     let part = backups.join(format!("{file_name}.part"));
@@ -138,12 +223,12 @@ pub fn create(dir: &Path, config: &Config, file_name: &str) -> Result<PathBuf, S
             ));
         }
         let mut zip = ZipWriter::new(BufWriter::new(file));
-        if world.is_dir() {
-            add_dir(&mut zip, &world, &config.world.name)?;
+        if let Some(source) = source {
+            add_dir(&mut zip, source, &config.world.name, true)?;
         }
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for name in FILES {
-            if let Ok(bytes) = std::fs::read(dir.join(name)) {
+            if let Some(bytes) = read_setting(dir, name)? {
                 zip.start_file(name, options).map_err(|e| e.to_string())?;
                 zip.write_all(&bytes).map_err(|e| e.to_string())?;
             }
@@ -165,6 +250,29 @@ pub fn create(dir: &Path, config: &Config, file_name: &str) -> Result<PathBuf, S
             Err(e)
         }
     }
+}
+
+/// Zips the world and the settings into `backups/<file_name>`. The zip is written under a temporary name
+/// and renamed when complete, so a backup that looks finished is one. Existing finished or partial
+/// backups with this name are left intact. The output directory must resolve outside the world.
+pub fn create(dir: &Path, config: &Config, file_name: &str) -> Result<PathBuf, String> {
+    let world = dir.join(&config.world.name);
+    create_zip(
+        dir,
+        config,
+        file_name,
+        world.is_dir().then_some(world.as_path()),
+    )
+}
+
+/// Zips a frozen world snapshot stage into `backups/<file_name>`.
+pub fn create_staged(
+    dir: &Path,
+    config: &Config,
+    file_name: &str,
+    source: &Path,
+) -> Result<PathBuf, String> {
+    create_zip(dir, config, file_name, Some(source))
 }
 
 pub struct Backup {
@@ -241,21 +349,116 @@ pub fn find(dir: &Path, name: &str) -> Result<String, String> {
         })
 }
 
+/// Removes the restore scratch folder on drop.
+struct Scratch {
+    path: PathBuf,
+}
+
+impl Scratch {
+    fn create(dir: &Path) -> Result<Self, String> {
+        let path = dir.join(".sunrise/restore");
+        remove_path(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = remove_path(&self.path);
+    }
+}
+
+fn check_entry<R: std::io::Read + ?Sized>(entry: &zip::read::ZipFile<'_, R>) -> Result<(), String> {
+    if entry.is_symlink() {
+        return Err("refusing symbolic link".into());
+    }
+    if let Some(mode) = entry.unix_mode() {
+        let kind = mode & 0o170000;
+        if kind != 0 && kind != 0o100000 && kind != 0o040000 {
+            return Err("refusing special file".into());
+        }
+    }
+    if !entry.is_dir() && !entry.is_file() {
+        return Err("refusing non-regular entry".into());
+    }
+    Ok(())
+}
+
+fn extract_entries(
+    zip: &mut ZipArchive<File>,
+    name: &str,
+    scratch: &Path,
+    world: &str,
+    folder: Option<&str>,
+) -> Result<usize, String> {
+    let world_prefix = Path::new(world);
+    let folder_prefix = folder.map(|folder| world_prefix.join(folder));
+    let mut files = 0;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| format!("{name}: {e}"))?;
+        let raw_name = entry
+            .name()
+            .map_err(|e| format!("{name}: {e}"))?
+            .into_owned();
+        let inner = entry
+            .enclosed_name()
+            .ok_or_else(|| format!("{name}: entry {raw_name:?} is outside the archive"))?;
+        check_entry(&entry).map_err(|why| format!("{name}: {raw_name}: {why}"))?;
+        if !inner.starts_with(world_prefix) {
+            let setting = inner.components().count() == 1
+                && inner
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| FILES.contains(&name));
+            if !setting {
+                return Err(format!(
+                    "{name}: entry {raw_name:?} is outside the world {world:?}"
+                ));
+            }
+            continue;
+        }
+        if folder_prefix
+            .as_ref()
+            .is_some_and(|prefix| !inner.starts_with(prefix))
+        {
+            continue;
+        }
+        let out = scratch.join(&inner);
+        if !out.starts_with(scratch) {
+            return Err(format!(
+                "{name}: entry {raw_name:?} escapes the restore folder"
+            ));
+        }
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let mut dest = File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        std::io::copy(&mut entry, &mut dest).map_err(|e| format!("{name}: {e}"))?;
+        files += 1;
+    }
+    Ok(files)
+}
+
 /// Puts the backup's world in place of the current one, which goes to `backups/replaced-<time>/`. The
 /// server must be stopped. Returns where the old world went.
 pub fn restore(dir: &Path, config: &Config, name: &str) -> Result<Option<PathBuf>, String> {
     let zip_path = dir.join(DIR).join(name);
-    let scratch = dir.join(".sunrise/restore");
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    let scratch = Scratch::create(dir)?;
     let file = File::open(&zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
-    ZipArchive::new(file)
-        .and_then(|mut z| z.extract(&scratch))
-        .map_err(|e| format!("{name}: {e}"))?;
+    let mut zip = ZipArchive::new(file).map_err(|e| format!("{name}: {e}"))?;
     let world = &config.world.name;
-    let restored = scratch.join(world);
+    extract_entries(&mut zip, name, scratch.path(), world, None)?;
+    let restored = scratch.path().join(world);
     if !restored.join("level.dat").is_file() {
-        let _ = std::fs::remove_dir_all(&scratch);
         return Err(format!(
             "{name} holds no world named {world:?} (no {world}/level.dat)"
         ));
@@ -279,10 +482,8 @@ pub fn restore(dir: &Path, config: &Config, name: &str) -> Result<Option<PathBuf
         if let Some(old) = &moved {
             let _ = std::fs::rename(old, &current);
         }
-        let _ = std::fs::remove_dir_all(&scratch);
         return Err(format!("putting the backup in place: {e}"));
     }
-    let _ = std::fs::remove_dir_all(&scratch);
     Ok(moved)
 }
 
@@ -326,47 +527,17 @@ pub fn restore_dimension(
 ) -> Result<Option<PathBuf>, String> {
     let (id, folder) = dimension_folder(dimension)?;
     let world = &config.world.name;
-    let prefix = format!("{world}/{folder}/");
     let zip_path = dir.join(DIR).join(name);
-    let scratch = dir.join(".sunrise/restore");
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
-    let result = (|| {
-        let file = File::open(&zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
-        let mut zip = ZipArchive::new(file).map_err(|e| format!("{name}: {e}"))?;
-        let mut files = 0;
-        for i in 0..zip.len() {
-            let mut entry = zip.by_index(i).map_err(|e| format!("{name}: {e}"))?;
-            let Some(inner) = entry.enclosed_name() else {
-                continue;
-            };
-            if !inner.starts_with(&prefix) {
-                continue;
-            }
-            let out = scratch.join(&inner);
-            if entry.is_dir() {
-                std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-                continue;
-            }
-            if let Some(parent) = out.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut dest = File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-            std::io::copy(&mut entry, &mut dest).map_err(|e| format!("{name}: {e}"))?;
-            files += 1;
-        }
-        if files == 0 {
-            return Err(format!(
-                "{name} holds nothing of the dimension {id} (no {world}/{folder}/)"
-            ));
-        }
-        Ok(())
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return Err(e);
+    let scratch = Scratch::create(dir)?;
+    let file = File::open(&zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
+    let mut zip = ZipArchive::new(file).map_err(|e| format!("{name}: {e}"))?;
+    let files = extract_entries(&mut zip, name, scratch.path(), world, Some(&folder))?;
+    if files == 0 {
+        return Err(format!(
+            "{name} holds nothing of the dimension {id} (no {world}/{folder}/)"
+        ));
     }
-    let restored = scratch.join(world).join(&folder);
+    let restored = scratch.path().join(world).join(&folder);
     let current = dir.join(world).join(&folder);
     let moved = if current.exists() {
         let target = dir
@@ -375,7 +546,6 @@ pub fn restore_dimension(
             .join(world)
             .join(&folder);
         if target.exists() {
-            let _ = std::fs::remove_dir_all(&scratch);
             return Err(format!(
                 "{} exists already; try again in a second",
                 target.display()
@@ -398,10 +568,8 @@ pub fn restore_dimension(
         if let Some(old) = &moved {
             let _ = std::fs::rename(old, &current);
         }
-        let _ = std::fs::remove_dir_all(&scratch);
         return Err(format!("putting the backup's {id} in place: {e}"));
     }
-    let _ = std::fs::remove_dir_all(&scratch);
     Ok(moved)
 }
 
@@ -547,6 +715,88 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_the_world_is_refused_and_its_target_is_not_archived() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-server-backup-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        std::fs::write(dir.join("world/level.dat"), b"world").unwrap();
+        std::fs::write(dir.join("secret.txt"), b"outside bytes").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret.txt"), dir.join("world/leak")).unwrap();
+        let config = Config::default();
+        let name = file_name(SystemTime::now(), None).unwrap();
+        let error = create(&dir, &config, &name).unwrap_err();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(list(&dir).is_empty());
+        assert!(!dir.join(DIR).join(format!("{name}.part")).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_world_entry_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-server-backup-nonutf8-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        std::fs::write(dir.join("world/level.dat"), b"world").unwrap();
+        let odd = std::ffi::OsStr::from_bytes(b"bad\xff");
+        std::fs::write(dir.join("world").join(odd), b"x").unwrap();
+        let config = Config::default();
+        let name = file_name(SystemTime::now(), None).unwrap();
+        let error = create(&dir, &config, &name).unwrap_err();
+        assert!(error.contains("UTF-8"), "{error}");
+        assert!(list(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_or_symlink_zip_restore_leaves_the_world_and_no_scratch() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-server-restore-hardening-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = Config::default();
+        let world = dir.join("world");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("level.dat"), b"current").unwrap();
+        let backups = dir.join(DIR);
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join("bad.zip"), b"not a zip").unwrap();
+        let opts = SimpleFileOptions::default();
+        let write_zip = |name: &str, entries: &[&str], symlink: bool| {
+            let mut zip = ZipWriter::new(File::create(backups.join(name)).unwrap());
+            for entry in entries {
+                zip.start_file(*entry, opts).unwrap();
+                zip.write_all(b"evil").unwrap();
+            }
+            if symlink {
+                zip.add_symlink("world/link", "/etc/passwd", opts).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        write_zip("link.zip", &["world/level.dat"], true);
+        write_zip("outside.zip", &["world/level.dat", "elsewhere/file"], false);
+        for name in ["bad.zip", "link.zip", "outside.zip"] {
+            assert!(restore(&dir, &config, name).is_err(), "{name}");
+            assert_eq!(
+                std::fs::read(world.join("level.dat")).unwrap(),
+                b"current",
+                "{name}"
+            );
+            assert!(!dir.join(".sunrise/restore").exists(), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn back_up_and_restore() {
         let dir =
@@ -555,13 +805,26 @@ mod tests {
         let config = Config::default();
         let world = dir.join("world");
         std::fs::create_dir_all(world.join("region")).unwrap();
+        std::fs::create_dir_all(world.join("dimensions/minecraft/the_nether")).unwrap();
         std::fs::write(world.join("level.dat"), b"before").unwrap();
         std::fs::write(world.join("region/r.0.0.mca"), vec![7u8; 10_000]).unwrap();
         std::fs::write(world.join("session.lock"), b"x").unwrap();
+        std::fs::write(
+            world.join("dimensions/minecraft/the_nether/session.lock"),
+            b"nested",
+        )
+        .unwrap();
         std::fs::write(dir.join("server.toml"), config::TEMPLATE).unwrap();
         let t = SystemTime::now();
         let name = file_name(t, None).unwrap();
-        create(&dir, &config, &name).unwrap();
+        let zip_path = create(&dir, &config, &name).unwrap();
+        let mut zip = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        assert!(zip.by_name("world/session.lock").is_err());
+        assert!(
+            zip.by_name("world/dimensions/minecraft/the_nether/session.lock")
+                .is_ok()
+        );
+        drop(zip);
         assert_eq!(list(&dir).len(), 1);
         // The world changes, then the backup comes back.
         std::fs::write(world.join("level.dat"), b"after").unwrap();
