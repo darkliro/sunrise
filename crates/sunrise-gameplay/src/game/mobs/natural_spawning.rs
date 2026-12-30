@@ -27,7 +27,6 @@ use sunrise_level::{
     collisions::{CursorSceneCollisions, no_collision_empty},
     world::loan::RandomLoan,
 };
-#[cfg(debug_assertions)]
 use sunrise_sim::mobs::spawn_cap::{CapIndex, CapRecord};
 use sunrise_sim::mobs::{
     Mob, MobSyncedWork, MobType, MobWorld, Species,
@@ -46,11 +45,12 @@ use sunrise_sim::save::ownership::Uuid;
 use sunrise_sim::store::{
     base::{DEFAULT_MAX_AIR, EntityBase, RemovalReason},
     cold::ColdBase,
-    entity_store::{FamilyBody, RuntimeBits, SyncBits},
+    entity_store::{BaseOrderDelta, FamilyBody, RuntimeBits, SyncBits},
     key::EntityKey,
     occupant::ServerOccupant,
     owner::ServerClash,
 };
+use sunrise_sim::turn_changes::ConsumerId;
 use sunrise_sim::vanillagen::{GeneratedMob, VanillaTerrain};
 use sunrise_world::dimension_type::DimensionFacts;
 use sunrise_world::registry::BlockStateId;
@@ -325,7 +325,6 @@ pub(in crate::game::server_side) fn can_spawn_entities_in_chunk(
 }
 
 /// A committed live mob's `NaturalSpawner.createState` contribution, `rank` being its place in `iter_live_bases`.
-#[cfg(debug_assertions)]
 pub(in crate::game) fn cap_record(
     entity_types: &mut FxHashSet<Arc<str>>, // LOOKUP
     rank: u64,
@@ -358,6 +357,27 @@ pub(in crate::game) fn cap_record(
     }
 }
 
+/// The live incremental spawn-cap index and the store-order/chunk bookkeeping it replays.
+#[derive(Default)]
+pub(in crate::game) struct CapIndexState {
+    index: CapIndex,
+    /// Each entity type's id, shared by every [`CapRecord`] of that type.
+    entity_types: FxHashSet<Arc<str>>, // LOOKUP
+    /// Live bases in `iter_live_bases` order, all families included.
+    order: Vec<EntityKey>,
+    positions: FxHashMap<EntityKey, usize>, // LOOKUP
+    order_revision: u64,
+    chunk_revision: Option<u64>,
+    species_rebuilds: u64,
+    affected: Vec<EntityKey>,
+}
+
+impl CapIndexState {
+    fn index(&self) -> &CapIndex {
+        &self.index
+    }
+}
+
 /// One pass's `ChunkMap.collectSpawningChunks` list, which spawning shuffles and drains, and its reused allocations.
 #[derive(Default)]
 pub struct SpawnScratch {
@@ -366,15 +386,7 @@ pub struct SpawnScratch {
     near: FxHashMap<(i64, i64), Vec<usize>>, // LOOKUP
     /// The spawn state's allocations, reused across passes.
     spawn_buffers: SpawnBuffers,
-    /// The cap index each pass rebuilds until the level keeps its own current.
-    #[cfg(debug_assertions)]
-    cap_index_fallback: CapIndex,
-    /// Each entity type's id, shared by every [`CapRecord`] of that type.
-    #[cfg(debug_assertions)]
-    entity_types: FxHashSet<Arc<str>>, // LOOKUP
-    /// The chunks holding counted records in the last rebuild.
-    #[cfg(debug_assertions)]
-    occupied: Vec<(i32, i32)>,
+    cap_index: CapIndexState,
     pass: NaturalPassScratch,
 }
 
@@ -2226,7 +2238,6 @@ impl<'a> crate::game::ServerGame<'a> {
         .with_limits(self.spawn_policy(lp.common.lv.dim().key()).limits)
     }
     /// [`Self::natural_spawn_state`] from the level's spawn-cap index instead of a census.
-    #[cfg(debug_assertions)]
     pub fn natural_spawn_state_indexed(
         &self,
         lp: &crate::game::server_side::ServerTurn,
@@ -2239,8 +2250,220 @@ impl<'a> crate::game::ServerGame<'a> {
         SpawnState::from_cap_index_in(level, spawnable, players, buffers, index)
             .with_limits(self.spawn_policy(lp.common.lv.dim().key()).limits)
     }
+    /// Rebuilds the live cap index from the level's committed entity state.
+    fn rebuild_cap_index_state(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        state: &mut CapIndexState,
+    ) {
+        let lv = &lp.common.lv;
+        let rides = self.mob_rides(lp);
+        state.order.clear();
+        state.positions.clear();
+        state.affected.clear();
+        let mut records = Vec::new();
+        // ORDER: ServerLevel.getAllEntities, the store's live order.
+        for (rank, (key, base)) in lv.store.iter_live_bases().enumerate() {
+            state.order.push(key);
+            state.positions.insert(key, rank);
+            let Some(m) = lv.bodies.mobs.get(key) else {
+                continue;
+            };
+            let Some(synced) = mob_synced_ref(&lv.store, key) else {
+                continue;
+            };
+            let record = cap_record(
+                &mut state.entity_types,
+                rank as u64,
+                base,
+                m,
+                synced,
+                &rides,
+            );
+            records.push((key, record));
+        }
+        let mut index = CapIndex::default();
+        index.rebuild(records);
+        index.rebuild_visibility(lv.world.chunks.keys().copied());
+        state.index = index;
+        state.order_revision = lv.store.base_order_revision();
+        state.chunk_revision = Some(lv.world.chunks.membership_revision());
+    }
+    /// Applies one base order delta to the mirror; false when it cannot be replayed.
+    fn apply_base_order_delta(state: &mut CapIndexState, delta: BaseOrderDelta) -> bool {
+        match delta {
+            BaseOrderDelta::Added(key) => {
+                if state.positions.contains_key(&key) {
+                    return false;
+                }
+                let rank = state.order.len();
+                state.order.push(key);
+                state.positions.insert(key, rank);
+                state.affected.push(key);
+                true
+            }
+            BaseOrderDelta::Removed { key, moved_tail } => {
+                let Some(pos) = state.positions.remove(&key) else {
+                    return false;
+                };
+                let removed = state.order.swap_remove(pos);
+                if removed != key {
+                    return false;
+                }
+                if pos < state.order.len() {
+                    let tail = state.order[pos];
+                    if moved_tail != Some(tail) {
+                        return false;
+                    }
+                    state.positions.insert(tail, pos);
+                    state.affected.push(tail);
+                } else if moved_tail.is_some() {
+                    return false;
+                }
+                state.affected.push(key);
+                true
+            }
+        }
+    }
+    fn reconcile_cap_key(
+        lv: &sunrise_gameplay_common::game::CommonLevel,
+        state: &mut CapIndexState,
+        key: EntityKey,
+        rides: &dyn sunrise_sim::mobs::MobRides,
+    ) {
+        let old = state.index.record(key).cloned();
+        let new = if let Some(rank) = state.positions.get(&key).copied() {
+            if let Some(base) = lv.store.base(key)
+                && !base.is_removed()
+                && let Some(m) = lv.bodies.mobs.get(key)
+                && let Some(synced) = mob_synced_ref(&lv.store, key)
+            {
+                Some(cap_record(
+                    &mut state.entity_types,
+                    rank as u64,
+                    base,
+                    m,
+                    synced,
+                    rides,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if old.as_ref() != new.as_ref() {
+            state.index.observe(key, old.as_ref(), new);
+        }
+    }
+    /// Brings the live cap index to the level's committed entity and chunk state.
+    pub(in crate::game) fn sync_cap_index(
+        &self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        state: &mut CapIndexState,
+    ) {
+        let instance = lp.common.lv.store.instance();
+        lp.common.lv.store.turn_changes_mut().ensure_level(instance);
+        state.affected.clear();
+        let mut force = lp
+            .common
+            .lv
+            .store
+            .turn_changes()
+            .consumer_needs_rebuild(ConsumerId::CapIndex);
+        {
+            let lv = &mut lp.common.lv;
+            let rebuilds = lv.bodies.mobs.ensure_species_index().rebuild_count();
+            if state.species_rebuilds != rebuilds {
+                state.species_rebuilds = rebuilds;
+                force = true;
+            }
+            if lv.bodies.mobs.take_cap_body_changes(&mut state.affected) {
+                force = true;
+            }
+        }
+        let lv = &lp.common.lv;
+        if !force {
+            let feed = lv.store.turn_changes();
+            for change in feed.pending_for(ConsumerId::CapIndex) {
+                if change.reason == sunrise_sim::turn_changes::ChangeReason::Rollback {
+                    force = true;
+                    break;
+                }
+                if let Some(key) = change.occupant.entity_key() {
+                    state.affected.push(key);
+                }
+            }
+        }
+        if !force {
+            if let Some(deltas) = lv.store.base_order_deltas_since(state.order_revision) {
+                for delta in deltas {
+                    if !Self::apply_base_order_delta(state, delta) {
+                        force = true;
+                        break;
+                    }
+                }
+                if !force {
+                    state.order_revision = lv.store.base_order_revision();
+                }
+            } else {
+                force = true;
+            }
+        }
+        if !force {
+            let chunks = &lv.world.chunks;
+            let current = chunks.membership_revision();
+            if state.chunk_revision != Some(current) {
+                let deltas = state
+                    .chunk_revision
+                    .and_then(|rev| chunks.deltas_since(rev));
+                if let Some(deltas) = deltas {
+                    for (_, delta) in deltas {
+                        match delta {
+                            sunrise_level::chunk_map::ChunkMembershipDelta::Added((cx, cz)) => {
+                                state.index.set_visible(cx, cz, true);
+                            }
+                            sunrise_level::chunk_map::ChunkMembershipDelta::Removed((cx, cz)) => {
+                                state.index.set_visible(cx, cz, false);
+                            }
+                            sunrise_level::chunk_map::ChunkMembershipDelta::Reset => {
+                                state.index.rebuild_visibility(chunks.keys().copied());
+                            }
+                        }
+                    }
+                } else {
+                    state.index.rebuild_visibility(chunks.keys().copied());
+                }
+                state.chunk_revision = Some(current);
+            }
+        }
+        if force {
+            self.rebuild_cap_index_state(lp, state);
+        } else {
+            let rides = self.mob_rides(lp);
+            let mut i = 0;
+            while i < state.affected.len() {
+                let key = state.affected[i];
+                i += 1;
+                Self::reconcile_cap_key(lv, state, key, &rides);
+            }
+            state.affected.clear();
+        }
+        lp.common
+            .lv
+            .store
+            .turn_changes_mut()
+            .ack_consumer(ConsumerId::CapIndex);
+    }
+    /// [`Self::rebuild_cap_index_state`] into a fresh index for a pass inside an open journal frame.
+    fn temporary_cap_index(&self, lp: &crate::game::server_side::ServerTurn) -> CapIndex {
+        let mut state = CapIndexState::default();
+        self.rebuild_cap_index_state(lp, &mut state);
+        state.index
+    }
     /// Replaces `index`'s records with the level's live mobs in `iter_live_bases` order, then loads or unloads their chunks.
     #[cfg(debug_assertions)]
+    #[allow(dead_code)]
     pub(in crate::game) fn rebuild_cap_index(
         &self,
         lp: &crate::game::server_side::ServerTurn,
@@ -2367,6 +2590,11 @@ impl<'a> crate::game::ServerGame<'a> {
             return;
         }
         let mut laps = sunrise_level::spans::laps();
+        let mut scratch = std::mem::take(&mut lp.lv.spawn_scratch);
+        let live = lp.common.lv.store.level_at_rest().is_some();
+        if live {
+            self.sync_cap_index(lp, &mut scratch.cap_index);
+        }
         let mut players = self.server.level_players_scratch.take();
         self.fill_level_players(lp, &mut players);
         // Fake players (mods' bots) do not anchor natural spawning.
@@ -2377,9 +2605,10 @@ impl<'a> crate::game::ServerGame<'a> {
         }
         if players.is_empty() {
             self.server.level_players_scratch.set(players);
+            lp.lv.spawn_scratch = scratch;
             return;
         }
-        let mut scratch = std::mem::take(&mut lp.lv.spawn_scratch);
+        let temporary_index = (!live).then(|| self.temporary_cap_index(lp));
         let spawnable = self.spawning_chunks(lp, &players, &mut scratch);
         laps.lap("sn_candidates");
         for &key in &scratch.candidates {
@@ -2405,8 +2634,6 @@ impl<'a> crate::game::ServerGame<'a> {
             let level =
                 view.natural_search_level(&scratch.pass.players, Some(&scratch.pass.costed));
             laps.lap("sn_level");
-            // The level keeps no cap index yet: the census stays live and the index is checked against it.
-            let counted = self.natural_census(lp);
             let spawn_players: Vec<SpawnPlayer> = players
                 .iter()
                 .map(|p| SpawnPlayer {
@@ -2417,30 +2644,52 @@ impl<'a> crate::game::ServerGame<'a> {
             laps.lap("sn_materialize");
             let buffers = std::mem::take(&mut scratch.spawn_buffers);
             #[cfg(debug_assertions)]
-            let index_players = spawn_players.clone();
-            let state =
-                self.natural_spawn_state(lp, &level, spawnable, spawn_players, buffers, counted);
+            let census_players = spawn_players.clone();
+            let index = temporary_index
+                .as_ref()
+                .unwrap_or_else(|| scratch.cap_index.index());
+            let state = self.natural_spawn_state_indexed(
+                lp,
+                &level,
+                spawnable,
+                spawn_players,
+                buffers,
+                index,
+            );
             #[cfg(debug_assertions)]
             {
-                scratch.cap_index_fallback = CapIndex::default();
-                self.rebuild_cap_index(
-                    lp,
-                    &mut scratch.cap_index_fallback,
-                    &mut scratch.entity_types,
-                    &mut scratch.occupied,
-                );
-                let indexed = self.natural_spawn_state_indexed(
+                let census = self.natural_spawn_state(
                     lp,
                     &level,
                     spawnable,
-                    index_players,
+                    census_players,
                     SpawnBuffers::default(),
-                    &scratch.cap_index_fallback,
+                    self.natural_census(lp),
                 );
                 assert!(
-                    indexed.census_bits_eq(&state),
+                    state.census_bits_eq(&census),
                     "the spawn cap index disagrees with the census of {}",
                     lp.common.lv.dim().id()
+                );
+                let lv = &lp.common.lv;
+                let rides = self.mob_rides(lp);
+                let mut types = FxHashSet::default();
+                let committed =
+                    lv.store
+                        .iter_live_bases()
+                        .enumerate()
+                        .filter_map(|(rank, (key, base))| {
+                            let m = lv.bodies.mobs.get(key)?;
+                            let synced = mob_synced_ref(&lv.store, key)?;
+                            Some((
+                                key,
+                                cap_record(&mut types, rank as u64, base, m, synced, &rides),
+                            ))
+                        });
+                assert!(
+                    index.verify_against_rebuild(committed),
+                    "the live spawn cap index no longer matches its rebuild in {}",
+                    lv.dim().id()
                 );
             }
             laps.lap("sn_state");
@@ -6280,5 +6529,147 @@ mod tests {
         assert!(!scratch.candidates.is_empty());
         assert!(scratch.candidates.len() < moved.len());
         assert_eq!(scratch.candidates, expected_filtered);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn live_cap_index_matches_census_across_mutations() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use sunrise_sim::turn_changes::ChangeReason;
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                spawn_check_world(game, lp, Vec3::new(0.5, 64.0, 0.5));
+                let zombie = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:zombie")
+                    .unwrap()
+                    .clone();
+                let skeleton = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:skeleton")
+                    .unwrap()
+                    .clone();
+                let mut keys = Vec::new();
+                for (i, kind) in [zombie.clone(), skeleton, zombie].into_iter().enumerate() {
+                    let at = Vec3::new(40.5 + i as f64, 64.0, 40.5);
+                    let id = EntityId::new(1_001_000 + i as u32).unwrap();
+                    let NewMob {
+                        base,
+                        cold,
+                        mob,
+                        mut synced,
+                        ..
+                    } = NewMob::fresh(id, kind, at, 0.0).unwrap();
+                    keys.push(
+                        game.spawn_natural_body(lp, base, cold, mob, &mut synced, None)
+                            .unwrap(),
+                    );
+                }
+                let mut cap_state = CapIndexState::default();
+                let players = vec![SpawnPlayer {
+                    position: [0.5, 64.0, 0.5],
+                    spectator: false,
+                }];
+                let check = |game: &crate::game::ServerGame<'_>,
+                             lp: &crate::game::server_side::ServerTurn,
+                             cap_state: &CapIndexState| {
+                    let indexed = game.at_ref(lp).with_natural_level(|level| {
+                        SpawnState::from_cap_index_in(
+                            level,
+                            289,
+                            players.clone(),
+                            SpawnBuffers::default(),
+                            cap_state.index(),
+                        )
+                    });
+                    let census = game.at_ref(lp).with_natural_level(|level| {
+                        game.natural_spawn_state(
+                            lp,
+                            &level,
+                            289,
+                            players.clone(),
+                            SpawnBuffers::default(),
+                            game.natural_census(lp),
+                        )
+                    });
+                    assert!(indexed.census_bits_eq(&census));
+                    assert!(
+                        lp.common
+                            .lv
+                            .store
+                            .turn_changes()
+                            .pending_for(ConsumerId::CapIndex)
+                            .is_empty()
+                    );
+                };
+                game.sync_cap_index(lp, &mut cap_state);
+                check(game, lp, &cap_state);
+
+                game.ensure_host_store_scope(lp);
+                let pin = game
+                    .server
+                    .levels
+                    .0
+                    .pin_lifetime(lp.common.lv.store.lifetime())
+                    .expect("installed level lifetime is open");
+                let _ = lp
+                    .common
+                    .lv
+                    .store
+                    .edit_server_direct(game.server.levels.0.directory_mut(), pin)
+                    .set_position(ServerOccupant::Entity(keys[0]), Vec3::new(20.5, 64.0, 20.5));
+                game.sync_cap_index(lp, &mut cap_state);
+                check(game, lp, &cap_state);
+
+                lp.common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get_mut(keys[1])
+                    .unwrap()
+                    .persistent = true;
+                game.sync_cap_index(lp, &mut cap_state);
+                check(game, lp, &cap_state);
+
+                lp.common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get_mut(keys[2])
+                    .unwrap()
+                    .extra
+                    .leash = Some(sunrise_sim::mobs::leash::Holder::Player);
+                game.sync_cap_index(lp, &mut cap_state);
+                check(game, lp, &cap_state);
+
+                discard_mob(game, lp, keys[2]);
+                game.sync_cap_index(lp, &mut cap_state);
+                check(game, lp, &cap_state);
+
+                let removed = lp.common.lv.world.chunks.remove(&(2, 2));
+                assert!(removed.is_some());
+                game.sync_cap_index(lp, &mut cap_state);
+                check(game, lp, &cap_state);
+                let mut chunk = sunrise_level::chunk::Chunk::empty(2, 2);
+                chunk.lit = true;
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((2, 2), std::sync::Arc::new(chunk));
+                game.sync_cap_index(lp, &mut cap_state);
+                check(game, lp, &cap_state);
+
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .invalidate_all(ChangeReason::Discontinuity);
+                game.sync_cap_index(lp, &mut cap_state);
+                check(game, lp, &cap_state);
+            });
+        });
     }
 }

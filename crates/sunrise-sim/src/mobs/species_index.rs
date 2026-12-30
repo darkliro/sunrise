@@ -104,11 +104,35 @@ pub const fn species_index(species: Species) -> usize {
     }
 }
 
+/// The mob-body fields the spawn-cap record reads directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapBody {
+    kind: usize,
+    bits: u32,
+}
+
+fn cap_body(m: &Mob) -> CapBody {
+    let bits = u32::from(m.persistent)
+        | (u32::from(m.extra.leash.is_some()) << 1)
+        | (u32::from(m.extra.tame) << 2)
+        | (u32::from(super::raider::state(m).is_some_and(|s| s.raid_id.is_some())) << 3)
+        | (u32::from(m.extra.scratch[3] != 0) << 4)
+        | (u32::from(super::sulfur_cube::has_body(m)) << 5);
+    CapBody {
+        kind: std::sync::Arc::as_ptr(&m.kind) as usize,
+        bits,
+    }
+}
+
 /// Each species' dense slots in the mob column, strictly ascending; trusted only while it matches the column.
 #[derive(Clone, Debug)]
 pub struct SpeciesIndex {
     by_species: Vec<Vec<u32>>,
     dense_species: Vec<Species>,
+    cap_bodies: Vec<CapBody>,
+    cap_keys: Vec<EntityKey>,
+    cap_dirty_keys: Vec<EntityKey>,
+    cap_dirty_overflow: bool,
     tracked_column_id: Option<u64>,
     tracked_len: usize,
     tracked_order_epoch: RevisionStamp,
@@ -136,6 +160,10 @@ impl SpeciesIndex {
         Self {
             by_species: vec![Vec::new(); SPECIES_COUNT],
             dense_species: Vec::new(),
+            cap_bodies: Vec::new(),
+            cap_keys: Vec::new(),
+            cap_dirty_keys: Vec::new(),
+            cap_dirty_overflow: false,
             tracked_column_id: None,
             tracked_len: 0,
             tracked_order_epoch: RevisionStamp::ZERO,
@@ -194,11 +222,17 @@ impl SpeciesIndex {
     pub fn rebuild_from_column(&mut self, column: &SlotColumn<Mob>) {
         self.clear_buckets();
         self.dense_species.clear();
+        self.cap_bodies.clear();
+        self.cap_keys.clear();
         for (dense, mob) in column.dense_values().iter().enumerate() {
             let species = mob.species();
             self.by_species[species_index(species)].push(dense as u32);
             self.dense_species.push(species);
+            self.cap_bodies.push(cap_body(mob));
+            self.cap_keys.push(column.dense_keys()[dense]);
         }
+        self.cap_dirty_keys.clear();
+        self.cap_dirty_overflow = false;
         self.tracked_column_id = Some(column.column_id());
         self.tracked_len = column.len();
         self.tracked_order_epoch = column.order_epoch();
@@ -276,6 +310,36 @@ impl SpeciesIndex {
         advance(&mut self.tracked_structural_rev, &mut self.valid);
     }
 
+    fn mark_cap_key(&mut self, key: EntityKey) {
+        if self.cap_dirty_overflow || self.cap_dirty_keys.last() == Some(&key) {
+            return;
+        }
+        if self.cap_dirty_keys.len() >= 4096 {
+            self.cap_dirty_keys.clear();
+            self.cap_dirty_overflow = true;
+            return;
+        }
+        self.cap_dirty_keys.push(key);
+    }
+
+    fn reconcile_cap(&mut self, dense: usize, values: &[Mob]) {
+        let Some(mob) = values.get(dense) else {
+            self.valid = false;
+            return;
+        };
+        let (Some(&stored), Some(&key)) = (self.cap_bodies.get(dense), self.cap_keys.get(dense))
+        else {
+            self.valid = false;
+            return;
+        };
+        let now = cap_body(mob);
+        if stored == now {
+            return;
+        }
+        self.cap_bodies[dense] = now;
+        self.mark_cap_key(key);
+    }
+
     fn bucket(&mut self, species: Species) -> &mut Vec<u32> {
         &mut self.by_species[species_index(species)]
     }
@@ -316,7 +380,7 @@ fn erase_sorted(bucket: &mut Vec<u32>, slot: u32) -> bool {
 }
 
 impl ColumnObserver<Mob> for SpeciesIndex {
-    fn on_insert(&mut self, dense_idx: usize, _key: EntityKey, value: &Mob) {
+    fn on_insert(&mut self, dense_idx: usize, key: EntityKey, value: &Mob) {
         self.note_write();
         if !self.valid || dense_idx != self.tracked_len || dense_idx != self.dense_species.len() {
             self.valid = false;
@@ -324,6 +388,9 @@ impl ColumnObserver<Mob> for SpeciesIndex {
         }
         let species = value.species();
         self.dense_species.push(species);
+        self.cap_bodies.push(cap_body(value));
+        self.cap_keys.push(key);
+        self.mark_cap_key(key);
         if !insert_sorted(self.bucket(species), dense_idx as u32) {
             self.valid = false;
             return;
@@ -333,7 +400,7 @@ impl ColumnObserver<Mob> for SpeciesIndex {
         self.bump_species_rev();
     }
 
-    fn on_replace(&mut self, dense_idx: usize, _key: EntityKey, old: &Mob, new: &Mob) {
+    fn on_replace(&mut self, dense_idx: usize, key: EntityKey, old: &Mob, new: &Mob) {
         self.note_write();
         if !self.valid || dense_idx >= self.dense_species.len() {
             self.valid = false;
@@ -344,6 +411,24 @@ impl ColumnObserver<Mob> for SpeciesIndex {
         if old_species != old.species() {
             self.valid = false;
             return;
+        }
+        if let Some(&prev_key) = self.cap_keys.get(dense_idx)
+            && prev_key != key
+        {
+            self.mark_cap_key(prev_key);
+        }
+        if let Some(slot) = self.cap_keys.get_mut(dense_idx) {
+            *slot = key;
+        } else {
+            self.valid = false;
+            return;
+        }
+        let now = cap_body(new);
+        if self.cap_bodies.get(dense_idx).copied() != Some(now) {
+            self.cap_bodies[dense_idx] = now;
+            self.mark_cap_key(key);
+        } else {
+            self.mark_cap_key(key);
         }
         let new_species = new.species();
         if old_species == new_species {
@@ -363,7 +448,7 @@ impl ColumnObserver<Mob> for SpeciesIndex {
     fn on_swap_remove(
         &mut self,
         removed_dense: usize,
-        _removed_key: EntityKey,
+        removed_key: EntityKey,
         removed_value: &Mob,
         moved_tail: Option<(usize, EntityKey, &Mob)>,
     ) {
@@ -401,6 +486,17 @@ impl ColumnObserver<Mob> for SpeciesIndex {
             }
         }
         self.dense_species.swap_remove(removed_dense);
+        if removed_dense < self.cap_bodies.len() {
+            self.cap_bodies.swap_remove(removed_dense);
+            self.cap_keys.swap_remove(removed_dense);
+        } else {
+            self.valid = false;
+            return;
+        }
+        self.mark_cap_key(removed_key);
+        if let Some((_, moved_key, _)) = moved_tail {
+            self.mark_cap_key(moved_key);
+        }
         self.tracked_len = self.dense_species.len();
         self.advance_order();
         self.bump_species_rev();
@@ -424,6 +520,10 @@ impl ColumnObserver<Mob> for SpeciesIndex {
         self.note_write();
         self.clear_buckets();
         self.dense_species.clear();
+        self.cap_bodies.clear();
+        self.cap_keys.clear();
+        self.cap_dirty_keys.clear();
+        self.cap_dirty_overflow = true;
         self.dirty_slots.clear();
         self.all_dirty = false;
         self.visiting = None;
@@ -446,17 +546,30 @@ impl ColumnObserver<Mob> for SpeciesIndex {
             self.all_dirty = false;
             for dense in 0..self.dense_species.len() {
                 self.reconcile(dense, values);
+                self.reconcile_cap(dense, values);
             }
         }
         while let Some(slot) = self.dirty_slots.pop() {
-            self.reconcile(slot as usize, values);
+            let dense = slot as usize;
+            self.reconcile(dense, values);
+            self.reconcile_cap(dense, values);
+        }
+        if self.valid && self.cap_bodies.len() != values.len() {
+            self.valid = false;
         }
     }
 
     fn on_visit_end(&mut self, values: &[Mob]) {
         self.note_write();
         match self.visiting.take() {
-            Some(species) if self.valid => self.reconcile_bucket(species, values),
+            Some(species) if self.valid => {
+                self.reconcile_bucket(species, values);
+                let mut at = 0;
+                while let Some(&slot) = self.by_species[species_index(species)].get(at) {
+                    at += 1;
+                    self.reconcile_cap(slot as usize, values);
+                }
+            }
             Some(_) => {}
             None => {
                 self.dirty_slots.clear();
@@ -534,6 +647,21 @@ impl SlotColumn<Mob> {
                     .map(|(key, _)| key),
             ),
         }
+    }
+
+    /// Collects the mobs whose spawn-cap body fields changed since the last take; true when a rebuild is needed.
+    pub fn take_cap_body_changes(&mut self, out: &mut Vec<EntityKey>) -> bool {
+        self.settle_observer();
+        let Some(index) = self.observer_mut::<SpeciesIndex>() else {
+            return true;
+        };
+        if index.cap_dirty_overflow {
+            index.cap_dirty_keys.clear();
+            index.cap_dirty_overflow = false;
+            return true;
+        }
+        out.append(&mut index.cap_dirty_keys);
+        false
     }
 
     pub fn species_keys(&self, species: Species) -> Vec<EntityKey> {

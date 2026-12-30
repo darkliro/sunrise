@@ -1,5 +1,6 @@
 use std::{
     cmp::Ordering,
+    collections::VecDeque,
     fmt,
     ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Sub, SubAssign},
     sync::Arc,
@@ -2320,6 +2321,18 @@ struct SparseSlot {
     state: SparseState,
 }
 
+/// One live-base order change: an append or a swap-remove and the key moved into its hole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseOrderDelta {
+    Added(EntityKey),
+    Removed {
+        key: EntityKey,
+        moved_tail: Option<EntityKey>,
+    },
+}
+
+const MAX_BASE_ORDER_DELTAS: usize = 4096;
+
 #[derive(Clone, Debug)]
 struct SplitColumn<T> {
     sparse: Vec<SparseSlot>,
@@ -2328,6 +2341,10 @@ struct SplitColumn<T> {
     free_list: Vec<u32>,
     pending_free: Vec<u32>,
     len: usize,
+    order_rev: u64,
+    order_min_rev: u64,
+    order_overflow: bool,
+    order_deltas: VecDeque<(u64, BaseOrderDelta)>,
 }
 
 impl<T> SplitColumn<T> {
@@ -2339,7 +2356,54 @@ impl<T> SplitColumn<T> {
             free_list: Vec::new(),
             pending_free: Vec::new(),
             len: 0,
+            order_rev: 0,
+            order_min_rev: 0,
+            order_overflow: false,
+            order_deltas: VecDeque::new(),
         }
+    }
+
+    fn record_order(&mut self, delta: BaseOrderDelta) {
+        let Some(next) = self.order_rev.checked_add(1) else {
+            self.order_overflow = true;
+            self.order_min_rev = self.order_rev;
+            self.order_deltas.clear();
+            return;
+        };
+        self.order_rev = next;
+        if self.order_deltas.len() >= MAX_BASE_ORDER_DELTAS
+            && let Some((evicted, _)) = self.order_deltas.pop_front()
+        {
+            self.order_min_rev = evicted;
+        }
+        self.order_deltas.push_back((next, delta));
+    }
+
+    fn order_deltas_since(
+        &self,
+        last_rev: u64,
+    ) -> Option<impl Iterator<Item = BaseOrderDelta> + '_> {
+        if self.order_overflow || last_rev > self.order_rev || last_rev < self.order_min_rev {
+            return None;
+        }
+        let pos = if last_rev == self.order_rev {
+            self.order_deltas.len()
+        } else {
+            let pos = self
+                .order_deltas
+                .partition_point(|(rev, _)| *rev <= last_rev);
+            let expected = last_rev.checked_add(1)?;
+            let first = self.order_deltas.get(pos).map(|(rev, _)| *rev);
+            if first != Some(expected) {
+                return None;
+            }
+            pos
+        };
+        Some(
+            self.order_deltas
+                .range(pos..)
+                .map(|(_, delta): &(u64, BaseOrderDelta)| *delta),
+        )
     }
 
     #[inline]
@@ -2354,7 +2418,7 @@ impl<T> SplitColumn<T> {
 
     fn alloc(&mut self, value: T) -> EntityKey {
         let dense_idx = u32::try_from(self.values.len()).expect("SplitColumn dense index overflow");
-        if let Some(slot_idx) = self.free_list.pop() {
+        let key = if let Some(slot_idx) = self.free_list.pop() {
             let slot = &mut self.sparse[slot_idx as usize];
             debug_assert_eq!(slot.state, SparseState::Vacant);
             let key = EntityKey::from_parts(slot_idx, slot.r#gen);
@@ -2362,18 +2426,22 @@ impl<T> SplitColumn<T> {
             self.values.push(value);
             self.dense_keys.push(key);
             self.len += 1;
-            return key;
-        }
-        let slot_idx = u32::try_from(self.sparse.len()).expect("SplitColumn slot index overflow");
-        let r#gen = 1;
-        let key = EntityKey::from_parts(slot_idx, r#gen);
-        self.sparse.push(SparseSlot {
-            r#gen,
-            state: SparseState::Occupied(dense_idx),
-        });
-        self.values.push(value);
-        self.dense_keys.push(key);
-        self.len += 1;
+            key
+        } else {
+            let slot_idx =
+                u32::try_from(self.sparse.len()).expect("SplitColumn slot index overflow");
+            let r#gen = 1;
+            let key = EntityKey::from_parts(slot_idx, r#gen);
+            self.sparse.push(SparseSlot {
+                r#gen,
+                state: SparseState::Occupied(dense_idx),
+            });
+            self.values.push(value);
+            self.dense_keys.push(key);
+            self.len += 1;
+            key
+        };
+        self.record_order(BaseOrderDelta::Added(key));
         key
     }
 
@@ -2429,10 +2497,11 @@ impl<T> SplitColumn<T> {
         let pos = dense_idx as usize;
         let removed = self.values.swap_remove(pos);
         self.dense_keys.swap_remove(pos);
-        if pos < self.dense_keys.len() {
-            let moved_key = self.dense_keys[pos];
+        let moved_tail = (pos < self.dense_keys.len()).then(|| self.dense_keys[pos]);
+        if let Some(moved_key) = moved_tail {
             self.sparse[moved_key.slot() as usize].state = SparseState::Occupied(dense_idx);
         }
+        self.record_order(BaseOrderDelta::Removed { key, moved_tail });
         let can_compact = barrier.can_compact();
         let slot = &mut self.sparse[idx];
         slot.state = if can_compact {
@@ -4329,6 +4398,19 @@ impl<O: OccupantKey> EntityStore<O> {
 
     pub fn iter_live_bases(&self) -> impl Iterator<Item = (EntityKey, &EntityBase)> {
         self.bases.iter().filter(|(_, b)| !b.is_removed())
+    }
+
+    /// The live-base order revision, advanced by every base allocation and removal.
+    pub fn base_order_revision(&self) -> u64 {
+        self.bases.order_rev
+    }
+
+    /// The base order changes since `last_rev`, or None when they can no longer be replayed.
+    pub fn base_order_deltas_since(
+        &self,
+        last_rev: u64,
+    ) -> Option<impl Iterator<Item = BaseOrderDelta> + '_> {
+        self.bases.order_deltas_since(last_rev)
     }
 
     /// Live entities in vanilla `EntityLookup` insertion order, preserved across removals.

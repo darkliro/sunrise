@@ -1,0 +1,1 @@
+sunrise-gameplay game::server_side::natural_spawning::tests::live_cap_index_matches_census_across_mutations lib daily resources

@@ -82,6 +82,27 @@ impl CapIndex {
         }
     }
 
+    /// One key's committed record, if indexed.
+    pub fn record(&self, key: EntityKey) -> Option<&CapRecord> {
+        self.records.get(&key)
+    }
+
+    /// Replaces the loaded-chunk set with `loaded`, recomputing the loaded totals.
+    pub fn rebuild_visibility(&mut self, loaded: impl IntoIterator<Item = (i32, i32)>) {
+        self.visible.clear();
+        self.loaded = [0; 8];
+        for chunk in loaded {
+            if !self.visible.insert(chunk) {
+                continue;
+            }
+            if let Some(cell) = self.chunks.get(&chunk) {
+                for (total, count) in self.loaded.iter_mut().zip(cell.counts) {
+                    *total += count;
+                }
+            }
+        }
+    }
+
     /// A chunk turned loaded or unloaded: its occupants join or leave the loaded totals.
     pub fn set_visible(&mut self, cx: i32, cz: i32, visible: bool) {
         let changed = if visible {
@@ -163,5 +184,52 @@ impl CapIndex {
         } else {
             self.live_order.remove(&(record.rank, key));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(entity: &str, category: Category, block: [i32; 3], rank: u64) -> CapRecord {
+        CapRecord {
+            entity: entity.into(),
+            category,
+            is_mob: true,
+            persistent: false,
+            block,
+            rank,
+        }
+    }
+
+    #[test]
+    fn order_ranks_may_be_reused_and_visibility_rebuilds() {
+        let a = EntityKey::from_parts(0, 1);
+        let b = EntityKey::from_parts(1, 1);
+        let c = EntityKey::from_parts(2, 1);
+        let ra = record("minecraft:zombie", Category::Monster, [3, 64, 5], 7);
+        let rb = record("minecraft:skeleton", Category::Monster, [20, 64, 5], 2);
+        let rc = record("minecraft:cow", Category::Creature, [40, 64, 5], 7);
+        let mut index = CapIndex::default();
+        index.observe(a, None, Some(ra.clone()));
+        index.observe(b, None, Some(rb.clone()));
+        index.observe(c, None, Some(rc.clone()));
+        assert_eq!(index.record(b), Some(&rb));
+        index.rebuild_visibility([(0, 0), (1, 0)]);
+        assert_eq!(index.loaded_counts()[Category::Monster.index()], 2);
+        assert_eq!(index.loaded_counts()[Category::Creature.index()], 0);
+        index.set_visible(2, 0, true);
+        assert_eq!(index.loaded_counts()[Category::Monster.index()], 2);
+        assert_eq!(index.loaded_counts()[Category::Creature.index()], 1);
+        index.rebuild_visibility([(1, 0), (2, 0)]);
+        assert_eq!(index.loaded_counts()[Category::Monster.index()], 1);
+        assert_eq!(index.loaded_counts()[Category::Creature.index()], 1);
+        let order: Vec<_> = index
+            .loaded_live_order()
+            .map(|r| r.entity.as_ref())
+            .collect();
+        assert_eq!(order, ["minecraft:skeleton", "minecraft:cow"]);
+        index.observe(b, Some(&rb), None);
+        assert!(index.verify_against_rebuild([(a, ra), (c, rc)]));
     }
 }
