@@ -100,7 +100,8 @@ case "$target" in
       e7a15a49a2ea95e9f3d8a9d0cfabe5052a4b10fb4777cc54de5a8c27b64bb701 1
     path "$tools/llvm-mingw-20261117/bin"
     # The GNU standard library imports the MinGW runtime's two DLLs, which the SDK ships beside the game: the
-    # packages MSYS2 builds them in. tools/prebuilt_game.py takes their folder from the gcc's name, which compiles nothing.
+    # packages MSYS2 builds them in (gcc-libs is now an empty metapackage). tools/prebuilt_game.py takes their
+    # folder from the gcc's name, which compiles nothing.
     runtime="$tools/mingw-runtime"
     if [[ ! -d "$runtime" ]]; then
       rm -rf "$runtime.tmp"
@@ -110,7 +111,7 @@ case "$target" in
         echo "$sha  $runtime.tmp/download/$package" | sha256sum -c --status - || { echo "::error::$package does not have sha256 $sha"; exit 1; }
         tar --zstd -xf "$runtime.tmp/download/$package" -C "$runtime.tmp/download"
       done <<'PACKAGES'
-mingw-w64-x86_64-gcc-libs-16.2.0-7-any.pkg.tar.zst 2df8a63906d569892b49719fb8ff73b7c5c8abb49bdaccf9a35dc709f182b7e2
+mingw-w64-x86_64-libgcc-16.2.0-7-any.pkg.tar.zst 6d1311b397ba33be542fd46bae3de60338bfd967e95e221847f01269e98983b8
 mingw-w64-x86_64-libwinpthread-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst 942a62a3ecafbb4f5a80016685a0e3002a8de903012eed49c213e4f5b693668a
 PACKAGES
       cp "$runtime.tmp/download/mingw64/bin/libgcc_s_seh-1.dll" "$runtime.tmp/download/mingw64/bin/libwinpthread-1.dll" "$runtime.tmp/bin/"
