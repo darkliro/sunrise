@@ -27,7 +27,8 @@ by hand never gets here: daily.yml runs the summary only when the run was not ca
 It also outputs `sdk_green`: whether the legs sdk-publish waits for (SDK_LEGS) all ran and passed, by the same rules.
 A job it does not know, or an expected leg with no job, is a red leg ("did not report"), never green; so is a
 shard of the matrix (tools/ci/ignored_shards.py, which builds it) with no job of its name. The exception is a
-matrix whose plan succeeded and skipped its placeholder: not dispatched, so neither red nor green. Each comment
+matrix whose plan succeeded and skipped its placeholder: not dispatched, so neither red nor green. The report-only
+fuzz job is not a leg the summary judges, so its presence is neither red nor green. Each comment
 names this run's URL, and none is posted twice for one run (a rerun of failed jobs, or a retry after a partial
 write, completes what is missing). `daily_summary.py --seen SHA` prints a completed real daily run of SHA, if any.
 `daily_summary.py --after JOB RESULT` reports a job that runs after the summary (the SDK's publish, `sdk-publish`) the
@@ -97,6 +98,8 @@ UNFINISHED = " did not complete"
 DISCLOSURE = "> 🤖 Filed by Aria's agent swarm, Dyna, not by Aria."
 # The daily's legs are the jobs its summary needs (RESULTS), each a called workflow: daily_legs().
 PARITY = "parity"
+# Report-only job that files its own issues; the summary neither judges nor counts its outcome.
+REPORT_ONLY = ("fuzz",)
 # The parity steps whose failure is the harness result the verdict already reports: a run that found a red
 # harness, and the job that turns the shares' verdicts into the run's one answer. Every other failed step in a
 # parity job is infrastructure — a share that wrote its verdict and then died still has to be visible beside a
@@ -281,10 +284,11 @@ def report_for(job, reports):
 
 
 def known(name, legs):
-    """daily.yml's own jobs and its legs' jobs; any other job is one the summary cannot judge."""
+    """daily.yml's own jobs, its legs' jobs and the report-only fuzz job; any other job is one the summary cannot judge."""
+    leg, _, rest = name.partition(" / ")
     return (name in ("resolve", "schedule-dispatch", "sdk-publish-report")
             or name.startswith(("summary ", "nightly / ", "sdk-publish / "))
-            or name.split(" / ", 1)[0] in legs and " / " in name)
+            or (bool(rest) and (leg in legs or leg in REPORT_ONLY)))
 
 
 # A run's name and a test's name as ignored_tests.py writes them; anything else in a report is not shown.

@@ -375,6 +375,14 @@ class DailySummaryTests(unittest.TestCase):
                                  ["Daily: parity did not complete"])
                 self.assertFalse(any(method == "PATCH" for method, _, _ in api.writes))
 
+    def test_the_report_only_fuzz_job_does_not_hold_green(self):
+        for conclusion in ("success", "failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                api = Api(GREEN_JOBS + [job("fuzz / fuzz", conclusion, ["Run smoke"])])
+                _, out = self.run_summary(api, [shard_report()])
+                self.assertIn("green=true", out)
+                self.assertEqual([body["title"] for _, path, body in api.writes if path == "issues"], [])
+
     def test_all_green_moves_the_tag_and_closes_issues_that_went_green(self):
         api = Api(GREEN_JOBS, issues=[{"number": 5, "title": "Daily: sunrise-world a::b"},
                                       {"number": 6, "title": "Daily: fn-replace-check / fn-replace-check did not complete"},
