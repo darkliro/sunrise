@@ -239,12 +239,11 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let level = lp.lv.hub_level();
-        let rows: Vec<_> = host.hub.guests.iter().map(|g| (g.player, g.conn)).collect();
-        for (key, conn) in rows {
+        let count = host.hub.guests.len();
+        for index in 0..count {
+            let g = &host.hub.guests[index];
+            let (key, conn) = (g.player, g.conn);
             let Some(play) = self.server.players.get_mut(key) else {
-                continue;
-            };
-            let Some(g) = host.hub.guests.iter().find(|g| g.conn == conn) else {
                 continue;
             };
             let (id, here) = (g.entity_id, host.hub.here(level, g));
